@@ -8,7 +8,7 @@ alias jd='sudo -u jauntd jauntd --config /etc/jaunt/jauntd.yaml'
 
 The outputs below were captured from a real run of [quickstart.md](quickstart.md). Values such as fingerprints and ids differ in your installation.
 
-Contents: [Revocation](#revocation), [CA rotation](#ca-rotation), [Internal CA pin](#internal-ca-pin), [Enrol many nodes with join tokens](#enrol-many-nodes-with-join-tokens), [Agent in a cluster](#agent-in-a-cluster), [Recordings](#recordings), [Backup and restore](#backup-and-restore), [Upgrade and rollback](#upgrade-and-rollback), [Limits](#limits), [Audit](#audit), [Troubleshooting](#troubleshooting), [Web terminal](#web-terminal), [Resources in the console](#resources-in-the-console).
+Contents: [Revocation](#revocation), [CA rotation](#ca-rotation), [Internal CA pin](#internal-ca-pin), [Enrol many nodes with join tokens](#enrol-many-nodes-with-join-tokens), [Agent in a cluster](#agent-in-a-cluster), [Recordings](#recordings), [Backup and restore](#backup-and-restore), [Upgrade and rollback](#upgrade-and-rollback), [Limits](#limits), [Audit](#audit), [Troubleshooting](#troubleshooting), [Web terminal](#web-terminal), [Resources in the console](#resources-in-the-console), [Administering from the command line](#administering-from-the-command-line).
 
 ## Revocation
 
@@ -890,6 +890,30 @@ Details the console has to follow:
 - `GET /v1/admin/pending` is limited to 30 calls a minute per caller, shared by every tab of that caller: poll it at most every 10 seconds.
 
 A server's `last_seen_at` is the last minute the sweep (every 60 seconds) saw its agent connected, so an offline node shows when it went away to within a minute; a connected one shows the current time. A service shows the time of its node, or of its last announcement when the agent no longer announces it. The time is kept in `nodes.last_seen_at` (migration 0022).
+
+## Administering from the command line
+
+`jaunt admin` sends the same requests as the console, signed by your session key (see `jaunt admin whoami`), so a person without a browser and a script that has your key can do the same work. Each command needs the administrator right of the route it calls (see the table above and `docs/configuration.md`); the right is checked by the server on every request.
+
+| Task | Command |
+|---|---|
+| What waits for approval | `jaunt admin pending` |
+| Everything in one table | `jaunt admin resources ls [--kind server\|kubernetes\|postgres\|tcp] [--state ...] [--label k=v] [-q TEXT] [--limit N]` |
+| Nodes | `jaunt admin nodes ls [--state active\|removed] [--label k=v]`, `nodes show ID` (the node and its services), `nodes access ID`, `nodes rm ID` |
+| Approve a server | `jaunt admin enrolments approve CODE`, `enrolments reject CODE`, `enrolments lookup CODE` |
+| Services | `jaunt admin services ls [--state pending\|approved\|removed] [--kind ...] [--node ID]`, `services show\|revisions\|access ID`, `services approve ID [--label k=v]`, `services reject ID`, `services rm ID` |
+| Join tokens | `jaunt admin join-tokens create (--name NAME \| --prefix PREFIX) [--label k=v] [--service kubernetes:NAME[@k=v,...]] [--uses N] [--ttl 2h] [--allow-replace]`, `join-tokens ls`, `join-tokens show ID`, `join-tokens rm ID` |
+| What to give a new node or agent | `jaunt admin add-config [--format shell\|json\|helm]` |
+
+Things to know:
+
+- `--json` prints the body of the server's answer byte for byte, with these exceptions. A list that needed more than one page (the command follows the `next` cursors up to `--limit`, and reads at most 64 pages) is printed as one re-serialised object with all the rows and the last `next`. `nodes show --json` prints an object made by the command, `{"node": <the node>, "services": [<its services, up to 200 rows>], "services_truncated": <bool>}`. `enrolments lookup --json` prints the answer re-serialised (keys sorted) and without the approval intent. `enrolments approve|reject --json` print only the final answer of the server on standard output; the enrolment and the question go to standard error.
+- Approving or rejecting a server takes the code the agent printed, not an id: the command looks the enrolment up, prints the node name, hostname, address, agent version and the key fingerprints, and asks on a terminal before it decides. Compare the fingerprints with the machine in front of you. `--yes` prints the same and decides without asking; use it only in a script that verified the machine in another way. The enrolment and the question are written to standard error, so a redirected standard output cannot hide the fingerprints from the person who answers. A lookup issues a new approval intent and cancels the previous one of that enrolment, writes an audit event and counts against the lookup limit, so do not run two lookups of one code at the same time; when the intent was replaced the command says so and you run it again.
+- `join-tokens create` prints the secret on standard output, and nothing else goes there; the summary and a reminder go to standard error. The server keeps only a hash, so the secret cannot be shown again. With `--json` the whole answer, secret included, goes to standard output. Redirect it to a file with mode 0600 (`umask 077`) or into your secret store. The `--service` option names a Kubernetes service that the token approves when a node enrolled with it announces it, exactly as `jauntd join-token create --service` does (at most 8, labels as for nodes without the key `name`).
+- `nodes rm`, `services rm`, `services reject`, `enrolments approve`, `enrolments reject` and `join-tokens rm` ask before they change anything (some read the node, the service or the enrolment first, to show you what you are about to change). Without a terminal they stop with exit status 2 unless you pass `--yes`.
+- `services ls --kind` filters the rows after the server's answer and after `--limit`, because the server has no such filter; it cannot be combined with `--json`. Use `resources ls --kind` to filter on the server.
+- Exit status of these commands (`jaunt admin whoami` and `jaunt admin tokens` still return 1 for a missing sign-in): 0 done; 1 the server refused (the message names the HTTP status and the error code) or the command failed; 2 a usage error, found before any request; 3 you are not signed in or the session key is not available (run `jaunt login`).
+- The server limits these routes per caller (see [Limits](#limits)); a `429` is printed as such.
 
 ## Account creation at first login
 

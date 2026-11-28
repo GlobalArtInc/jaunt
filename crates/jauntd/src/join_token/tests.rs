@@ -14,11 +14,118 @@ use tracing_subscriber::Registry;
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
 
-use super::{CreateOptions, JoinTokenAction, TtlError, execute, parse_ttl};
+use super::{CreateOptions, JoinTokenAction, TtlError, execute, parse_labels, parse_ttl};
 use crate::logging::{build_filter, subscriber};
 use crate::node::Terminal;
 
 const NOW: u64 = 1_700_000_000;
+
+const AGREEMENT: &[(&str, &[&str], bool)] = &[
+    ("ttl", &["1s"], true),
+    ("ttl", &["30m"], true),
+    ("ttl", &["7d"], true),
+    ("ttl", &["604800s"], true),
+    ("ttl", &["00000000000001s"], true),
+    ("ttl", &[""], false),
+    ("ttl", &["s"], false),
+    ("ttl", &["0s"], false),
+    ("ttl", &["8d"], false),
+    ("ttl", &["604801s"], false),
+    ("ttl", &["60"], false),
+    ("ttl", &["1w"], false),
+    ("ttl", &["-1h"], false),
+    ("ttl", &["1.5h"], false),
+    ("ttl", &["1 h"], false),
+    ("ttl", &["9999999999999d"], false),
+    ("ttl", &["0000000000000001s"], false),
+    ("label", &["env=prod"], true),
+    ("label", &["a.b-c_d="], true),
+    ("label", &["env=prod", "tier=web"], true),
+    (
+        "label",
+        &[
+            "a=1", "b=1", "c=1", "d=1", "e=1", "f=1", "g=1", "h=1", "i=1", "j=1", "k=1", "l=1",
+            "m=1", "n=1", "o=1", "p=1",
+        ],
+        true,
+    ),
+    (
+        "label",
+        &[
+            "a=1", "b=1", "c=1", "d=1", "e=1", "f=1", "g=1", "h=1", "i=1", "j=1", "k=1", "l=1",
+            "m=1", "n=1", "o=1", "p=1", "q=1",
+        ],
+        false,
+    ),
+    ("label", &["env"], false),
+    ("label", &["=x"], false),
+    ("label", &["Env=x"], false),
+    ("label", &["1env=x"], false),
+    ("label", &["name=x"], false),
+    ("label", &["env=a b"], false),
+    ("label", &["env=a,b"], false),
+    ("label", &["env=\u{e9}"], false),
+    ("label", &["env=a", "env=b"], false),
+    ("service", &["kubernetes:prod-eu"], true),
+    ("service", &["kubernetes:prod-eu@env=prod"], true),
+    (
+        "service",
+        &["kubernetes:prod-eu@team=payments,env=prod"],
+        true,
+    ),
+    ("service", &["kubernetes:a@k="], true),
+    (
+        "service",
+        &["kubernetes:prod-us", "kubernetes:prod-eu@env=prod"],
+        true,
+    ),
+    (
+        "service",
+        &[
+            "kubernetes:c0",
+            "kubernetes:c1",
+            "kubernetes:c2",
+            "kubernetes:c3",
+            "kubernetes:c4",
+            "kubernetes:c5",
+            "kubernetes:c6",
+            "kubernetes:c7",
+        ],
+        true,
+    ),
+    ("service", &["prod-eu"], false),
+    ("service", &["kube:prod-eu"], false),
+    ("service", &["Kubernetes:prod-eu"], false),
+    ("service", &["kubernetes:prod-eu@"], false),
+    ("service", &["kubernetes:prod-eu@env"], false),
+    ("service", &["kubernetes:prod-eu@name=x"], false),
+    ("service", &["kubernetes:prod-eu@env=prod,env=dev"], false),
+    ("service", &["tcp:grafana"], false),
+    ("service", &["postgres:lk"], false),
+    ("service", &["kubernetes:Prod"], false),
+    ("service", &["kubernetes:"], false),
+    ("service", &["kubernetes:a:b"], false),
+    (
+        "service",
+        &["kubernetes:prod-eu", "kubernetes:prod-eu@env=prod"],
+        false,
+    ),
+    (
+        "service",
+        &[
+            "kubernetes:c0",
+            "kubernetes:c1",
+            "kubernetes:c2",
+            "kubernetes:c3",
+            "kubernetes:c4",
+            "kubernetes:c5",
+            "kubernetes:c6",
+            "kubernetes:c7",
+            "kubernetes:c8",
+        ],
+        false,
+    ),
+];
 
 struct Fixture {
     dir: TempDir,
@@ -601,5 +708,19 @@ fn durations_are_whole_numbers_with_a_unit_up_to_seven_days() {
         ("1\u{e9}", Err(TtlError::Malformed)),
     ] {
         assert_eq!(parse_ttl(text), expected, "{text:?}");
+    }
+}
+
+#[test]
+fn the_cli_and_the_daemon_command_accept_and_refuse_the_same_inputs() {
+    let fixture = fixture();
+    for (kind, inputs, accepted) in AGREEMENT {
+        let owned: Vec<String> = inputs.iter().map(|text| (*text).to_owned()).collect();
+        let outcome = match *kind {
+            "ttl" => parse_ttl(inputs[0]).is_ok(),
+            "label" => parse_labels(&owned).is_ok(),
+            _ => run(&fixture, create_cluster(inputs)).code == 0,
+        };
+        assert_eq!(outcome, *accepted, "{kind} {inputs:?}");
     }
 }

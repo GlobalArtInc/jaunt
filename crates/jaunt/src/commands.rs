@@ -16,6 +16,7 @@ use crate::admin::{
     parse_token_source, parse_ttl, read_admin_token, render_created, render_identity,
     render_token_identity, render_token_list, revoke_token, token_whoami, whoami,
 };
+use crate::admin_cli::{AdminOperation, run as run_admin_operation};
 use crate::agent::SshAgent;
 use crate::browser::SystemBrowser;
 use crate::client::{ApiClient, ApiError, is_missing_route};
@@ -315,6 +316,8 @@ pub enum AdminCommand {
         #[command(subcommand)]
         command: TokensCommand,
     },
+    #[command(flatten)]
+    Operation(AdminOperation),
 }
 
 #[derive(Debug, Subcommand)]
@@ -436,7 +439,7 @@ fn failure(message: impl std::fmt::Display) -> ExitCode {
     ExitCode::from(EXIT_FAILED)
 }
 
-fn home_for(environment: &Environment) -> Result<PathBuf, ExitCode> {
+pub(crate) fn home_for(environment: &Environment) -> Result<PathBuf, ExitCode> {
     resolve_home(
         environment.jaunt_home.clone(),
         environment.user_home.clone(),
@@ -963,6 +966,10 @@ pub fn run_admin(args: &AdminArgs, environment: &Environment) -> ExitCode {
         (Some(_), AdminCommand::Tokens { .. }) => usage_error(
             "--token works only with `whoami`: creating, listing and revoking tokens needs your own signed sign-in",
         ),
+        (Some(_), AdminCommand::Operation(_)) => usage_error(
+            "--token works only with `whoami`: this command needs your own signed sign-in",
+        ),
+        (None, AdminCommand::Operation(operation)) => run_admin_operation(operation, environment),
         (None, AdminCommand::Whoami(whoami_args)) => run_admin_whoami(whoami_args, environment),
         (None, AdminCommand::Tokens { command }) => run_tokens(command, environment),
     }

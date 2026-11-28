@@ -1,4 +1,8 @@
 pub mod admin;
+pub mod admin_api;
+pub mod admin_cli;
+pub mod admin_input;
+pub mod admin_render;
 pub mod admin_signature;
 pub mod agent;
 pub mod agent_protocol;

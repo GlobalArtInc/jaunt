@@ -184,6 +184,42 @@ pub struct Behavior {
     pub validity_secs: Option<u64>,
     pub authorize_url: Option<String>,
     pub admin_status: Option<StatusCode>,
+    pub admin_replies: Vec<AdminReply>,
+}
+
+#[derive(Clone)]
+pub struct AdminReply {
+    pub method: &'static str,
+    pub path: String,
+    pub query_has: Option<String>,
+    pub status: u16,
+    pub body: String,
+}
+
+impl AdminReply {
+    pub fn new(method: &'static str, path: &str, status: u16, body: &str) -> AdminReply {
+        AdminReply {
+            method,
+            path: path.to_owned(),
+            query_has: None,
+            status,
+            body: body.to_owned(),
+        }
+    }
+
+    pub fn when_query_has(mut self, text: &str) -> AdminReply {
+        self.query_has = Some(text.to_owned());
+        self
+    }
+
+    fn matches(&self, method: &Method, uri: &Uri) -> bool {
+        self.method == method.as_str()
+            && self.path == uri.path()
+            && self
+                .query_has
+                .as_deref()
+                .is_none_or(|text| uri.query().unwrap_or_default().contains(text))
+    }
 }
 
 #[derive(Default)]
@@ -202,12 +238,14 @@ pub struct Seen {
     pub requests: usize,
     pub admin_requests: Vec<Vec<(String, String)>>,
     pub token_requests: Vec<SeenRequest>,
+    pub admin_calls: Vec<SeenRequest>,
 }
 
 #[derive(Clone, Debug)]
 pub struct SeenRequest {
     pub method: String,
     pub path: String,
+    pub query: Option<String>,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
 }
@@ -372,6 +410,7 @@ fn record_token_request(
         .push(SeenRequest {
             method: method.as_str().to_owned(),
             path: uri.path().to_owned(),
+            query: uri.query().map(str::to_owned),
             headers: captured,
             body: body.to_vec(),
         });
@@ -427,6 +466,50 @@ async fn tokens_revoke_handler(
     } else {
         error_response(StatusCode::NOT_FOUND, "not_found")
     }
+}
+
+async fn scripted_admin_handler(
+    State(shared): State<Arc<Shared>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !uri.path().starts_with("/v1/admin/") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    record_request(&shared);
+    let captured = headers
+        .iter()
+        .filter_map(|(name, value)| {
+            Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned()))
+        })
+        .collect();
+    shared.seen.lock().unwrap().admin_calls.push(SeenRequest {
+        method: method.as_str().to_owned(),
+        path: uri.path().to_owned(),
+        query: uri.query().map(str::to_owned),
+        headers: captured,
+        body: body.to_vec(),
+    });
+    let Some(reply) = shared
+        .behavior
+        .admin_replies
+        .iter()
+        .find(|reply| reply.matches(&method, &uri))
+    else {
+        return error_response(StatusCode::NOT_FOUND, "not_found");
+    };
+    let status = StatusCode::from_u16(reply.status).unwrap();
+    if reply.body.is_empty() {
+        return status.into_response();
+    }
+    (
+        status,
+        [(header::CONTENT_TYPE, "application/json")],
+        reply.body.clone(),
+    )
+        .into_response()
 }
 
 async fn admin_whoami_handler(
@@ -554,6 +637,7 @@ async fn x509_handler(
     shared.seen.lock().unwrap().x509_requests.push(SeenRequest {
         method: method.to_string(),
         path: uri.path().to_owned(),
+        query: uri.query().map(str::to_owned),
         headers: headers
             .iter()
             .map(|(name, value)| {
@@ -681,6 +765,7 @@ impl FakeServer {
                 get(tokens_list_handler).post(tokens_create_handler),
             )
             .route("/v1/admin/tokens/{id}", delete(tokens_revoke_handler))
+            .fallback(scripted_admin_handler)
             .with_state(Arc::clone(&shared));
         let (ready_tx, ready_rx) = mpsc::channel();
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();

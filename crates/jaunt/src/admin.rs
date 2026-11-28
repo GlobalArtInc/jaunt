@@ -119,6 +119,45 @@ pub enum AdminError {
     UnknownToken,
     #[error("{0}")]
     InvalidToken(&'static str),
+    #[error("the server's pages repeat a cursor it already gave, so the list is not shown")]
+    CursorLoop,
+    #[error("{}", describe_server_refusal(*.status, .code.as_deref()))]
+    Server { status: u16, code: Option<String> },
+}
+
+fn describe_server_refusal(status: u16, code: Option<&str>) -> String {
+    let mut text = format!("the server refused the request: HTTP {status}");
+    if let Some(code) = code {
+        text.push(' ');
+        text.push_str(code);
+    }
+    match status {
+        FORBIDDEN => {
+            text.push_str(" (your roles do not grant the administrator right this command needs)")
+        }
+        TOO_MANY => text.push_str(" (too many signed requests, retry later)"),
+        _ => {}
+    }
+    text
+}
+
+pub fn server_error_code(body: &[u8]) -> Option<String> {
+    let code = serde_json::from_slice::<ErrorBody>(body).ok()?.error;
+    let well_formed = !code.is_empty()
+        && code.len() <= 64
+        && code.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'.' | b'-')
+        });
+    well_formed.then_some(code)
+}
+
+pub fn command_refusal(status: u16, body: &[u8]) -> AdminError {
+    let code = server_error_code(body);
+    match (status, code) {
+        (UNAUTHORIZED, _) => AdminError::Refused,
+        (NOT_FOUND, None) => AdminError::NotFound,
+        (status, code) => AdminError::Server { status, code },
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -345,7 +384,7 @@ fn sign_for(
     Ok((target, signed))
 }
 
-fn signed_exchange(
+pub(crate) fn signed_exchange(
     context: &AdminContext<'_>,
     method: Method,
     path: &str,
@@ -557,8 +596,8 @@ mod tests {
 
     use super::{
         AdminError, AdminIdentity, MAX_TOKEN_FILE_BYTES, TokenList, TokenSource, TokenSummary,
-        choose_signer, parse_scope, parse_token_source, parse_ttl, read_admin_token,
-        render_identity, render_token_list,
+        choose_signer, command_refusal, parse_scope, parse_token_source, parse_ttl,
+        read_admin_token, render_identity, render_token_list, server_error_code,
     };
 
     const TOKEN: &str = "jat_AbC-_09xyzQ_s3cr3t-s3cr3t_s3cr3t-s3cr3t_s3cr3t-s3cr3t_Z";
@@ -730,6 +769,45 @@ mod tests {
         };
         assert!(no_key.0.is_some());
         assert!(no_key.to_string().contains("run `jaunt login`"));
+    }
+
+    #[test]
+    fn the_error_code_of_the_server_is_shown_only_when_it_is_a_plain_code() {
+        let long = format!(r#"{{"error":"{}"}}"#, "a".repeat(65));
+        let longest = "a".repeat(64);
+        assert_eq!(
+            server_error_code(format!(r#"{{"error":"{longest}"}}"#).as_bytes()).as_deref(),
+            Some(longest.as_str())
+        );
+        for (body, expected) in [
+            (r#"{"error":"service_approved"}"#, Some("service_approved")),
+            (r#"{"error":"a.b-c_1"}"#, Some("a.b-c_1")),
+            (r#"{"error":"\u001b[2J"}"#, None),
+            (r#"{"error":"Upper"}"#, None),
+            (r#"{"error":""}"#, None),
+            (r#"{"error":"two words"}"#, None),
+            (long.as_str(), None),
+            ("not json", None),
+        ] {
+            assert_eq!(
+                server_error_code(body.as_bytes()).as_deref(),
+                expected,
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_forbidden_refusal_names_the_right_and_a_server_error_names_status_and_code() {
+        let forbidden = command_refusal(403, br#"{"error":"forbidden"}"#).to_string();
+        assert!(forbidden.contains("HTTP 403 forbidden"), "{forbidden}");
+        assert!(forbidden.contains("do not grant"), "{forbidden}");
+        let busy = command_refusal(429, br#"{"error":"too_many_requests"}"#).to_string();
+        assert!(busy.contains("retry later"), "{busy}");
+        let other = command_refusal(409, br#"{"error":"service_approved"}"#).to_string();
+        assert!(other.ends_with("HTTP 409 service_approved"), "{other}");
+        assert!(matches!(command_refusal(404, b""), AdminError::NotFound));
+        assert!(matches!(command_refusal(401, b"{}"), AdminError::Refused));
     }
 
     #[test]

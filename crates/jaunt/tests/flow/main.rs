@@ -1,4 +1,7 @@
 mod admin;
+mod admin_changes;
+mod admin_commands;
+mod admin_fixtures;
 mod admin_tokens;
 mod agent;
 mod agent_faults;
