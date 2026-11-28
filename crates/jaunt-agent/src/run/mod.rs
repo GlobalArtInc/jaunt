@@ -35,7 +35,9 @@ use crate::clock::{Clock, SystemClock, format_utc, unix_secs};
 use crate::db::DbHandler;
 use crate::endpoint::{AgentEndpoint, EndpointError};
 use crate::fsio::running_as_root;
-use crate::kube::{KUBE_LIMITS, KubeHandler, KubeParts, KubernetesUpstream, declares_kubernetes};
+use crate::kube::{
+    ChildSessions, KUBE_LIMITS, KubeHandler, KubeParts, KubernetesUpstream, declares_kubernetes,
+};
 use crate::kube_state::args::ClusterArgs;
 use crate::kube_state::{self, ClusterError};
 use crate::recording::{RecordingParts, Recordings};
@@ -406,19 +408,25 @@ pub async fn run(
         settings.service_certificate_backoff,
     ));
     let local_services = Arc::new(settings.services.clone());
-    let mut handlers = service_handlers(&local_services, env.clock.clone())?;
-    if let Some(kube) = kube_handler(&settings, env.clock.clone())
-        && let Err(error) = handlers.register(StreamKind::Kube, kube)
-    {
-        tracing::error!(target: "jaunt::agent", error = %error, "cannot register the Kubernetes handler");
-    }
-    let handlers = Arc::new(handlers);
     let audit_events = EventSink::new(
         api.clone(),
         env.clock.clone(),
         random_sampler(),
         SINK_LIMITS,
     );
+    let mut handlers = service_handlers(&local_services, env.clock.clone())?;
+    let kube_wiring = KubeWiring {
+        clock: env.clock.clone(),
+        children: api.clone(),
+        recordings: recordings.clone(),
+        events: audit_events.clone(),
+    };
+    if let Some(kube) = kube_handler(&settings, kube_wiring)
+        && let Err(error) = handlers.register(StreamKind::Kube, kube)
+    {
+        tracing::error!(target: "jaunt::agent", error = %error, "cannot register the Kubernetes handler");
+    }
+    let handlers = Arc::new(handlers);
     let (directory, directory_changes) = watch::channel(Arc::new(ServiceDirectory::default()));
     let (served, served_changes) = watch::channel(None);
     tunnel_config.follow_served_kinds(served_changes);
@@ -567,15 +575,25 @@ pub async fn run(
     }
 }
 
-fn kube_handler(settings: &RunSettings, clock: Arc<dyn Clock>) -> Option<Arc<dyn ServiceHandler>> {
+struct KubeWiring {
+    clock: Arc<dyn Clock>,
+    children: Arc<dyn ChildSessions>,
+    recordings: Recordings,
+    events: EventSink,
+}
+
+fn kube_handler(settings: &RunSettings, wiring: KubeWiring) -> Option<Arc<dyn ServiceHandler>> {
     if !declares_kubernetes(&settings.services) {
         return None;
     }
     let parts = KubeParts {
         upstream: &settings.kube_upstream,
         services: &settings.services,
-        clock,
+        clock: wiring.clock,
         limits: KUBE_LIMITS,
+        children: wiring.children,
+        recordings: wiring.recordings,
+        events: wiring.events,
     };
     match KubeHandler::new(parts) {
         Ok(handler) => Some(Arc::new(handler)),

@@ -11,13 +11,13 @@ use http::{HeaderMap, Method, Request, StatusCode};
 use jaunt_proto::{
     AGENT_CAPABILITIES_PATH, AGENT_EVENTS_INVALID_SESSION, AGENT_EVENTS_PATH,
     AGENT_SERVICE_AUTHORIZE_PATH, AGENT_SERVICE_CERTIFICATE_PATH, AGENT_SERVICE_END_PATH,
-    AGENT_SERVICES_PATH, AGENT_SESSION_ACCOUNT_PATH, AGENT_TRUST_V3_PATH, AccountReport,
-    AgentCapabilities, AgentEventBatch, AgentEventsAccepted, AgentEventsRefusal, AgentTrust,
-    AgentTrustV2, AgentTrustV3, AuthorizeRequest, AuthorizeResponse, ErrorBody, NodeServices,
-    RecordingAck, RecordingChunk, RecordingComplete, RecordingReceipt, RenewRequest, RenewResponse,
-    ServiceAnnouncement, ServiceAuthorizeRequest, ServiceAuthorizeResponse,
-    ServiceCertificateRequest, ServiceCertificateResponse, ServiceEnd, SessionEnd,
-    SessionEndOutcome, TrustedX509Root, recording_chunks_path, recording_complete_path,
+    AGENT_SERVICES_PATH, AGENT_SESSION_ACCOUNT_PATH, AGENT_SESSION_CHILD_PATH, AGENT_TRUST_V3_PATH,
+    AccountReport, AgentCapabilities, AgentEventBatch, AgentEventsAccepted, AgentEventsRefusal,
+    AgentTrust, AgentTrustV2, AgentTrustV3, AuthorizeRequest, AuthorizeResponse, ChildSessionGrant,
+    ChildSessionRequest, ErrorBody, NodeServices, RecordingAck, RecordingChunk, RecordingComplete,
+    RecordingReceipt, RenewRequest, RenewResponse, ServiceAnnouncement, ServiceAuthorizeRequest,
+    ServiceAuthorizeResponse, ServiceCertificateRequest, ServiceCertificateResponse, ServiceEnd,
+    SessionEnd, SessionEndOutcome, TrustedX509Root, recording_chunks_path, recording_complete_path,
 };
 use jaunt_tunnel::{ALPN_AGENT_API, Keepalive};
 use rustls::ClientConfig;
@@ -262,6 +262,14 @@ impl AgentApi {
         request: &ServiceAuthorizeRequest,
     ) -> Result<ServiceAuthorizeResponse, ApiError> {
         self.post_json(AGENT_SERVICE_AUTHORIZE_PATH, request, Retry::OnlyUnsent)
+            .await
+    }
+
+    pub async fn open_child_session(
+        &self,
+        request: &ChildSessionRequest,
+    ) -> Result<ChildSessionGrant, ApiError> {
+        self.post_json(AGENT_SESSION_CHILD_PATH, request, Retry::OnlyUnsent)
             .await
     }
 

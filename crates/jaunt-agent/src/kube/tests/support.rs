@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -11,12 +12,13 @@ use std::time::{Duration, SystemTime};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
-use http::header::{AUTHORIZATION, HOST};
+use http::header::{AUTHORIZATION, HOST, SEC_WEBSOCKET_PROTOCOL, UPGRADE};
 use http::{HeaderMap, Method, Request, Response, StatusCode};
 use http_body::{Body, Frame};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::service::service_fn;
+use hyper::upgrade::Upgraded;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use jaunt_proto::{
     AgentEvent, AgentEventBatch, AgentEventValue, AgentEventsAccepted, KubeAccess, KubernetesAudit,
@@ -35,7 +37,9 @@ use tokio_rustls::client::TlsStream;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tokio_util::sync::CancellationToken;
 
+use super::exec_support::{FakeChildren, FakeRecordings, recordings};
 use crate::kube::{KUBE_LIMITS, KubeHandler, KubeLimits, KubeParts, KubernetesUpstream};
+use crate::recording::{RecordingLimits, Recordings};
 use crate::run::api::{ApiError, EventsAnswer};
 use crate::runtime::events::{EventSink, EventTransport, SINK_LIMITS, SinkLimits};
 use crate::runtime::handler::{
@@ -200,6 +204,21 @@ struct ApiState {
     download_produced: Arc<AtomicU64>,
     connections: Mutex<Vec<tokio::task::AbortHandle>>,
     handshakes: Mutex<Vec<rustls::HandshakeKind>>,
+    switches: Mutex<VecDeque<Switch>>,
+    switch_gate: Notify,
+    upgraded: mpsc::UnboundedSender<TokioIo<Upgraded>>,
+    authority: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Switch {
+    pub status: Option<u16>,
+    pub protocol: Option<String>,
+    pub extensions: Option<String>,
+    pub upgrade: Option<String>,
+    pub connection: Option<String>,
+    pub body: Option<String>,
+    pub hold: bool,
 }
 
 #[derive(Debug)]
@@ -232,6 +251,7 @@ pub struct FakeApi {
     state: Arc<ApiState>,
     certificate: Arc<SwappableCertificate>,
     accepting: JoinHandle<()>,
+    upgraded: tokio::sync::Mutex<mpsc::UnboundedReceiver<TokioIo<Upgraded>>>,
     _dir: tempfile::TempDir,
 }
 
@@ -296,6 +316,7 @@ impl FakeApi {
         let acceptor = TlsAcceptor::from(Arc::new(config));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let (upgraded_sender, upgraded) = mpsc::unbounded_channel();
         let state = Arc::new(ApiState {
             token: Mutex::new(TOKEN.to_owned()),
             seen: Mutex::new(Vec::new()),
@@ -309,6 +330,10 @@ impl FakeApi {
             download_produced: Arc::new(AtomicU64::new(0)),
             connections: Mutex::new(Vec::new()),
             handshakes: Mutex::new(Vec::new()),
+            switches: Mutex::new(VecDeque::new()),
+            switch_gate: Notify::new(),
+            upgraded: upgraded_sender,
+            authority: addr.to_string(),
         });
         let shared = Arc::clone(&state);
         let accepting = tokio::spawn(async move {
@@ -342,6 +367,7 @@ impl FakeApi {
                     } else {
                         hyper::server::conn::http1::Builder::new()
                             .serve_connection(io, service)
+                            .with_upgrades()
                             .await
                     };
                     drop(served);
@@ -360,8 +386,28 @@ impl FakeApi {
             state,
             certificate,
             accepting,
+            upgraded: tokio::sync::Mutex::new(upgraded),
             _dir: dir,
         }
+    }
+
+    pub fn script_switch(&self, switch: Switch) {
+        self.state.switches.lock().unwrap().push_back(switch);
+    }
+
+    pub fn release_switch(&self) {
+        self.state.switch_gate.notify_one();
+    }
+
+    pub fn connections_accepted(&self) -> usize {
+        self.state.connections.lock().unwrap().len()
+    }
+
+    pub async fn next_upgrade(&self) -> TokioIo<Upgraded> {
+        let mut upgraded = self.upgraded.lock().await;
+        soon("an upgraded connection at the API server", upgraded.recv())
+            .await
+            .unwrap()
     }
 
     pub fn upstream(&self) -> KubernetesUpstream {
@@ -522,6 +568,9 @@ async fn answer(state: &ApiState, request: Request<Incoming>) -> Response<TestBo
     if !authorized {
         return reply(StatusCode::UNAUTHORIZED, TestBody::text("{\"code\":401}"));
     }
+    if request.headers().contains_key(UPGRADE) {
+        return switch(state, request).await;
+    }
     let name = request
         .uri()
         .path()
@@ -589,6 +638,81 @@ async fn answer(state: &ApiState, request: Request<Incoming>) -> Response<TestBo
     }
 }
 
+async fn switch(state: &ApiState, mut request: Request<Incoming>) -> Response<TestBody> {
+    let script = state
+        .switches
+        .lock()
+        .unwrap()
+        .pop_front()
+        .unwrap_or_default();
+    if script.hold {
+        state.switch_gate.notified().await;
+    }
+    let status = script.status.unwrap_or(101);
+    if status != 101 {
+        let body = script.body.unwrap_or_default();
+        let mut response = reply(StatusCode::from_u16(status).unwrap(), TestBody::text(&body));
+        response.headers_mut().insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/json"),
+        );
+        return response;
+    }
+    let headers = request.headers().clone();
+    let host = headers.get(HOST).and_then(|value| value.to_str().ok());
+    if host != Some(state.authority.as_str()) {
+        return reply(
+            StatusCode::MISDIRECTED_REQUEST,
+            TestBody::text("{\"host\":\"not the API server\"}"),
+        );
+    }
+    let mut response = reply(StatusCode::SWITCHING_PROTOCOLS, TestBody::empty());
+    let answered = response.headers_mut();
+    let connection = script.connection.unwrap_or_else(|| "Upgrade".to_owned());
+    if !connection.is_empty() {
+        answered.insert(http::header::CONNECTION, connection.parse().unwrap());
+    }
+    let upgrade = script.upgrade.unwrap_or_else(|| {
+        headers
+            .get(UPGRADE)
+            .map(|value| value.to_str().unwrap().to_owned())
+            .unwrap_or_default()
+    });
+    answered.insert(UPGRADE, upgrade.parse().unwrap());
+    answered.insert(
+        http::header::SEC_WEBSOCKET_ACCEPT,
+        http::HeaderValue::from_static("accepted-by-the-api"),
+    );
+    let protocol = script.protocol.or_else(|| {
+        headers
+            .get(SEC_WEBSOCKET_PROTOCOL)
+            .map(|value| value.to_str().unwrap().to_owned())
+    });
+    if let Some(protocol) = protocol.filter(|protocol| !protocol.is_empty()) {
+        answered.insert(SEC_WEBSOCKET_PROTOCOL, protocol.parse().unwrap());
+    }
+    if let Some(extensions) = script.extensions {
+        answered.insert(
+            http::header::SEC_WEBSOCKET_EXTENSIONS,
+            extensions.parse().unwrap(),
+        );
+    }
+    if headers.contains_key("x-stream-protocol-version") {
+        answered.insert(
+            "x-stream-protocol-version",
+            http::HeaderValue::from_static("v4.channel.k8s.io"),
+        );
+    }
+    let on_upgrade = hyper::upgrade::on(&mut request);
+    let upgraded = state.upgraded.clone();
+    tokio::spawn(async move {
+        if let Ok(io) = on_upgrade.await {
+            drop(upgraded.send(TokioIo::new(io)));
+        }
+    });
+    response
+}
+
 #[derive(Default)]
 pub struct CapturedEvents {
     batches: Mutex<Vec<AgentEventBatch>>,
@@ -606,6 +730,15 @@ impl CapturedEvents {
             .unwrap()
             .iter()
             .flat_map(|batch| batch.events.clone())
+            .collect()
+    }
+
+    pub fn dropped(&self) -> Vec<jaunt_proto::DroppedEvents> {
+        self.batches
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|batch| batch.dropped.clone())
             .collect()
     }
 
@@ -658,6 +791,8 @@ pub struct Options {
     pub mode: KubernetesAudit,
     pub sink: SinkLimits,
     pub upstream: Option<KubernetesUpstream>,
+    pub recording: RecordingLimits,
+    pub client_buffer: usize,
 }
 
 impl Default for Options {
@@ -670,6 +805,12 @@ impl Default for Options {
                 ..SINK_LIMITS
             },
             upstream: None,
+            recording: RecordingLimits {
+                session_queue_bytes: 64 * 1024 * 1024,
+                memory_budget_bytes: 256 * 1024 * 1024,
+                max_uploads: 8,
+            },
+            client_buffer: 64 * 1024,
         }
     }
 }
@@ -680,7 +821,11 @@ pub struct Kube {
     pub sink: EventSink,
     pub captured: Arc<CapturedEvents>,
     pub api: FakeApi,
+    pub children: Arc<FakeChildren>,
+    pub recorded: Arc<FakeRecordings>,
+    pub recordings: Recordings,
     agent_pki: TestPki,
+    client_buffer: usize,
     _stop: tokio_util::sync::DropGuard,
 }
 
@@ -692,6 +837,7 @@ pub enum Alpn {
 
 pub struct Session {
     pub cancel: CancellationToken,
+    pub reason: EndReason,
     pub serving: JoinHandle<Result<ServiceOutcome, HandlerError>>,
     pub tls: Option<TlsStream<DuplexStream>>,
 }
@@ -742,11 +888,17 @@ impl Kube {
             }],
         };
         let upstream = options.upstream.unwrap_or_else(|| api.upstream());
+        let children = Arc::new(FakeChildren::default());
+        let recorded = Arc::new(FakeRecordings::default());
+        let recordings = recordings(recorded.clone(), clock.clone(), options.recording);
         let handler = KubeHandler::new(KubeParts {
             upstream: &upstream,
             services: &services,
             clock: clock.clone(),
             limits: options.limits,
+            children: children.clone(),
+            recordings: recordings.clone(),
+            events: sink.clone(),
         })
         .unwrap();
         Self {
@@ -755,7 +907,11 @@ impl Kube {
             sink,
             captured,
             api,
+            children,
+            recorded,
+            recordings,
             agent_pki: TestPki::new(),
+            client_buffer: options.client_buffer,
             _stop: stop.drop_guard(),
         }
     }
@@ -765,7 +921,7 @@ impl Kube {
     }
 
     pub async fn open_as(&self, user_id: &str, access: ServiceAccess, alpn: Alpn) -> Session {
-        let (client_io, agent_io) = tokio::io::duplex(64 * 1024);
+        let (client_io, agent_io) = tokio::io::duplex(self.client_buffer);
         let (chain, key) = self.agent_pki.server_leaf(DNS_NAME);
         let mut server =
             ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
@@ -775,6 +931,7 @@ impl Kube {
                 .with_single_cert(chain, key)
                 .unwrap();
         server.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        server.send_tls13_tickets = 0;
         let mut client =
             ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
                 .with_protocol_versions(&[&rustls::version::TLS13])
@@ -807,12 +964,13 @@ impl Kube {
             prepared: None,
         };
         let cancel = CancellationToken::new();
+        let reason = EndReason::default();
         let session = ServiceSession {
             session_id: SESSION.to_owned(),
             service: ServiceName::new(CLUSTER).unwrap(),
             dns_name: DNS_NAME.to_owned(),
             cancel: cancel.clone(),
-            reason: EndReason::default(),
+            reason: reason.clone(),
             events: self.sink.session(SESSION),
         };
         let grant = ServiceGrant {
@@ -823,6 +981,7 @@ impl Kube {
         let serving = tokio::spawn(self.handler.serve(connection, grant, session));
         Session {
             cancel,
+            reason,
             serving,
             tls: Some(connected.unwrap()),
         }

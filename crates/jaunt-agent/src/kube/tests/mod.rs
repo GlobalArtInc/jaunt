@@ -1,4 +1,6 @@
 mod events;
+mod exec_rules;
+pub(crate) mod exec_support;
 mod identity;
 mod limits;
 mod requests;
@@ -6,4 +8,5 @@ mod runtime;
 mod streaming;
 pub(crate) mod support;
 mod units;
+mod upgrades;
 mod upstream;

@@ -33,6 +33,7 @@ pub(crate) enum End {
     Disabled,
     GaveUp,
     Shutdown,
+    Unused,
 }
 
 impl End {
@@ -44,8 +45,30 @@ impl End {
             End::Disabled => "recording_disabled",
             End::GaveUp => "retry_window_exceeded",
             End::Shutdown => "agent_shutdown",
+            End::Unused => "not_used",
         }
     }
+
+    fn loses_recording(self) -> bool {
+        !matches!(self, End::Stored | End::Unused)
+    }
+}
+
+pub(crate) type LostHook = Box<dyn Fn() + Send + Sync>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Recorded {
+    Kept,
+    Gone,
+    Failed { first: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Concluded {
+    Complete,
+    Incomplete,
+    Lost,
+    Failed { first: bool },
 }
 
 struct Slot {
@@ -83,10 +106,11 @@ pub(crate) struct Shared {
     slot: Mutex<Slot>,
     budget: Arc<Budget>,
     wake: Notify,
+    lost: Option<LostHook>,
 }
 
 impl Shared {
-    pub(crate) fn new(queue_bytes: usize, budget: Arc<Budget>) -> Self {
+    pub(crate) fn new(queue_bytes: usize, budget: Arc<Budget>, lost: Option<LostHook>) -> Self {
         Self {
             slot: Mutex::new(Slot {
                 recorder: None,
@@ -102,6 +126,7 @@ impl Shared {
             }),
             budget,
             wake: Notify::new(),
+            lost,
         }
     }
 
@@ -185,6 +210,11 @@ impl Shared {
         slot.recorder = None;
         slot.manifest = None;
         slot.end = Some(end);
+        if end.loses_recording()
+            && let Some(lost) = &self.lost
+        {
+            lost();
+        }
         true
     }
 
@@ -226,6 +256,79 @@ impl Shared {
         let after = slot.queue.pending_bytes();
         self.budget.release(before.saturating_sub(after));
         Ok(())
+    }
+
+    pub(crate) fn record(
+        &self,
+        work: impl FnOnce(&mut Option<Recorder>) -> Result<(), RecordError>,
+    ) -> Recorded {
+        let mut slot = self.lock();
+        if slot.end.is_some() || slot.manifest.is_some() {
+            return Recorded::Gone;
+        }
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            work(&mut slot.recorder)?;
+            Ok::<_, RecordError>(slot.recorder.as_mut().map(Recorder::take_chunks))
+        }));
+        let (wake, recorded) = match outcome {
+            Ok(Ok(Some(chunks))) => (self.absorb(&mut slot, chunks), Recorded::Kept),
+            Ok(Ok(None)) => (false, Recorded::Kept),
+            Ok(Err(_)) | Err(_) => (
+                true,
+                Recorded::Failed {
+                    first: self.end_locked(&mut slot, End::Failed),
+                },
+            ),
+        };
+        drop(slot);
+        if wake {
+            self.wake.notify_one();
+        }
+        recorded
+    }
+
+    pub(crate) fn conclude(
+        &self,
+        finished_at: SystemTime,
+        incomplete: bool,
+        work: impl FnOnce(&mut Option<Recorder>) -> Result<SessionManifest, RecordError>,
+    ) -> Concluded {
+        let mut slot = self.lock();
+        slot.finished_at = Some(finished_at);
+        let concluded = if slot.end.is_some() || slot.manifest.is_some() {
+            Concluded::Lost
+        } else {
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                let manifest = work(&mut slot.recorder)?;
+                let chunks = slot
+                    .recorder
+                    .take()
+                    .map(|mut recorder| recorder.take_chunks())
+                    .unwrap_or_default();
+                Ok::<_, RecordError>((manifest, chunks))
+            }));
+            match outcome {
+                Ok(Ok((mut manifest, chunks))) => {
+                    self.absorb(&mut slot, chunks);
+                    slot.queue.mark_manifest(&mut manifest);
+                    manifest.dropped_chunks = manifest.dropped_chunks.saturating_add(slot.withheld);
+                    manifest.incomplete = manifest.incomplete || slot.withheld > 0 || incomplete;
+                    let concluded = if manifest.incomplete {
+                        Concluded::Incomplete
+                    } else {
+                        Concluded::Complete
+                    };
+                    slot.manifest = Some(manifest);
+                    concluded
+                }
+                Ok(Err(_)) | Err(_) => Concluded::Failed {
+                    first: self.end_locked(&mut slot, End::Failed),
+                },
+            }
+        };
+        drop(slot);
+        self.wake.notify_one();
+        concluded
     }
 
     pub(crate) fn flush(&self) -> Result<(), RecordError> {

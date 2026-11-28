@@ -17,6 +17,7 @@ use rustls::{ClientConfig, RootCertStore};
 use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
 
 use super::KubeLimits;
 use super::body::RequestBody;
@@ -27,6 +28,7 @@ const IN_CLUSTER_URL: &str = "https://kubernetes.default.svc";
 const IN_CLUSTER_CA: &str = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt";
 const IN_CLUSTER_TOKEN: &str = "/var/run/secrets/kubernetes.io/serviceaccount/token";
 const ALPN_H2: &[u8] = b"h2";
+const ALPN_HTTP1: &[u8] = b"http/1.1";
 const MAX_CA_BYTES: u64 = 1024 * 1024;
 const MAX_RESPONSE_HEADER_BYTES: u32 = 1024 * 1024;
 const FAILURE_LOG_EVERY: Duration = Duration::from_secs(60);
@@ -66,6 +68,10 @@ pub enum UpstreamError {
     Handshake(String),
     #[error("the Kubernetes API server did not agree to HTTP/2")]
     NotHttp2,
+    #[error("the Kubernetes API server did not agree to HTTP/1.1 for an upgrade")]
+    NotHttp1,
+    #[error("the HTTP/1.1 handshake with the Kubernetes API server failed: {0}")]
+    Http1(#[source] hyper::Error),
     #[error("the HTTP/2 handshake with the Kubernetes API server failed: {0}")]
     Http2(#[source] hyper::Error),
     #[error("the request to the Kubernetes API server failed: {0}")]
@@ -87,6 +93,8 @@ impl UpstreamError {
             Self::ConnectTimeout => "connect_timeout",
             Self::Handshake(_) => "handshake",
             Self::NotHttp2 => "not_http2",
+            Self::NotHttp1 => "not_http1",
+            Self::Http1(_) => "http1",
             Self::Http2(_) => "http2",
             Self::Request(_) => "request",
             Self::PoolClosed => "pool_closed",
@@ -224,6 +232,10 @@ impl Upstream {
 
     pub(crate) fn bearer(&self) -> Option<HeaderValue> {
         self.token.bearer()
+    }
+
+    pub(crate) fn authority(&self) -> &Authority {
+        &self.target.authority
     }
 
     pub(crate) fn uri(&self, path: &PathAndQuery) -> Option<Uri> {
@@ -375,10 +387,26 @@ impl Upstream {
         }
     }
 
-    async fn dial(
+    pub(crate) async fn connect_upgrade(&self) -> Result<TlsStream<TcpStream>, UpstreamError> {
+        let mut config = (*self.tls()?).clone();
+        config.alpn_protocols = vec![ALPN_HTTP1.to_vec()];
+        let now = self.clock.now();
+        let deadline = now.checked_add(self.limits.connect_timeout).unwrap_or(now);
+        let stream = tokio::select! {
+            () = self.clock.sleep_until(deadline) => return Err(UpstreamError::ConnectTimeout),
+            opened = self.open_tls(Arc::new(config)) => opened?,
+        };
+        match stream.get_ref().1.alpn_protocol() {
+            None => Ok(stream),
+            Some(protocol) if protocol == ALPN_HTTP1 => Ok(stream),
+            Some(_) => Err(UpstreamError::NotHttp1),
+        }
+    }
+
+    async fn open_tls(
         &self,
         tls: Arc<ClientConfig>,
-    ) -> Result<SendRequest<RequestBody>, UpstreamError> {
+    ) -> Result<TlsStream<TcpStream>, UpstreamError> {
         let tcp = TcpStream::connect((self.target.host.as_str(), self.target.port))
             .await
             .map_err(|error| UpstreamError::Connect(error.kind()))?;
@@ -389,10 +417,17 @@ impl Upstream {
                 "cannot disable Nagle's algorithm on the connection to the Kubernetes API server"
             );
         }
-        let stream = TlsConnector::from(tls)
+        TlsConnector::from(tls)
             .connect(self.target.server_name.clone(), tcp)
             .await
-            .map_err(|error| UpstreamError::Handshake(error.to_string()))?;
+            .map_err(|error| UpstreamError::Handshake(error.to_string()))
+    }
+
+    async fn dial(
+        &self,
+        tls: Arc<ClientConfig>,
+    ) -> Result<SendRequest<RequestBody>, UpstreamError> {
+        let stream = self.open_tls(tls).await?;
         if stream.get_ref().1.alpn_protocol() != Some(ALPN_H2) {
             return Err(UpstreamError::NotHttp2);
         }

@@ -1,4 +1,5 @@
 mod budget;
+mod exec;
 mod session;
 mod upload;
 
@@ -14,7 +15,9 @@ use jaunt_proto::{
     BoxFuture, RecordingAck, RecordingChunk, RecordingComplete, RecordingReceipt,
     SessionPermissions,
 };
-use jaunt_record::{Clock as CastClock, DEFAULT_QUEUE_MAX_BYTES, SystemClock as CastSystemClock};
+use jaunt_record::{
+    CHUNK_TARGET_BYTES, Clock as CastClock, DEFAULT_QUEUE_MAX_BYTES, SystemClock as CastSystemClock,
+};
 use jaunt_ssh::{ObserverFactory, SessionInfo, SessionObserver};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
@@ -22,7 +25,9 @@ use tokio_util::sync::CancellationToken;
 use crate::clock::{Clock, unix_secs};
 use crate::run::api::{AgentApi, ApiError};
 use budget::Budget;
+pub(crate) use exec::{ExecEnd, ExecIdentity, ExecRecording};
 use session::{CastIdentity, Discard, End, SessionRecorder, Shared};
+pub(crate) use session::{Concluded, LostHook};
 use upload::Uploader;
 
 pub const DEFAULT_SESSION_QUEUE_BYTES: usize = DEFAULT_QUEUE_MAX_BYTES;
@@ -118,22 +123,24 @@ pub(crate) struct Service {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NotStarted {
+pub(crate) enum NotStarted {
     ShuttingDown,
     Disabled,
     TooMany,
     BadSessionId,
     NoRuntime,
+    NoSpace,
 }
 
 impl NotStarted {
-    fn reason(self) -> &'static str {
+    pub(crate) fn reason(self) -> &'static str {
         match self {
             NotStarted::ShuttingDown => "agent_shutdown",
             NotStarted::Disabled => "recording_disabled",
             NotStarted::TooMany => "too_many_uploads",
             NotStarted::BadSessionId => "bad_session_id",
             NotStarted::NoRuntime => "no_runtime",
+            NotStarted::NoSpace => "no_space",
         }
     }
 }
@@ -213,28 +220,9 @@ impl Service {
         session: &SessionInfo,
         permissions: &SessionPermissions,
     ) -> Result<SessionRecorder, NotStarted> {
-        if self.shutting_down() {
-            return Err(NotStarted::ShuttingDown);
-        }
-        if self.disabled(self.clock.now()) {
-            return Err(NotStarted::Disabled);
-        }
-        if !path_safe(&session.session_id) {
-            return Err(NotStarted::BadSessionId);
-        }
-        let runtime = tokio::runtime::Handle::try_current().map_err(|_| NotStarted::NoRuntime)?;
-        let permit = Arc::clone(&self.uploaders)
-            .try_acquire_owned()
-            .map_err(|_| NotStarted::TooMany)?;
-        let shared = Arc::new(Shared::new(
-            self.limits.session_queue_bytes,
-            Arc::clone(&self.budget),
-        ));
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        Self::lock(&self.live).insert(id, Arc::clone(&shared));
-        let clock = Arc::clone(&self.clock);
-        let observer = SessionRecorder::new(
-            Arc::clone(&shared),
+        let shared = self.start(&session.session_id, None)?;
+        Ok(SessionRecorder::new(
+            shared,
             CastIdentity {
                 session_id: session.session_id.clone(),
                 node: self.node_id.clone(),
@@ -245,17 +233,68 @@ impl Service {
                 pty_allowed: permissions.pty,
             },
             (self.cast_clocks)(),
-            clock,
-        );
+            Arc::clone(&self.clock),
+        ))
+    }
+
+    fn can_start(&self) -> bool {
+        !self.shutting_down()
+            && !self.disabled(self.clock.now())
+            && self.uploaders.available_permits() > 0
+            && self.budget.has_room(CHUNK_TARGET_BYTES)
+    }
+
+    fn open_exec(
+        self: &Arc<Self>,
+        identity: ExecIdentity,
+        lost: LostHook,
+    ) -> Result<ExecRecording, NotStarted> {
+        if !self.budget.has_room(CHUNK_TARGET_BYTES) {
+            return Err(NotStarted::NoSpace);
+        }
+        let shared = self.start(&identity.session_id, Some(lost))?;
+        Ok(ExecRecording::new(
+            shared,
+            identity,
+            self.node_id.clone(),
+            (self.cast_clocks)(),
+        ))
+    }
+
+    fn start(
+        self: &Arc<Self>,
+        session_id: &str,
+        lost: Option<LostHook>,
+    ) -> Result<Arc<Shared>, NotStarted> {
+        if self.shutting_down() {
+            return Err(NotStarted::ShuttingDown);
+        }
+        if self.disabled(self.clock.now()) {
+            return Err(NotStarted::Disabled);
+        }
+        if !path_safe(session_id) {
+            return Err(NotStarted::BadSessionId);
+        }
+        let runtime = tokio::runtime::Handle::try_current().map_err(|_| NotStarted::NoRuntime)?;
+        let permit = Arc::clone(&self.uploaders)
+            .try_acquire_owned()
+            .map_err(|_| NotStarted::TooMany)?;
+        let shared = Arc::new(Shared::new(
+            self.limits.session_queue_bytes,
+            Arc::clone(&self.budget),
+            lost,
+        ));
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        Self::lock(&self.live).insert(id, Arc::clone(&shared));
         let uploader = Uploader {
             service: Arc::clone(self),
-            shared,
-            session_id: session.session_id.clone(),
+            shared: Arc::clone(&shared),
+            session_id: session_id.to_owned(),
             id,
             _permit: permit,
         };
         runtime.spawn(uploader.run());
-        Ok(observer)
+        Ok(shared)
     }
 }
 
@@ -292,6 +331,18 @@ impl Recordings {
 
     pub fn begin_shutdown(&self) {
         self.service.begin_shutdown();
+    }
+
+    pub(crate) fn can_start(&self) -> bool {
+        self.service.can_start()
+    }
+
+    pub(crate) fn open_exec(
+        &self,
+        identity: ExecIdentity,
+        lost: LostHook,
+    ) -> Result<ExecRecording, NotStarted> {
+        self.service.open_exec(identity, lost)
     }
 
     pub async fn drain(&self) -> bool {

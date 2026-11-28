@@ -224,7 +224,7 @@ async fn upgrades_and_other_methods_get_a_status_and_never_reach_the_api() {
                 &format!("{}Connection: Upgrade\r\nUpgrade: SPDY/3.1\r\n", host()),
             ),
             403,
-            "not available yet",
+            "kubectl 1.30 or newer",
         ),
         (
             get(
@@ -235,7 +235,7 @@ async fn upgrades_and_other_methods_get_a_status_and_never_reach_the_api() {
                 ),
             ),
             403,
-            "not available yet",
+            "no subprotocol",
         ),
         (
             get(
@@ -243,7 +243,50 @@ async fn upgrades_and_other_methods_get_a_status_and_never_reach_the_api() {
                 &format!("{}Connection: Upgrade\r\nUpgrade: websocket\r\n", host()),
             ),
             403,
-            "not available yet",
+            "only exec, attach and port-forward",
+        ),
+        (
+            get(
+                "/api/v1/nodes/n1/proxy/exec/default/web/c?command=sh",
+                &format!("{}Connection: Upgrade\r\nUpgrade: websocket\r\n", host()),
+            ),
+            403,
+            "only exec, attach and port-forward",
+        ),
+        (
+            get(
+                &exec,
+                &format!("{}Connection: Upgrade\r\nUpgrade: h2c\r\n", host()),
+            ),
+            403,
+            "only exec, attach and port-forward",
+        ),
+        (get(&exec, &host()), 400, "malformed"),
+        (
+            get(
+                &exec,
+                &format!(
+                    "{}Connection: Upgrade\r\nUpgrade: websocket\r\nUpgrade: SPDY/3.1\r\n",
+                    host()
+                ),
+            ),
+            400,
+            "malformed",
+        ),
+        (
+            [
+                get(
+                    &exec,
+                    &format!(
+                        "{}Connection: Upgrade\r\nUpgrade: websocket\r\nContent-Length: 4\r\n",
+                        host()
+                    ),
+                ),
+                b"abcd".to_vec(),
+            ]
+            .concat(),
+            400,
+            "malformed",
         ),
         (
             format!("OPTIONS {PODS} HTTP/1.1\r\n{}\r\n", host()).into_bytes(),
@@ -261,6 +304,8 @@ async fn upgrades_and_other_methods_get_a_status_and_never_reach_the_api() {
         assert_eq!(got, status, "{shown}: {body}");
         assert!(message(&body).contains(says), "{shown}: {body}");
     }
+    assert!(kube_api.children.opened().is_empty());
+    assert_eq!(kube_api.api.connections_accepted(), 0);
 
     let mut h2_session = kube_api.open(alice(), Alpn::H2).await;
     let mut client = h2(h2_session.take()).await;

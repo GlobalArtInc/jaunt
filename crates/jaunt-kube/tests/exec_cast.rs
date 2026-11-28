@@ -179,6 +179,32 @@ fn an_oversize_status_is_refused_and_marked_malformed() {
     assert_eq!(cast.status(), ExecStatus::Malformed);
 }
 
+#[test]
+fn the_status_can_be_observed_without_a_recorder_and_other_channels_are_ignored() {
+    let mut cast = ExecCast::new(ChannelProtocol::V5, false);
+    cast.observe_status(&message(STDOUT, b"output")).unwrap();
+    cast.observe_status(&[]).unwrap();
+    cast.observe_status(&[255, STDIN]).unwrap();
+    assert_eq!(cast.status(), ExecStatus::Missing);
+    let (head, tail) = EXIT_THREE.split_at(10);
+    cast.observe_status(&message(STATUS, head)).unwrap();
+    cast.observe_status(&message(STATUS, tail)).unwrap();
+    assert_eq!(cast.status(), ExecStatus::Exited(3));
+    assert!(matches!(
+        cast.observe_status(&[255, 1, 2]),
+        Err(ExecCastError::Channel(_))
+    ));
+    let mut oversize = ExecCast::new(ChannelProtocol::V4, false);
+    oversize
+        .observe_status(&message(STATUS, &vec![b' '; MAX_STATUS_BYTES]))
+        .unwrap();
+    assert_eq!(
+        oversize.observe_status(&message(STATUS, b"x")),
+        Err(ExecCastError::StatusTooLarge)
+    );
+    assert_eq!(oversize.status(), ExecStatus::Malformed);
+}
+
 type ResizeCase<'a> = (&'a [&'a [u8]], &'a [&'a str], bool);
 
 fn resize_events(text: &str) -> Vec<String> {
@@ -348,4 +374,17 @@ fn a_bad_close_signal_is_an_error_and_wrong_way_channels_are_ignored() {
     assert_eq!(outcome.status, ExecStatus::Missing);
     let text = cast_text(&recorder.take_chunks());
     assert!(!text.contains("spoofed"), "{text}");
+}
+
+#[test]
+fn a_status_given_by_the_caller_decides_the_exit_code_of_the_recording() {
+    let (mut recorder, _) = recorder(false);
+    let mut cast = ExecCast::new(ChannelProtocol::V5, false);
+    cast.server_message(&mut recorder, &message(STATUS, EXIT_THREE))
+        .unwrap();
+    let outcome = cast
+        .finish_with_status(&mut recorder, STARTED_AT, ExecStatus::Exited(0))
+        .unwrap();
+    assert_eq!(outcome.status, ExecStatus::Exited(0));
+    assert_eq!(outcome.manifest.exit_status, Some(0));
 }

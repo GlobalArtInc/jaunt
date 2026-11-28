@@ -14,9 +14,12 @@ use tokio::task::JoinHandle;
 use tokio_rustls::client::TlsStream;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
+use super::exec_support::{
+    FakeChildren, FakeRecordings, closed_within, exec_path, read_head, recordings, websocket,
+};
 use super::support::{
-    CONFIGMAPS, FakeApi, PODS, SESSION, TestBody, alice, body_text, h1, h1_request, h2, h2_request,
-    h2_watched, h2_windowed, write_all,
+    CONFIGMAPS, FakeApi, Options, PODS, SESSION, TestBody, alice, body_text, h1, h1_request, h2,
+    h2_request, h2_watched, h2_windowed, write_all,
 };
 use crate::clock::{Clock, unix_secs};
 use crate::kube::{KUBE_LIMITS, KubeHandler, KubeLimits, KubeParts, declares_kubernetes};
@@ -37,6 +40,7 @@ const CUT: Duration = Duration::from_secs(1);
 
 struct Stand {
     api: FakeApi,
+    children: Arc<FakeChildren>,
     clock: Arc<ManualClock>,
     pki: Arc<TestPki>,
     ca: UserCa,
@@ -100,11 +104,20 @@ impl Stand {
         user_x509.install(UserCa::roots(&[(&ca, TrustRole::Active)]));
         let local = local_services(&services);
         assert!(declares_kubernetes(&local));
+        let events = EventSink::new(control.clone(), clock.clone(), fixed(1.0), SINK_LIMITS);
+        let children = Arc::new(FakeChildren::default());
         let handler = KubeHandler::new(KubeParts {
             upstream: &api.upstream(),
             services: &local,
             clock: handler_clock,
             limits,
+            children: children.clone(),
+            recordings: recordings(
+                Arc::new(FakeRecordings::default()),
+                clock.clone(),
+                Options::default().recording,
+            ),
+            events: events.clone(),
         })
         .unwrap();
         let mut handlers = HandlerRegistry::default();
@@ -113,7 +126,6 @@ impl Stand {
             .unwrap();
         let (directory_sender, directory) =
             watch::channel(Arc::new(ServiceDirectory::new(&local, &services)));
-        let events = EventSink::new(control.clone(), clock.clone(), fixed(1.0), SINK_LIMITS);
         let stop = CancellationToken::new();
         tokio::spawn(events.clone().run(stop.clone()));
         let runtime = Arc::new(ServiceRuntime::new(RuntimeParts {
@@ -133,6 +145,7 @@ impl Stand {
         }));
         Self {
             api,
+            children,
             clock,
             pki,
             ca,
@@ -307,6 +320,39 @@ async fn the_granted_duration_ends_a_watch_cleanly_and_both_reports_agree() {
         .unwrap();
     assert_eq!(stand.control.ends()[0].outcome, ServiceOutcome::MaxDuration);
     assert_eq!(stand.end_reason().await, "max_duration");
+}
+
+#[tokio::test]
+async fn the_granted_duration_closes_an_exec_stream_and_ends_its_child_session_with_it() {
+    let stand = Stand::new().await;
+    let granted = Duration::from_secs(90);
+    let mut opened = stand.open(alice(), granted.as_secs(), b"http/1.1").await;
+    let started = stand.clock.now();
+    let path = exec_path("command=sh&stdin=true&tty=true");
+    write_all(&mut opened.tls, &websocket(&path, "v5.channel.k8s.io", "")).await;
+    let head = read_head(&mut opened.tls).await;
+    assert_eq!(head.status, 101, "{}", head.text);
+    let mut server = stand.api.next_upgrade().await;
+    stand.clock.wait_for_sleeper(started + granted).await;
+    stand.clock.advance(granted);
+    for (side, closed) in [
+        ("client", closed_within(&mut opened.tls, CUT).await),
+        ("server", closed_within(&mut server, CUT).await),
+    ] {
+        assert!(
+            closed,
+            "the {side} side stayed open after the granted duration"
+        );
+    }
+    tokio::time::timeout(CUT, opened.serving)
+        .await
+        .expect("the runtime did not end the session within a second")
+        .unwrap();
+    assert_eq!(stand.control.ends()[0].outcome, ServiceOutcome::MaxDuration);
+    eventually("the child end", || !stand.children.ends().is_empty()).await;
+    let ends = stand.children.ends();
+    assert_eq!(ends.len(), 1);
+    assert_eq!(ends[0].outcome, ServiceOutcome::MaxDuration);
 }
 
 #[tokio::test]

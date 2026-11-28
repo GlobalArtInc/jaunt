@@ -340,7 +340,7 @@ events! {
          ("bytes", INT), ("observed_at", INT)]),
     KubeExecEnd => ("kube.exec.end", "kube.exec.end", ActorRule::User("user_id"), NODE, SESSION, None,
         [("namespace", NAME), ("pod", HOST), ("container", NAME), ("tty", BOOL), ("exit_status", INT),
-         ("bytes", INT), ("observed_at", INT)]),
+         ("bytes", INT), ("recording_incomplete", BOOL), ("observed_at", INT)]),
     DbSessionStart => ("db.session.start", "db.session.start", ActorRule::User("user_id"), NODE, SESSION, None,
         [("service", NAME), ("db_user", NAME), ("db_name", NAME), ("application_name", NAME), ("server", HOST),
          ("observed_at", INT)]),

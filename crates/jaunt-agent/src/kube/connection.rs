@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::{Future, pending};
 use std::net::IpAddr;
-use std::pin::{Pin, pin};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 use super::KubeLimits;
 use super::audit::{SessionAudit, describe};
 use super::body::{Held, ProxyBody, RequestBody};
+use super::child::ChildSessions;
 use super::lease::{ConnectionSlots, UserSlots};
 use super::policy::{Decision, DecisionError, client_ip, upstream_headers};
 use super::request::{
@@ -26,8 +27,11 @@ use super::request::{
     wants_upgrade,
 };
 use super::status;
+use super::upgrade::{UpgradeUsers, Upgrades};
 use super::upstream::Upstream;
 use crate::clock::Clock;
+use crate::recording::Recordings;
+use crate::runtime::events::EventSink;
 use crate::runtime::handler::{
     ByteCounts, Counted, EndReason, HandlerError, ServiceConnection, ServiceGrant, ServiceSession,
 };
@@ -40,16 +44,26 @@ pub(crate) struct Shared {
     pub(crate) audits: HashMap<String, KubernetesAudit>,
     pub(crate) users: UserSlots,
     pub(crate) limits: KubeLimits,
+    pub(crate) children: Arc<dyn ChildSessions>,
+    pub(crate) recordings: Recordings,
+    pub(crate) events: EventSink,
+    pub(crate) upgrade_users: UpgradeUsers,
 }
 
-struct Connection {
-    shared: Arc<Shared>,
-    decision: Result<Decision, DecisionError>,
+pub(super) struct Connection {
+    pub(super) shared: Arc<Shared>,
+    pub(super) decision: Result<Decision, DecisionError>,
+    pub(super) record_exec: bool,
+    pub(super) session_id: String,
+    pub(super) user_id: String,
+    pub(super) service: String,
+    pub(super) reason: EndReason,
+    pub(super) upgrades: Arc<Upgrades>,
     host: ExpectedHost,
-    client_ip: Option<IpAddr>,
+    pub(super) client_ip: Option<IpAddr>,
     slots: ConnectionSlots,
     audit: Arc<SessionAudit>,
-    stopping: CancellationToken,
+    pub(super) stopping: CancellationToken,
 }
 
 struct SessionGuard {
@@ -122,11 +136,18 @@ pub(crate) async fn serve(
         outcome: None,
     };
     let limits = shared.limits;
+    let upgrades = Upgrades::new(limits.upgrades_per_connection);
     let context = Arc::new(Connection {
         slots: ConnectionSlots::new(&connection.user.user_id, limits.slots_per_connection),
         client_ip: client_ip(&connection.client_addr),
         shared,
         decision,
+        record_exec: access.record_exec,
+        session_id: session.session_id.clone(),
+        user_id: connection.user.user_id.clone(),
+        service: session.service.as_str().to_owned(),
+        reason: session.reason.clone(),
+        upgrades: Arc::clone(&upgrades),
         host: ExpectedHost::new(&session.dns_name),
         audit,
         stopping: stopping.clone(),
@@ -141,6 +162,7 @@ pub(crate) async fn serve(
         stopping,
         reason: session.reason,
         limits,
+        upgrades,
     };
     let outcome = if connection.alpn.as_deref() == Some(ALPN_H2) {
         let mut builder = http2::Builder::new(TokioExecutor::new());
@@ -182,6 +204,7 @@ struct Ending {
     stopping: CancellationToken,
     reason: EndReason,
     limits: KubeLimits,
+    upgrades: Arc<Upgrades>,
 }
 
 impl Ending {
@@ -189,10 +212,26 @@ impl Ending {
     where
         C: Future<Output = Result<(), hyper::Error>>,
     {
-        let mut connection = pin!(connection);
-        tokio::select! {
-            served = connection.as_mut() => return self.reason.decide(served_outcome(served)),
-            () = self.cancel.cancelled() => {}
+        let mut connection = Box::pin(connection);
+        let served = tokio::select! {
+            served = connection.as_mut() => Some(served),
+            () = self.cancel.cancelled() => None,
+        };
+        if let Some(served) = served {
+            drop(connection);
+            let outcome = served_outcome(served);
+            tokio::select! {
+                () = self.upgrades.finished() => {
+                    return self.reason.decide(self.upgrades.outcome().unwrap_or(outcome));
+                }
+                () = self.cancel.cancelled() => {}
+            }
+            self.stopping.cancel();
+            tokio::select! {
+                () = self.upgrades.finished() => {}
+                () = tokio::time::sleep(self.limits.shutdown_grace) => {}
+            }
+            return self.reason.decide(ServiceOutcome::Closed);
         }
         self.stopping.cancel();
         shut_down(connection.as_mut());
@@ -266,7 +305,7 @@ impl Connection {
             return status::bad_framing();
         }
         if wants_upgrade(&request, classified) {
-            return self.upgrade(request);
+            return self.upgrade(request, classified).await;
         }
         let Ok(decision) = &self.decision else {
             return status::decision_unusable();
@@ -363,10 +402,5 @@ impl Connection {
                 }
             },
         }
-    }
-
-    fn upgrade(&self, request: Request<Incoming>) -> Response<ProxyBody> {
-        drop(request);
-        status::upgrades_unavailable()
     }
 }

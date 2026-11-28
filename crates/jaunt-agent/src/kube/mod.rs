@@ -1,13 +1,16 @@
 mod audit;
 mod body;
+mod child;
 mod connection;
 mod lease;
 mod policy;
 mod request;
+mod splice;
 mod status;
 #[cfg(test)]
 mod tests;
 mod token;
+mod upgrade;
 mod upstream;
 
 use std::collections::HashMap;
@@ -18,10 +21,14 @@ use jaunt_proto::{ServiceAnnouncement, ServiceKind, ServiceOutcome};
 use jaunt_tunnel::BoxFuture;
 
 use crate::clock::Clock;
+use crate::recording::Recordings;
+use crate::runtime::events::EventSink;
 use crate::runtime::handler::{
     HandlerError, ServiceConnection, ServiceGrant, ServiceHandler, ServiceSession,
 };
+pub use child::ChildSessions;
 use connection::Shared;
+use upgrade::UpgradeUsers;
 use upstream::Upstream;
 pub use upstream::{KubernetesUpstream, UpstreamError};
 
@@ -48,6 +55,20 @@ pub struct KubeLimits {
     pub stream_window: u32,
     pub client_connection_window: u32,
     pub send_buffer: usize,
+    pub upgrade_buffer: usize,
+    pub upgrades_per_connection: usize,
+    pub upgrades_per_user: usize,
+    pub upgrade_idle: Duration,
+    pub upgrade_message_bytes: usize,
+    pub upgrade_error_body_bytes: usize,
+    pub recorder_queue_messages: usize,
+    pub recorder_queue_bytes: usize,
+    pub recorder_input_messages: usize,
+    pub recorder_input_bytes: usize,
+    pub recorder_drain: Duration,
+    pub child_timeout: Duration,
+    pub child_flush_timeout: Duration,
+    pub child_end_timeout: Duration,
 }
 
 pub const KUBE_LIMITS: KubeLimits = KubeLimits {
@@ -70,6 +91,20 @@ pub const KUBE_LIMITS: KubeLimits = KubeLimits {
     stream_window: 128 * 1024,
     client_connection_window: 1024 * 1024,
     send_buffer: 256 * 1024,
+    upgrade_buffer: 64 * 1024,
+    upgrades_per_connection: 8,
+    upgrades_per_user: 16,
+    upgrade_idle: Duration::from_secs(60 * 60),
+    upgrade_message_bytes: 1024 * 1024,
+    upgrade_error_body_bytes: 64 * 1024,
+    recorder_queue_messages: 1024,
+    recorder_queue_bytes: 4 * 1024 * 1024,
+    recorder_input_messages: 1024,
+    recorder_input_bytes: 4 * 1024 * 1024,
+    recorder_drain: Duration::from_secs(5),
+    child_timeout: Duration::from_secs(10),
+    child_flush_timeout: Duration::from_secs(2),
+    child_end_timeout: Duration::from_secs(10),
 };
 
 impl KubeLimits {
@@ -87,6 +122,9 @@ pub struct KubeParts<'a> {
     pub services: &'a ServiceAnnouncement,
     pub clock: Arc<dyn Clock>,
     pub limits: KubeLimits,
+    pub children: Arc<dyn ChildSessions>,
+    pub recordings: Recordings,
+    pub events: EventSink,
 }
 
 pub struct KubeHandler {
@@ -115,6 +153,10 @@ impl KubeHandler {
                 audits,
                 users: lease::UserSlots::new(parts.limits.slots_per_user),
                 limits: parts.limits,
+                children: parts.children,
+                recordings: parts.recordings,
+                events: parts.events,
+                upgrade_users: UpgradeUsers::new(parts.limits.upgrades_per_user),
             }),
         })
     }

@@ -1,0 +1,6 @@
+{"version":2,"width":100,"height":30,"timestamp":{TIMESTAMP},"env":{"SHELL":"","TERM":""}}
+[0.0, "m", "exec sh -c 'echo SECRET-COMMAND'"]
+[0.001, "o", "hello SECRET-OUTPUT\r\n"]
+[0.002, "o", "warn\r\n"]
+[0.003, "r", "120x40"]
+[0.004, "o", "bye\r\n"]

@@ -18,10 +18,14 @@ impl<'a> Query<'a> {
     }
 
     pub(crate) fn first(&self, key: &str) -> Option<Vec<u8>> {
+        self.matching(key).next()
+    }
+
+    fn matching<'k>(&self, key: &'k str) -> impl Iterator<Item = Vec<u8>> + use<'a, 'k> {
         self.raw
             .split('&')
             .filter(|pair| !pair.is_empty() && !pair.contains(';'))
-            .find_map(|pair| {
+            .filter_map(move |pair| {
                 let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
                 let decoded_key = percent_decode(raw_key.as_bytes(), Plus::Space)?;
                 let decoded_value = percent_decode(raw_value.as_bytes(), Plus::Space)?;
@@ -46,6 +50,14 @@ impl<'a> Query<'a> {
 
 pub fn query_flag(query: Option<&str>, key: &str) -> bool {
     Query::parse(query).is_some_and(|query| query.flag(key))
+}
+
+pub fn query_value(query: Option<&str>, key: &str) -> Option<Vec<u8>> {
+    Query::parse(query)?.first(key)
+}
+
+pub fn query_values(query: Option<&str>, key: &str) -> Option<Vec<Vec<u8>>> {
+    Query::parse(query).map(|query| query.matching(key).collect())
 }
 
 fn folds_to_false(value: &[u8]) -> bool {
@@ -210,6 +222,25 @@ mod tests {
         }
         let over_limit = vec!["follow=true"; MAX_QUERY_PARAMETERS + 1].join("&");
         assert!(!query_flag(Some(&over_limit), "follow"));
+    }
+
+    #[test]
+    fn values_keep_every_decodable_occurrence_in_order_and_the_first_wins_for_one() {
+        let raw = Some(
+            "command=sh&container=web&command=-c&c%6Fmmand=echo+a%20b&command=%zz&command=x;y&command&container=db",
+        );
+        let words: Vec<String> = query_values(raw, "command")
+            .unwrap()
+            .into_iter()
+            .map(|word| String::from_utf8(word).unwrap())
+            .collect();
+        assert_eq!(words, ["sh", "-c", "echo a b", ""]);
+        assert_eq!(query_value(raw, "container").as_deref(), Some(&b"web"[..]));
+        assert_eq!(query_value(raw, "stdin"), None);
+        assert_eq!(query_values(None, "command"), Some(Vec::new()));
+        let over_limit = vec!["command=sh"; MAX_QUERY_PARAMETERS + 1].join("&");
+        assert_eq!(query_values(Some(&over_limit), "command"), None);
+        assert_eq!(query_value(Some(&over_limit), "command"), None);
     }
 
     #[test]

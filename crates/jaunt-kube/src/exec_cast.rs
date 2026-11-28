@@ -172,6 +172,18 @@ impl ExecCast {
         Ok(())
     }
 
+    pub fn observe_status(&mut self, message: &[u8]) -> Result<(), ExecCastError> {
+        match parse_channel_message(self.protocol, message) {
+            Err(ChannelError::Empty) => Ok(()),
+            Err(error) => Err(error.into()),
+            Ok(ChannelFrame::Data {
+                channel: STATUS,
+                payload,
+            }) => self.append_status(payload),
+            Ok(_) => Ok(()),
+        }
+    }
+
     pub fn status(&self) -> ExecStatus {
         if self.status_overflow {
             return ExecStatus::Malformed;
@@ -187,6 +199,16 @@ impl ExecCast {
         recorder: &mut Recorder,
         ended_at: u64,
     ) -> Result<ExecOutcome, ExecCastError> {
+        let status = self.status();
+        self.finish_with_status(recorder, ended_at, status)
+    }
+
+    pub fn finish_with_status(
+        &mut self,
+        recorder: &mut Recorder,
+        ended_at: u64,
+        status: ExecStatus,
+    ) -> Result<ExecOutcome, ExecCastError> {
         for tail in [
             std::mem::take(&mut self.stdout_tail),
             std::mem::take(&mut self.stderr_tail),
@@ -195,7 +217,6 @@ impl ExecCast {
                 recorder.push_output(String::from_utf8_lossy(&tail).as_bytes())?;
             }
         }
-        let status = self.status();
         let manifest = recorder.finish(status.exit_code(), ended_at)?;
         Ok(ExecOutcome { manifest, status })
     }

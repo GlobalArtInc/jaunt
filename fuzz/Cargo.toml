@@ -101,6 +101,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "kube_receiver"
+path = "fuzz_targets/kube_receiver.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "pgwire_frontend"
 path = "fuzz_targets/pgwire_frontend.rs"
 test = false

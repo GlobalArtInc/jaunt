@@ -5,6 +5,7 @@ mod handshake;
 mod impersonation;
 mod path;
 mod query;
+mod receiver;
 mod websocket;
 
 pub use channel::{
@@ -27,7 +28,8 @@ pub use impersonation::{
     strip_client_headers,
 };
 pub use path::{ApiRequest, Discovery, NonResourceRequest, ResourceRequest, Verb, classify};
-pub use query::{MAX_QUERY_PARAMETERS, query_flag};
+pub use query::{MAX_QUERY_PARAMETERS, query_flag, query_value, query_values};
+pub use receiver::{RECEIVER_MAX_PAYLOAD_BYTES, Received, ReceiverEnd, ReceiverReader};
 pub use websocket::{
     Direction, MAX_CONTROL_PAYLOAD_BYTES, Opcode, WsError, WsMessage, WsReader, encode_frame,
 };

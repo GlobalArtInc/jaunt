@@ -1,5 +1,8 @@
+use std::time::Duration;
+
 use http::header::{CONTENT_TYPE, HeaderValue, RETRY_AFTER};
 use http::{Response, StatusCode};
+use jaunt_proto::ChildSessionRefusal;
 
 use super::KubeLimits;
 use super::body::ProxyBody;
@@ -9,7 +12,21 @@ const MISDIRECTED: &str = "this connection serves another Kubernetes cluster tha
 const BAD_PATH: &str = "the request path is not in canonical form: empty or dot segments, encoded slashes, backslashes, NUL, control characters and invalid escapes are refused";
 const BAD_FRAMING: &str = "transfer codings other than chunked are not supported";
 const METHOD: &str = "this request method is not supported through Jaunt";
-const UPGRADES: &str = "exec, attach and port-forward are not available yet through Jaunt";
+const UPGRADE_UNSUPPORTED: &str = "only exec, attach and port-forward of a pod can be upgraded through Jaunt, over HTTP/1.1 with WebSocket or SPDY/3.1";
+const UPGRADE_MALFORMED: &str = "the upgrade request is malformed: it needs Connection: Upgrade, exactly one Upgrade token, no request body, and GET for WebSocket";
+const SUBPROTOCOL: &str = "the WebSocket upgrade offers no subprotocol Jaunt can relay: exec and attach need v5.channel.k8s.io or v4.channel.k8s.io, port-forward needs SPDY/3.1+portforward.k8s.io";
+const SPDY_RECORDED: &str = "exec and attach need kubectl 1.30 or newer when recording is required";
+const RECORDER: &str =
+    "the session recorder cannot start, so exec and attach are refused; try again later";
+const TARGET: &str = "the namespace, pod or container of this exec is not a valid Kubernetes name";
+const UPGRADE_FAILED: &str =
+    "the Kubernetes API server answered the upgrade in a way Jaunt cannot relay";
+const CHILD_FAILED: &str = "Jaunt could not open an exec session for this connection; try again";
+const CHILD_ENDED: &str = "this session has ended or is unknown to Jaunt; reconnect";
+const CHILD_INVALID: &str = "Jaunt refused the exec target as invalid";
+const CHILD_BUSY: &str =
+    "too many exec sessions are open for this session; close some and try again";
+const CHILD_RATE: &str = "exec sessions are opened too often; try again shortly";
 const DECISION: &str = "the access decision for this session cannot be applied; ask an administrator to check the Kubernetes roles";
 const IMPERSONATE_HEADER: &str = "Impersonate-Uid, Impersonate-Extra-* and other impersonation headers cannot be set through Jaunt; only --as and --as-group are honoured";
 const LOOKALIKE: &str = "header names with underscores that stand for identity headers are refused";
@@ -56,8 +73,83 @@ pub(crate) fn method_not_allowed() -> Response<ProxyBody> {
     status(StatusCode::METHOD_NOT_ALLOWED, "MethodNotAllowed", METHOD)
 }
 
-pub(crate) fn upgrades_unavailable() -> Response<ProxyBody> {
-    status(StatusCode::FORBIDDEN, "Forbidden", UPGRADES)
+pub(crate) fn upgrade_unsupported() -> Response<ProxyBody> {
+    status(StatusCode::FORBIDDEN, "Forbidden", UPGRADE_UNSUPPORTED)
+}
+
+pub(crate) fn upgrade_malformed() -> Response<ProxyBody> {
+    status(StatusCode::BAD_REQUEST, "BadRequest", UPGRADE_MALFORMED)
+}
+
+pub(crate) fn subprotocol_refused() -> Response<ProxyBody> {
+    status(StatusCode::FORBIDDEN, "Forbidden", SUBPROTOCOL)
+}
+
+pub(crate) fn spdy_needs_recording() -> Response<ProxyBody> {
+    status(StatusCode::FORBIDDEN, "Forbidden", SPDY_RECORDED)
+}
+
+pub(crate) fn recorder_unavailable() -> Response<ProxyBody> {
+    retry_soon(status(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "ServiceUnavailable",
+        RECORDER,
+    ))
+}
+
+pub(crate) fn invalid_target() -> Response<ProxyBody> {
+    status(StatusCode::BAD_REQUEST, "BadRequest", TARGET)
+}
+
+pub(crate) fn upgrade_failed() -> Response<ProxyBody> {
+    status(
+        StatusCode::BAD_GATEWAY,
+        "ServiceUnavailable",
+        UPGRADE_FAILED,
+    )
+}
+
+pub(crate) fn too_many_upgrades(limits: KubeLimits) -> Response<ProxyBody> {
+    let message = format!(
+        "too many exec, attach and port-forward streams are open at once through Jaunt: at most {} per connection and {} per user and cluster",
+        limits.upgrades_per_connection, limits.upgrades_per_user
+    );
+    retry_soon(status(
+        StatusCode::TOO_MANY_REQUESTS,
+        "TooManyRequests",
+        &message,
+    ))
+}
+
+pub(crate) fn child_failed() -> Response<ProxyBody> {
+    status(StatusCode::BAD_GATEWAY, "ServiceUnavailable", CHILD_FAILED)
+}
+
+pub(crate) fn child_refused(
+    refusal: ChildSessionRefusal,
+    retry_after: Option<Duration>,
+) -> Response<ProxyBody> {
+    match refusal {
+        ChildSessionRefusal::UnknownParent
+        | ChildSessionRefusal::ParentEnded
+        | ChildSessionRefusal::NotKube => status(StatusCode::FORBIDDEN, "Forbidden", CHILD_ENDED),
+        ChildSessionRefusal::Invalid => {
+            status(StatusCode::BAD_REQUEST, "BadRequest", CHILD_INVALID)
+        }
+        ChildSessionRefusal::TooManyChildren => retry_soon(status(
+            StatusCode::TOO_MANY_REQUESTS,
+            "TooManyRequests",
+            CHILD_BUSY,
+        )),
+        ChildSessionRefusal::RateLimited => {
+            let mut response = status(StatusCode::TOO_MANY_REQUESTS, "TooManyRequests", CHILD_RATE);
+            let seconds = retry_after.map_or(1, |after| after.as_secs().clamp(1, 3600));
+            if let Ok(value) = HeaderValue::from_str(&seconds.to_string()) {
+                response.headers_mut().insert(RETRY_AFTER, value);
+            }
+            response
+        }
+    }
 }
 
 pub(crate) fn decision_unusable() -> Response<ProxyBody> {

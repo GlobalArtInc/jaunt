@@ -22,6 +22,13 @@ impl Budget {
             .is_ok()
     }
 
+    pub(crate) fn has_room(&self, bytes: usize) -> bool {
+        self.used
+            .load(Ordering::Acquire)
+            .checked_add(bytes)
+            .is_some_and(|total| total <= self.max)
+    }
+
     pub(crate) fn release(&self, bytes: usize) {
         if bytes == 0 {
             return;

@@ -562,6 +562,19 @@ impl EventSink {
         }
     }
 
+    pub fn lost(&self, session_id: &str, count: u64) {
+        let now = self.inner.clock.now();
+        {
+            let mut state = self.state();
+            if session_id.is_empty() || session_id.len() > MAX_SESSION_ID_LEN {
+                state.counters.unreported = state.counters.unreported.saturating_add(count);
+                return;
+            }
+            state.report(session_id, count, now);
+        }
+        self.inner.wake.notify_one();
+    }
+
     pub fn session_ended(&self, session_id: &str) {
         self.state().rejected.remove(session_id);
     }

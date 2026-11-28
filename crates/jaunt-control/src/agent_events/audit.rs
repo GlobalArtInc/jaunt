@@ -133,6 +133,7 @@ fn kube_exec_end(event: &Accepted<'_>) {
         tty = event.flag("tty"),
         exit_status = event.int("exit_status"),
         bytes = event.int("bytes"),
+        recording_incomplete = event.flag("recording_incomplete"),
         observed_at = event.observed_at
     );
 }
