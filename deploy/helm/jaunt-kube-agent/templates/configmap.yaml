@@ -1,0 +1,25 @@
+{{- include "jaunt-kube-agent.validate" . -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "jaunt-kube-agent.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "jaunt-kube-agent.labels" . | nindent 4 }}
+data:
+  agent.yaml: |
+    ssh:
+      enabled: false
+    state_dir: /var/lib/jaunt/state
+    services:
+      - kind: kubernetes
+        name: {{ .Values.cluster.name | quote }}
+        {{- with .Values.cluster.labels }}
+        labels:
+          {{- range $key, $value := . }}
+          {{ $key | quote }}: {{ $value | quote }}
+          {{- end }}
+        {{- end }}
+        kubernetes:
+          api: in-cluster
+          audit: {{ .Values.cluster.audit | quote }}

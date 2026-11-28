@@ -301,6 +301,21 @@ When several of `revoked`, `expired` and `used_up` hold, the first of them in th
 
 **Trigger:** you give people access to a Kubernetes cluster. One agent runs inside the cluster as a pod: a Deployment with one replica and the strategy `Recreate`, under its own ServiceAccount.
 
+The chart [deploy/helm/jaunt-kube-agent](../deploy/helm/jaunt-kube-agent/README.md) creates everything this section describes: the ServiceAccount, the Deployment, the empty state Secret, the Role, the ClusterRole for impersonation and a NetworkPolicy. Its README has the full procedure; in short, after you put the join token into the Secret `jaunt-join-token` (see [Enrol the cluster](#enrol-the-cluster)):
+
+```sh
+helm install jaunt-agent deploy/helm/jaunt-kube-agent --namespace jaunt \
+  --set server=https://<host> --set caPin=sha256:<hash> --set cluster.name=prod-eu \
+  --set joinToken.existingSecret=jaunt-join-token --set 'impersonation.groupNames={developers,sre}' \
+  --set image.repository=<registry>/jaunt-agent --set image.tag=<tag> \
+  --set 'networkPolicy.egress.apiServer.cidrs={<API server addresses>}' \
+  --set 'networkPolicy.egress.jauntServer.cidrs={<Jaunt server addresses>}'
+```
+
+The chart names its objects `<release>-jaunt-kube-agent` (`jaunt-kube-agent` for a release of that name); with the release `jaunt-agent` of the examples here the Deployment is `jaunt-agent-jaunt-kube-agent`.
+
+The agent is as strong as the identities it may impersonate: with `impersonate` on any user it can act as `system:kube-controller-manager`, which can read any Secret and mint tokens for any ServiceAccount, so without `impersonation.userNames` it is cluster-admin in effect (for example through the ServiceAccount of your GitOps controller). Read the risk statement in the chart README before you install it.
+
 A pod loses its disk at every reschedule, but the node identity (keys and certificates) must survive it: an agent that loses its keys can come back only with a new join token. So the agent keeps the durable copy of its state in a Secret of its own namespace, `jaunt-agent-state` by default, and works from a copy in memory. There is no PersistentVolume.
 
 ### What the agent stores and when
@@ -329,7 +344,7 @@ Writes use the `resourceVersion` of the Secret. When the Secret changed meanwhil
 | ServiceAccount token | mounted (the default `automountServiceAccountToken`). The agent reads `token`, `ca.crt` and `namespace` from `/var/run/secrets/kubernetes.io/serviceaccount` and rereads the token when kubelet rotates it and at least every minute. It talks to the API server at `https://$KUBERNETES_SERVICE_HOST:$KUBERNETES_SERVICE_PORT` when kubelet sets both, else at `https://kubernetes.default.svc`, with TLS 1.2 or 1.3, a 10 second timeout, no proxy and no redirects. Outside a pod (no token file) `--state-backend kubernetes` is refused |
 | state Secret | created empty before the agent starts, for example `kubectl -n jaunt create secret generic jaunt-agent-state`. Another name goes into `state.secret_name` |
 | RBAC | a Role in the agent's namespace with exactly `get` and `update` on `secrets` with `resourceNames: [jaunt-agent-state]`, bound to the ServiceAccount. The agent sends only `GET` and `PUT` to `/api/v1/namespaces/<namespace>/secrets/<name>` and nothing else on this path |
-| join token | a Secret mounted as a file at `/var/run/secrets/jaunt/join-token` (or `--join-token-file`), for example with `defaultMode: 0400`. The file may be a kubelet link inside its directory; it must be a regular file of root or the agent's user that group and others cannot write, at most 4 KiB, holding only the token. After the first start it is no longer read; remove it |
+| join token | a Secret mounted as a file at `/var/run/secrets/jaunt/join-token` (or `--join-token-file`), with `defaultMode: 0440` and the pod's `fsGroup` set to the agent's gid, as the chart does: the file stays root's, and the group read bit is what lets the non-root agent read it (`0400` leaves it unreadable for the agent). The file may be a kubelet link inside its directory; it must be a regular file of root or the agent's user that group and others cannot write, at most 4 KiB, holding only the token. After the first start it is no longer read; remove it |
 | state directory | an `emptyDir` with `medium: Memory`. Point `state_dir` (or `--state-dir`) at a directory below the mount, such as `/var/lib/jaunt/state` with the volume on `/var/lib/jaunt`: the agent creates it with mode 0700 and refuses a directory that belongs to another user |
 | configuration | `ssh.enabled: false` and no `host_users.enabled: true`: the pod has no sshd and no host accounts. The agent never reads `/etc/ssh` then |
 
@@ -353,7 +368,7 @@ jaunt-agent run --config /etc/jaunt/agent.yaml --server https://<host> --name ku
 
 `--state-backend kubernetes` does the same as `state.backend: kubernetes`; when both are given they must agree. `--server`, `--name`, `--labels`, `--ca-pin`, `--join-token-file` and `state.secret_name` are refused with the file backend, and `--server`, `--name` and `--ca-pin` are required with the Kubernetes one. The pin is the `internal-ca` line that `jauntd ca init` printed; see [Internal CA pin](#internal-ca-pin) to compute it again. It is checked at the enrollment and against the CA root in the Secret at every start.
 
-The agent announces the Kubernetes service at every connection, like any other service; an administrator or the join token approves it. This release ships no image of the agent; the chart and the image come later.
+The agent announces the Kubernetes service at every connection, like any other service; an administrator or the join token approves it. The image is the `agent` target of the repository `Dockerfile` (`podman build --target agent .`): the agent binary alone, running as uid 65532.
 
 ### Enrol the cluster
 
@@ -388,7 +403,7 @@ Then give the agent a replace token and restart it:
 (umask 077 && jd join-token create --name kube-prod-eu --allow-replace --uses 1 --ttl 30m > join-token.txt)
 kubectl -n jaunt create secret generic jaunt-join-token --from-file=join-token=join-token.txt
 shred -u join-token.txt
-kubectl -n jaunt rollout restart deployment/jaunt-agent
+kubectl -n jaunt rollout restart deployment/jaunt-agent-jaunt-kube-agent
 ```
 
 The old node is removed in the same step (`node.removed` with `reason: replaced`), its sessions end, and the new keys take the name. Without `--allow-replace` the server refuses the token and the pod restarts with `the server refused the join token`, which asks for a token created with `--allow-replace`; the audit event `join_token.refused` on the control host names the reason, `replace_not_allowed`. Read the Note in [Replacing an existing node](#replacing-an-existing-node) before you create such a token.

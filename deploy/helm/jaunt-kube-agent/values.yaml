@@ -1,0 +1,35 @@
+cluster:
+  audit: mutating
+  labels: {}
+nodeLabels: {}
+joinToken:
+  value: ""
+  existingSecret: ""
+impersonation:
+  userNames: []
+  groupNames: []
+image:
+  repository: registry.example.com/jaunt/jaunt-agent
+  tag: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    memory: 512Mi
+networkPolicy:
+  enabled: true
+  egress:
+    dns:
+      namespace: kube-system
+      podLabels:
+        k8s-app: kube-dns
+    apiServer:
+      cidrs: []
+      ports: [443, 6443]
+    jauntServer:
+      cidrs: []
+      ports: [443, 8444]
+    extra: []

@@ -66,3 +66,28 @@ The containers of that connection live in the root storage of the machine and do
 macOS runs only one machine at a time, so a separate machine for the stand cannot run next to the default one.
 
 The first `up` pulls the k3s image (about 250 MB); later runs reuse it.
+
+## Agent chart install check
+
+    podman build --target agent -t localhost/jaunt-agent:dev .
+    just kube-stand up
+    e2e/kube/test-chart-install.sh
+
+`test-chart-install.sh` imports the agent image into k3s (`ctr images import`), installs `deploy/helm/jaunt-kube-agent` in
+the namespace `jaunt-chart-test`, which enforces the PodSecurity level `restricted`, with a fake join token, a cluster label
+and a server name that does not resolve. It checks:
+
+- the pod is admitted and the agent gets as far as the enrollment, so it loaded its configuration, read its state Secret,
+  proved that it may update it and read the token, and the enrollment fails only at the unreachable server;
+- the agent's ServiceAccount may `get` and `update` only its own Secret and impersonate users, the listed groups and the
+  extra `jaunt-session-id`, and nothing else (`kubectl auth can-i` and a real impersonated request with the agent's token);
+- without `impersonation.userNames` the agent reads Secrets of `kube-system` as `system:kube-controller-manager`, the
+  escalation the risk statement describes; with `userNames` set that user is refused;
+- the pod still starts after the token Secret is deleted;
+- the state Secret keeps a marker key through `helm upgrade`, `helm rollback`, `helm uninstall` (which keeps the Secret)
+  and a new `helm install`; a hand-made state Secret gets the chart's labels and `keep` annotation back from `helm upgrade`;
+  a release of another name adopts the kept Secret after its `meta.helm.sh/release-name` annotation is handed over.
+
+No Jaunt server is involved; the enrollment itself is covered by the Kubernetes end-to-end tests. The namespace and the
+releases are removed at the end; the stand stays up. `AGENT_IMAGE`, `KUBE_STAND_PROJECT` and `KUBE_STAND_DIR` select another
+image or stand.

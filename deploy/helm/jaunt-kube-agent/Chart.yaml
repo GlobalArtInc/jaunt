@@ -1,0 +1,14 @@
+apiVersion: v2
+name: jaunt-kube-agent
+description: The Jaunt agent for one Kubernetes cluster
+type: application
+version: 0.1.0
+appVersion: "0.0.0"
+kubeVersion: ">=1.29.0-0"
+home: https://github.com/GlobalArtInc/jaunt
+sources:
+  - https://github.com/GlobalArtInc/jaunt
+keywords:
+  - jaunt
+  - kubernetes
+  - access

@@ -1,0 +1,104 @@
+{{- include "jaunt-kube-agent.validate" . -}}
+{{- $fullname := include "jaunt-kube-agent.fullname" . -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "jaunt-kube-agent.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  revisionHistoryLimit: 3
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "jaunt-kube-agent.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "jaunt-kube-agent.labels" . | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      serviceAccountName: {{ $fullname }}
+      automountServiceAccountToken: true
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 30
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: agent
+          image: {{ include "jaunt-kube-agent.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - run
+            - --config
+            - /etc/jaunt/agent.yaml
+            - --state-backend
+            - kubernetes
+            - --server
+            - {{ .Values.server | quote }}
+            - --name
+            - {{ include "jaunt-kube-agent.nodeName" . | quote }}
+            - --ca-pin
+            - {{ .Values.caPin | quote }}
+            {{- with .Values.nodeLabels }}
+            {{- $pairs := list }}
+            {{- range $key, $value := . }}
+            {{- $pairs = append $pairs (printf "%s=%s" $key $value) }}
+            {{- end }}
+            - --labels
+            - {{ join "," $pairs | quote }}
+            {{- end }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            privileged: false
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/jaunt
+              readOnly: true
+            - name: state
+              mountPath: /var/lib/jaunt
+            - name: join-token
+              mountPath: /var/run/secrets/jaunt
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $fullname }}
+            defaultMode: 0444
+        - name: state
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+        - name: join-token
+          secret:
+            secretName: {{ include "jaunt-kube-agent.joinTokenSecret" . }}
+            defaultMode: 0440
+            optional: true
+            items:
+              - key: join-token
+                path: join-token

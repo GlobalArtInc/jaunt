@@ -1,0 +1,10 @@
+server: https://jaunt.example.org
+caPin: sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+cluster:
+  name: example
+networkPolicy:
+  egress:
+    apiServer:
+      cidrs: [10.43.0.1/32, 192.0.2.10/32]
+    jauntServer:
+      cidrs: [203.0.113.10/32]

@@ -1,0 +1,4 @@
+joinToken:
+  value: jt1.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+networkPolicy:
+  enabled: false

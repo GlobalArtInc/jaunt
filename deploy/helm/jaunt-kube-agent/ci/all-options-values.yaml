@@ -1,0 +1,72 @@
+server: https://jaunt.example.org:443
+caPin: sha256:0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef
+cluster:
+  name: prod-eu
+  audit: all
+  labels:
+    env: prod
+    region: eu-1
+nodeLabels:
+  env: prod
+  role: kube
+joinToken:
+  existingSecret: jaunt-join-token
+impersonation:
+  userNames: [alice@example.org, ci-deployer]
+  groupNames: [developers, sre]
+image:
+  repository: registry.example.org/jaunt/jaunt-agent
+  tag: sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+  pullPolicy: Always
+imagePullSecrets:
+  - name: registry-credentials
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: "1"
+    memory: 1Gi
+networkPolicy:
+  enabled: true
+  egress:
+    dns:
+      namespace: kube-system
+      podLabels:
+        app.kubernetes.io/name: coredns
+    apiServer:
+      cidrs: [10.96.0.1/32, "2001:db8::1/128"]
+      ports: [443]
+    jauntServer:
+      cidrs: []
+      ports: [443]
+    extra:
+      - to:
+          - ipBlock:
+              cidr: 198.51.100.0/24
+              except: [198.51.100.7/32]
+        ports:
+          - protocol: TCP
+            port: 443
+      - to:
+          - ipBlock:
+              cidr: 169.254.20.10/32
+        ports:
+          - protocol: UDP
+            port: 53
+          - protocol: TCP
+            port: 53
+      - to:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: jaunt
+            podSelector:
+              matchExpressions:
+                - key: app.kubernetes.io/name
+                  operator: In
+                  values: [jaunt]
+        ports:
+          - protocol: TCP
+            port: 8443
+          - protocol: TCP
+            port: 8444

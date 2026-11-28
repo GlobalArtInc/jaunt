@@ -1,0 +1,43 @@
+{{- $fullname := include "jaunt-kube-agent.fullname" . -}}
+{{- $users := .Values.impersonation.userNames -}}
+{{- $groups := .Values.impersonation.groupNames -}}
+The Jaunt agent for the cluster {{ .Values.cluster.name }} is installed in the namespace {{ .Release.Namespace }}.
+It enrols as the node {{ include "jaunt-kube-agent.nodeName" . }} with {{ .Values.server }}.
+
+RISK: the agent is as strong as the identities it may impersonate. Whoever controls its pod, its image, its
+ServiceAccount token or the Jaunt server can act as those identities in this cluster.
+{{- if and $users $groups }}
+Impersonation is bounded to the users {{ join ", " $users }} and the groups {{ join ", " $groups }}.
+{{- else if $groups }}
+
+WARNING: impersonation.userNames is empty, so the agent may impersonate any user name. With impersonate users it can
+act as system:kube-controller-manager, which can read any Secret and mint tokens for any ServiceAccount: that is
+cluster-admin in effect, for example through the ServiceAccount of your GitOps controller. impersonation.groupNames
+bounds the groups only.
+{{- else if $users }}
+
+WARNING: impersonation.groupNames is empty, so the agent may impersonate any group, including system:masters, which
+is cluster-admin without any binding. Set impersonation.groupNames to the groups your Jaunt roles grant.
+{{- else }}
+
+WARNING: impersonation.userNames and impersonation.groupNames are empty, so the agent may impersonate any user and
+any group. Through the group system:masters, or the user system:kube-controller-manager (which can read any Secret
+and mint tokens for any ServiceAccount), it is cluster-admin in effect. Set both lists when your Jaunt roles map to
+fixed Kubernetes names.
+{{- end }}
+{{- if and (not .Values.joinToken.value) (not .Values.joinToken.existingSecret) }}
+
+NOTE: no join token is configured. The agent mounts the Secret {{ include "jaunt-kube-agent.joinTokenSecret" . }} (key join-token)
+if it exists. A first start with an empty state Secret needs it.
+{{- end }}
+
+Follow the agent:
+  kubectl -n {{ .Release.Namespace }} logs deployment/{{ $fullname }} --follow
+
+Check that the node appeared, on the Jaunt control host:
+  sudo -u jauntd jauntd --config /etc/jaunt/jauntd.yaml node list | grep {{ include "jaunt-kube-agent.nodeName" . }}
+
+The node identity lives in the Secret {{ include "jaunt-kube-agent.stateSecret" . }}. helm uninstall keeps it on purpose.
+Never run helm upgrade with --force (Helm 3) or --force-replace (Helm 4): they empty that Secret.
+Once the node is enrolled, delete the join token Secret and drop the token value:
+  helm upgrade {{ .Release.Name }} <chart> --namespace {{ .Release.Namespace }} --reuse-values --set joinToken.value=

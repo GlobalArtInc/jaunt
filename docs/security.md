@@ -45,6 +45,8 @@ The agent then logs in to the local `sshd` with an **inner certificate** that li
 
 **Join tokens.** A join token ([operations.md](operations.md#enrol-many-nodes-with-join-tokens)) is a bearer credential: a host that holds it joins without a person approving the request or comparing fingerprints. The server stores only its SHA-256 hash and shows it once. What limits a leak is the scope pinned in the token, because policy gives access by node name and labels: an exact name or a name prefix, the labels the node gets (the agent cannot ask for others), a use count and a lifetime of at most 7 days. Replacing a running node needs the token's `--allow-replace` as well as the agent's `--replace`. Every refusal looks the same to the agent and carries a reason in the audit event `join_token.refused`.
 
+**The in-cluster agent.** The agent of a Kubernetes cluster ([chart](../deploy/helm/jaunt-kube-agent/README.md)) is as strong as the identities it may impersonate. With `impersonate` on any user name it can act as `system:kube-controller-manager`, which can read any Secret and mint tokens for any ServiceAccount: cluster-admin in effect, whatever groups it is limited to. The chart's `impersonation.userNames` and `impersonation.groupNames` bound it to the listed identities, and with them they also bound what a compromised Jaunt server can ask the agent to do in that cluster. Without them, a compromise of the agent pod, its namespace or the Jaunt server is a compromise of the cluster.
+
 **Group membership** is read at sign-in. Removing a user from a group at the identity provider takes effect at the next sign-in (at most one certificate lifetime) or at once if you revoke the user.
 
 ## Account creation and the root helper
