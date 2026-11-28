@@ -16,6 +16,7 @@ mod login;
 mod plane;
 mod recording;
 mod service;
+mod service_allowance;
 mod service_session;
 mod session;
 mod session_child;
@@ -92,6 +93,10 @@ pub use service::{
     MAX_SERVICES_PER_AGENT, MAX_TCP_IDLE_TIMEOUT_SECS, NodeService, NodeServices, PostgresAudit,
     PostgresSettings, PostgresTls, QueryAudit, SERVICES_PATH, ServiceAnnouncement, ServiceKind,
     ServiceList, ServiceProblem, ServiceSettings, ServiceSummary, TcpSettings,
+};
+pub use service_allowance::{
+    MAX_JOIN_TOKEN_SERVICES, MAX_JOIN_TOKEN_SERVICES_TEXT, ServiceAllowance,
+    service_allowances_text,
 };
 pub use service_session::{
     AGENT_SERVICE_AUTHORIZE_PATH, AGENT_SERVICE_END_PATH, DbAccess, DbAccessRequest,

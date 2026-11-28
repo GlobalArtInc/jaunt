@@ -3,6 +3,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::service_allowance::ServiceAllowance;
+
 pub const JOIN_TOKENS_PATH: &str = "/v1/admin/join-tokens";
 pub const JOIN_TOKEN_DEFAULT_USES: u32 = 1;
 pub const JOIN_TOKEN_DEFAULT_TTL_SECS: u64 = 3_600;
@@ -29,6 +31,8 @@ pub struct JoinTokenCreateRequest {
     pub ttl_secs: u64,
     #[serde(default)]
     pub allow_replace: bool,
+    #[serde(default)]
+    pub services: Vec<ServiceAllowance>,
 }
 
 const fn default_uses() -> u32 {
@@ -76,6 +80,7 @@ pub struct JoinTokenView {
     pub uses_left: i64,
     pub expires_at: i64,
     pub allow_replace: bool,
+    pub services: Vec<ServiceAllowance>,
     pub created_by: String,
     pub created_at: i64,
     pub revoked_at: Option<i64>,
@@ -125,11 +130,15 @@ pub fn join_token_path(id: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use serde_json::json;
 
     use super::{
         JoinTokenCreateRequest, JoinTokenCreated, JoinTokenScope, JoinTokenState, JoinTokenView,
     };
+    use crate::service::ServiceKind;
+    use crate::service_allowance::ServiceAllowance;
 
     #[test]
     fn a_create_request_has_one_scope_defaults_and_no_unknown_fields() {
@@ -138,17 +147,28 @@ mod tests {
         assert_eq!(minimal.scope, JoinTokenScope::Prefix("web-".to_owned()));
         assert_eq!((minimal.uses, minimal.ttl_secs), (1, 3_600));
         assert!(minimal.labels.is_empty() && !minimal.allow_replace);
+        assert!(minimal.services.is_empty());
         let full: JoinTokenCreateRequest = serde_json::from_value(json!({
             "scope": {"exact": "web-01"}, "labels": {"env": "prod"}, "uses": 5,
-            "ttl_secs": 7200, "allow_replace": true
+            "ttl_secs": 7200, "allow_replace": true,
+            "services": [{"kind": "kubernetes", "name": "prod-eu", "labels": {"env": "prod"}}]
         }))
         .unwrap();
         assert_eq!(full.scope, JoinTokenScope::Exact("web-01".to_owned()));
+        assert_eq!(
+            full.services,
+            [ServiceAllowance {
+                kind: ServiceKind::Kubernetes,
+                name: "prod-eu".to_owned(),
+                labels: BTreeMap::from([("env".to_owned(), "prod".to_owned())]),
+            }]
+        );
         for refused in [
             json!({"scope": {"exact": "a", "prefix": "b"}}),
             json!({"scope": {"glob": "web-*"}}),
             json!({"scope": "web-01"}),
-            json!({"scope": {"exact": "web-01"}, "services": []}),
+            json!({"scope": {"exact": "web-01"}, "allowances": []}),
+            json!({"scope": {"exact": "web-01"}, "services": [{"kind": "kubernetes"}]}),
             json!({"scope": {"exact": "web-01"}, "uses": -1}),
             json!({"labels": {}}),
         ] {
@@ -171,6 +191,7 @@ mod tests {
                 uses_left: 1,
                 expires_at: 1,
                 allow_replace: false,
+                services: Vec::new(),
                 created_by: "web:u".to_owned(),
                 created_at: 0,
                 revoked_at: None,

@@ -32,6 +32,7 @@ fn new_token(hash: &str, scope: NameScope, max_uses: i64, allow_replace: bool) -
         hash: hash.to_owned(),
         scope,
         labels: labels(&[("env", "prod")]),
+        services: Vec::new(),
         max_uses,
         allow_replace,
         created_by: "cli:root".to_owned(),

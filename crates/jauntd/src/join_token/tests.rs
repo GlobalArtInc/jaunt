@@ -152,7 +152,20 @@ fn create(name: Option<&str>, prefix: Option<&str>, labels: &[&str], uses: u32) 
         name: name.map(str::to_owned),
         name_prefix: prefix.map(str::to_owned),
         labels: labels.iter().map(|label| (*label).to_owned()).collect(),
+        services: Vec::new(),
         uses,
+        ttl: Duration::from_secs(3600),
+        allow_replace: false,
+    })
+}
+
+fn create_cluster(services: &[&str]) -> JoinTokenAction {
+    JoinTokenAction::Create(CreateOptions {
+        name: Some("kube-prod-eu".to_owned()),
+        name_prefix: None,
+        labels: Vec::new(),
+        services: services.iter().map(|text| (*text).to_owned()).collect(),
+        uses: 1,
         ttl: Duration::from_secs(3600),
         allow_replace: false,
     })
@@ -330,13 +343,13 @@ fn list_shows_scope_labels_uses_expiry_and_revocation_but_never_a_token_or_hash(
     assert_eq!(
         rows[0],
         [
-            "ID", "NAME", "LABELS", "USES", "EXPIRES", "REVOKED", "REPLACE"
+            "ID", "NAME", "LABELS", "SERVICES", "USES", "EXPIRES", "REVOKED", "REPLACE"
         ]
     );
     rows[1..].sort_by_key(|row| row[1]);
     assert_eq!(
         rows[1][1..],
-        ["db-01", "-", "1/1", "2023-11-14T23:13:20Z", "-", "no"]
+        ["db-01", "-", "-", "1/1", "2023-11-14T23:13:20Z", "-", "no"]
     );
     assert_eq!(rows[2][0], web_id);
     assert_eq!(
@@ -344,6 +357,7 @@ fn list_shows_scope_labels_uses_expiry_and_revocation_but_never_a_token_or_hash(
         [
             "web-*",
             "env=prod",
+            "-",
             "3/3",
             "2023-11-14T23:13:20Z",
             "2023-11-14T22:13:20Z",
@@ -428,6 +442,130 @@ fn bad_create_arguments_are_usage_errors_and_create_nothing() {
         (create(Some("db-01"), None, &[""], 1), "invalid --label"),
     ] {
         let outcome = run(&fixture, action);
+        assert_eq!(outcome.code, 2, "{expected}: {}", outcome.stderr);
+        assert!(
+            outcome.stderr.contains(expected),
+            "{expected}: {}",
+            outcome.stderr
+        );
+        assert!(outcome.stdout.is_empty());
+    }
+    assert!(stored_hashes(&fixture).is_empty());
+}
+
+fn widest_services(last_value_len: usize) -> Vec<String> {
+    let label = |index: usize, value_len: usize| {
+        format!("k{index:02}{}={}", "a".repeat(60), "v".repeat(value_len))
+    };
+    (0..4)
+        .map(|entry| {
+            let labels: Vec<String> = if entry < 3 {
+                (0..16).map(|index| label(index, 63)).collect()
+            } else {
+                (0..13)
+                    .map(|index| label(index, 63))
+                    .chain([label(13, last_value_len)])
+                    .collect()
+            };
+            format!("kubernetes:{}{entry}@{}", "c".repeat(62), labels.join(","))
+        })
+        .collect()
+}
+
+#[test]
+fn a_service_allowance_is_shown_by_create_and_list_and_written_to_the_audit_table() {
+    let fixture = fixture();
+    let shown = "kubernetes:prod-eu@env=prod,team=payments;kubernetes:prod-us";
+
+    let created = run_audited(
+        &fixture,
+        create_cluster(&[
+            "kubernetes:prod-us",
+            "kubernetes:prod-eu@team=payments,env=prod",
+        ]),
+    );
+    let listed = run(&fixture, JoinTokenAction::List);
+
+    assert_eq!(created.code, 0, "{}", created.stderr);
+    assert!(
+        created
+            .stderr
+            .contains(&format!("approves {shown} when its nodes announce them")),
+        "{}",
+        created.stderr
+    );
+    let row: Vec<&str> = listed
+        .stdout
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .collect();
+    assert_eq!(row[1..4], ["kube-prod-eu", "-", shown]);
+    let widest = widest_services(20);
+    assert_eq!(widest.join(";").len(), 8192);
+    let widest_args: Vec<&str> = widest.iter().map(String::as_str).collect();
+    let wide = run_audited(&fixture, create_cluster(&widest_args));
+    assert_eq!(wide.code, 0, "{}", wide.stderr);
+    let rows = runtime().block_on(async {
+        let store = Store::open(&fixture.dir.path().join("jaunt.db"))
+            .await
+            .unwrap();
+        store
+            .audit_events()
+            .query(&AuditQuery::newest(10))
+            .await
+            .unwrap()
+    });
+    let mut logged: Vec<String> = rows
+        .iter()
+        .map(|row| {
+            let payload: serde_json::Value = serde_json::from_str(&row.payload).unwrap();
+            payload["services"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    logged.sort();
+    assert_eq!(logged, [widest.join(";"), shown.to_owned()]);
+}
+
+#[test]
+fn a_bad_service_allowance_is_a_usage_error_and_creates_nothing() {
+    let fixture = fixture();
+    let nine: Vec<String> = (0..9).map(|index| format!("kubernetes:c{index}")).collect();
+    let nine: Vec<&str> = nine.iter().map(String::as_str).collect();
+    let too_wide = widest_services(21);
+    assert_eq!(too_wide.join(";").len(), 8193);
+    let too_wide: Vec<&str> = too_wide.iter().map(String::as_str).collect();
+    for (services, expected) in [
+        (vec!["prod-eu"], "kind:name"),
+        (vec!["kube:prod-eu"], "kind:name"),
+        (vec!["Kubernetes:prod-eu"], "kind:name"),
+        (vec!["kubernetes:prod-eu@"], "kind:name"),
+        (
+            vec!["kubernetes:prod-eu@env"],
+            "invalid labels in --service",
+        ),
+        (
+            vec!["kubernetes:prod-eu@name=x"],
+            "invalid labels in --service",
+        ),
+        (
+            vec!["kubernetes:prod-eu@env=prod,env=dev"],
+            "invalid labels in --service",
+        ),
+        (vec!["tcp:grafana"], "only a kubernetes service"),
+        (vec!["postgres:lk"], "only a kubernetes service"),
+        (vec!["kubernetes:Prod"], "service name"),
+        (vec!["kubernetes:"], "service name"),
+        (vec!["kubernetes:a:b"], "service name"),
+        (
+            vec!["kubernetes:prod-eu", "kubernetes:prod-eu@env=prod"],
+            "more than once",
+        ),
+        (nine, "at most 8 services"),
+        (too_wide, "at most 8192 characters"),
+    ] {
+        let outcome = run(&fixture, create_cluster(&services));
         assert_eq!(outcome.code, 2, "{expected}: {}", outcome.stderr);
         assert!(
             outcome.stderr.contains(expected),

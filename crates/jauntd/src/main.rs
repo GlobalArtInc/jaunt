@@ -284,6 +284,14 @@ enum JoinTokenCommand {
         )]
         labels: Vec<String>,
         #[arg(
+            long = "service",
+            value_name = "KIND:NAME[@K=V,...]",
+            help = "A service approved at once when a node enrolled with the token announces it \
+                    with exactly these labels: only kubernetes:<name>, for example \
+                    kubernetes:prod-eu@env=prod; repeat for more, at most 8"
+        )]
+        services: Vec<String>,
+        #[arg(
             long,
             value_name = "N",
             default_value_t = 1,
@@ -310,7 +318,8 @@ enum JoinTokenCommand {
         about = "Revoke a join token by its id",
         long_about = "Revoke a join token by its id: no new enrolment is accepted with it. \
                       Revoking does not remove the nodes already enrolled with the token, nor \
-                      their enrolments whose certificates were not collected yet; those nodes \
+                      the services it approved for them, nor their enrolments whose \
+                      certificates were not collected yet; those nodes \
                       show `join-token:<id>` as APPROVED BY in `jauntd node list`, remove them \
                       with `jauntd node rm` if needed."
     )]
@@ -330,6 +339,7 @@ impl From<JoinTokenCommand> for join_token::JoinTokenAction {
                 name,
                 name_prefix,
                 labels,
+                services,
                 uses,
                 ttl,
                 allow_replace,
@@ -337,6 +347,7 @@ impl From<JoinTokenCommand> for join_token::JoinTokenAction {
                 name,
                 name_prefix,
                 labels,
+                services,
                 uses,
                 ttl,
                 allow_replace,

@@ -1,3 +1,4 @@
+use jaunt_proto::service_allowances_text;
 use jaunt_store::{JoinToken, NameScope};
 
 use crate::join_tokens::Refusal;
@@ -40,6 +41,7 @@ fn labels_text(token: &JoinToken) -> String {
 pub(crate) fn created(token: &JoinToken) {
     let (name, name_prefix) = scope_fields(&token.scope);
     let labels = labels_text(token);
+    let services = service_allowances_text(&token.services);
     tracing::info!(
         target: "jaunt::audit",
         event = "join_token.created",
@@ -48,6 +50,7 @@ pub(crate) fn created(token: &JoinToken) {
         name,
         name_prefix,
         labels = labels.as_str(),
+        services = services.as_str(),
         max_uses = token.max_uses,
         expires_at = token.expires_at,
         allow_replace = token.allow_replace

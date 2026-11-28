@@ -43,6 +43,7 @@ async fn issue(
             JoinTokenRequest {
                 scope,
                 labels: labels("env=prod,team=core"),
+                services: Vec::new(),
                 uses,
                 ttl: Duration::from_secs(ttl_secs),
                 allow_replace,
@@ -483,6 +484,7 @@ async fn the_server_keeps_a_token_lifetime_between_one_second_and_seven_days_in_
                 JoinTokenRequest {
                     scope: prefix("web-"),
                     labels: labels("env=prod"),
+                    services: Vec::new(),
                     uses: 1,
                     ttl,
                     allow_replace: false,

@@ -1,5 +1,6 @@
+use jaunt_proto::{MAX_JOIN_TOKEN_SERVICES, ServiceAllowance};
 use sqlx::sqlite::SqliteRow;
-use sqlx::{QueryBuilder, Row, Sqlite, SqliteConnection, SqlitePool};
+use sqlx::{QueryBuilder, Row, Sqlite, SqliteConnection, SqlitePool, Transaction};
 use uuid::Uuid;
 
 use crate::enrollments::{
@@ -20,6 +21,7 @@ pub struct NewJoinToken {
     pub hash: String,
     pub scope: NameScope,
     pub labels: Labels,
+    pub services: Vec<ServiceAllowance>,
     pub max_uses: i64,
     pub allow_replace: bool,
     pub created_by: String,
@@ -31,6 +33,7 @@ pub struct JoinToken {
     pub id: String,
     pub scope: NameScope,
     pub labels: Labels,
+    pub services: Vec<ServiceAllowance>,
     pub max_uses: i64,
     pub uses_left: i64,
     pub expires_at: i64,
@@ -142,15 +145,15 @@ pub enum TokenRevokeOutcome {
 
 macro_rules! token_columns {
     () => {
-        "id, name, name_prefix, labels, max_uses, uses_left, expires_at, allow_replace, \
-         created_by, created_at, revoked_at"
+        "id, name, name_prefix, labels, services, max_uses, uses_left, expires_at, \
+         allow_replace, created_by, created_at, revoked_at"
     };
 }
 
 const CREATE: &str = concat!(
-    "INSERT INTO join_tokens (id, hash, name, name_prefix, labels, max_uses, uses_left, \
-     expires_at, allow_replace, created_by, created_at, revoked_at) \
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL) RETURNING ",
+    "INSERT INTO join_tokens (id, hash, name, name_prefix, labels, services, max_uses, \
+     uses_left, expires_at, allow_replace, created_by, created_at, revoked_at) \
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL) RETURNING ",
     token_columns!()
 );
 
@@ -166,7 +169,10 @@ const CLASSIFY: &str =
 
 const CONSUME: &str = "UPDATE join_tokens SET uses_left = uses_left - 1 \
     WHERE hash = ? AND id = ? AND uses_left > 0 AND revoked_at IS NULL AND expires_at > ? \
-    RETURNING uses_left, allow_replace";
+    RETURNING uses_left, allow_replace, services";
+
+const INSERT_NODE_ALLOWANCE: &str = "INSERT INTO node_service_allowances \
+    (node_id, kind, name, labels, granted_by, created_at) VALUES (?, ?, ?, ?, ?, ?)";
 
 const INSERT_APPROVED_ENROLLMENT: &str = concat!(
     "INSERT INTO enrollments (",
@@ -386,6 +392,8 @@ impl JoinTokens {
             };
         };
         let uses_left: i64 = consumed.try_get("uses_left")?;
+        let services: String = consumed.try_get("services")?;
+        let allowances = allowances_from_text(&services)?;
         let replace_existing =
             request.replace_existing && consumed.try_get::<i64, _>("allow_replace")? == 1;
 
@@ -429,6 +437,14 @@ impl JoinTokens {
             }
             Err(err) => return Err(err.into()),
         };
+        grant_allowances(
+            &mut tx,
+            &node.id,
+            &allowances,
+            request.approved_by,
+            request.now,
+        )
+        .await?;
 
         let created = sqlx::query(INSERT_APPROVED_ENROLLMENT)
             .bind(Uuid::new_v4().to_string())
@@ -521,12 +537,14 @@ async fn insert(
             "the name or name prefix must not be empty",
         ));
     }
+    let services = allowances_to_text(&token.services)?;
     let row = sqlx::query(CREATE)
         .bind(Uuid::new_v4().to_string())
         .bind(&token.hash)
         .bind(name)
         .bind(name_prefix)
         .bind(labels_to_text(&token.labels)?)
+        .bind(&services)
         .bind(token.max_uses)
         .bind(token.max_uses)
         .bind(expires_at)
@@ -536,6 +554,56 @@ async fn insert(
         .fetch_one(&mut *connection)
         .await?;
     token_from_row(&row)
+}
+
+async fn grant_allowances(
+    tx: &mut Transaction<'_, Sqlite>,
+    node_id: &str,
+    allowances: &[ServiceAllowance],
+    granted_by: &str,
+    now: i64,
+) -> Result<(), StoreError> {
+    if !allowances.is_empty() && granted_by.is_empty() {
+        return Err(StoreError::InvalidInput("approved_by must not be empty"));
+    }
+    for allowance in allowances {
+        sqlx::query(INSERT_NODE_ALLOWANCE)
+            .bind(node_id)
+            .bind(allowance.kind.as_str())
+            .bind(&allowance.name)
+            .bind(labels_to_text(&allowance.labels)?)
+            .bind(granted_by)
+            .bind(now)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
+}
+
+fn allowances_to_text(allowances: &[ServiceAllowance]) -> Result<String, StoreError> {
+    if allowances.len() > MAX_JOIN_TOKEN_SERVICES {
+        return Err(StoreError::InvalidInput("too many service allowances"));
+    }
+    let mut sorted: Vec<&ServiceAllowance> = allowances.iter().collect();
+    sorted.sort_by(|left, right| (left.kind, &left.name).cmp(&(right.kind, &right.name)));
+    if sorted.iter().any(|allowance| allowance.name.is_empty()) {
+        return Err(StoreError::InvalidInput("a service allowance needs a name"));
+    }
+    if sorted
+        .windows(2)
+        .any(|pair| (pair[0].kind, &pair[0].name) == (pair[1].kind, &pair[1].name))
+    {
+        return Err(StoreError::InvalidInput(
+            "a service allowance is given more than once",
+        ));
+    }
+    serde_json::to_string(&sorted)
+        .map_err(|_| StoreError::InvalidInput("service allowance serialization"))
+}
+
+fn allowances_from_text(text: &str) -> Result<Vec<ServiceAllowance>, StoreError> {
+    serde_json::from_str(text)
+        .map_err(|err| StoreError::Corrupt(format!("join_tokens.services: {err}")))
 }
 
 fn token_from_row(row: &SqliteRow) -> Result<JoinToken, StoreError> {
@@ -553,6 +621,8 @@ fn token_from_row(row: &SqliteRow) -> Result<JoinToken, StoreError> {
     let labels: String = row.try_get("labels")?;
     let labels = serde_json::from_str(&labels)
         .map_err(|err| StoreError::Corrupt(format!("join_tokens.labels: {err}")))?;
+    let services: String = row.try_get("services")?;
+    let services = allowances_from_text(&services)?;
     let allow_replace = match row.try_get::<i64, _>("allow_replace")? {
         0 => false,
         1 => true,
@@ -566,6 +636,7 @@ fn token_from_row(row: &SqliteRow) -> Result<JoinToken, StoreError> {
         id: row.try_get("id")?,
         scope,
         labels,
+        services,
         max_uses: row.try_get("max_uses")?,
         uses_left: row.try_get("uses_left")?,
         expires_at: row.try_get("expires_at")?,

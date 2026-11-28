@@ -94,6 +94,7 @@ async fn every_new_route_decides_the_same_for_cookies_tokens_and_signed_requests
                 JoinTokenRequest {
                     scope: NameScope::Exact("web-09".to_owned()),
                     labels: Default::default(),
+                    services: Vec::new(),
                     uses: 1,
                     ttl: Duration::from_secs(600),
                     allow_replace: false,
@@ -494,6 +495,7 @@ async fn every_limited_route_answers_429_one_call_past_its_rate_and_only_for_tha
                 JoinTokenRequest {
                     scope: NameScope::Exact("web-08".to_owned()),
                     labels: Default::default(),
+                    services: Vec::new(),
                     uses: 1,
                     ttl: Duration::from_secs(3600),
                     allow_replace: false,

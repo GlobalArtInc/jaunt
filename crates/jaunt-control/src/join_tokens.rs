@@ -1,7 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::Duration;
 
+use jaunt_proto::{MAX_JOIN_TOKEN_SERVICES_TEXT, ServiceAllowance, service_allowances_text};
 use jaunt_store::{
     JoinToken, JoinTokenCaps, JoinTokenCreation, NameScope, NewJoinToken, Store, StoreError,
     TokenFailure, TokenRevokeOutcome,
@@ -10,12 +11,14 @@ use jaunt_store::{
 use crate::clock::{Clock, Moment};
 use crate::join_secrets;
 use crate::join_token_audit;
-use crate::labels::Labels;
+use crate::labels::{LabelError, Labels};
 use crate::naming::is_dns_label;
+use crate::services::store_kind;
 
 pub const DEFAULT_JOIN_TOKEN_TTL: Duration = Duration::from_secs(60 * 60);
 pub const MAX_JOIN_TOKEN_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 pub const MAX_JOIN_TOKEN_USES: u32 = 1000;
+pub const MAX_JOIN_TOKEN_SERVICES: usize = jaunt_proto::MAX_JOIN_TOKEN_SERVICES;
 const MAX_PREFIX_LEN: usize = 63;
 const MAX_AUTHOR_LEN: usize = 128;
 const MAX_ID_LEN: usize = 64;
@@ -25,6 +28,7 @@ const REDACTED: &str = "[redacted]";
 pub struct JoinTokenRequest {
     pub scope: NameScope,
     pub labels: Labels,
+    pub services: Vec<ServiceAllowance>,
     pub uses: u32,
     pub ttl: Duration,
     pub allow_replace: bool,
@@ -66,6 +70,24 @@ pub enum JoinTokenError {
     InvalidTtl,
     #[error("the operator name is not valid")]
     InvalidAuthor,
+    #[error("at most {MAX_JOIN_TOKEN_SERVICES} services may be pre-approved by one token")]
+    TooManyServices,
+    #[error(
+        "only a kubernetes service may be pre-approved: a postgres or tcp service carries an address the node chooses and waits for an administrator"
+    )]
+    ServiceKindNotAllowed,
+    #[error(
+        "a service name must be 1 to 63 lowercase letters, digits or -, starting and ending with a letter or digit"
+    )]
+    InvalidServiceName,
+    #[error("invalid labels of a pre-approved service: {0}")]
+    InvalidServiceLabels(#[source] LabelError),
+    #[error("a service is pre-approved more than once")]
+    DuplicateService,
+    #[error(
+        "the pre-approved services of one token, written as kind:name@labels, take at most {MAX_JOIN_TOKEN_SERVICES_TEXT} characters"
+    )]
+    ServicesTooLong,
     #[error("no join token has this id")]
     UnknownToken,
     #[error("the join token is already revoked")]
@@ -185,6 +207,7 @@ impl JoinTokenAdmin {
             return Err(JoinTokenError::InvalidAuthor);
         }
         check_scope(&request.scope)?;
+        check_services(&request.services)?;
         if request.uses == 0 || request.uses > MAX_JOIN_TOKEN_USES {
             return Err(JoinTokenError::InvalidUses);
         }
@@ -199,6 +222,7 @@ impl JoinTokenAdmin {
             hash: issued.hash,
             scope: request.scope,
             labels: request.labels.into_map(),
+            services: request.services,
             max_uses: i64::from(request.uses),
             allow_replace: request.allow_replace,
             created_by: created_by.to_owned(),
@@ -254,6 +278,29 @@ fn check_scope(scope: &NameScope) -> Result<(), JoinTokenError> {
     }
 }
 
+fn check_services(services: &[ServiceAllowance]) -> Result<(), JoinTokenError> {
+    if services.len() > MAX_JOIN_TOKEN_SERVICES {
+        return Err(JoinTokenError::TooManyServices);
+    }
+    let mut seen = BTreeSet::new();
+    for allowance in services {
+        if !store_kind(allowance.kind).pre_approvable() {
+            return Err(JoinTokenError::ServiceKindNotAllowed);
+        }
+        if !is_dns_label(&allowance.name) {
+            return Err(JoinTokenError::InvalidServiceName);
+        }
+        Labels::new(allowance.labels.clone()).map_err(JoinTokenError::InvalidServiceLabels)?;
+        if !seen.insert((allowance.kind, allowance.name.as_str())) {
+            return Err(JoinTokenError::DuplicateService);
+        }
+    }
+    if service_allowances_text(services).len() > MAX_JOIN_TOKEN_SERVICES_TEXT {
+        return Err(JoinTokenError::ServicesTooLong);
+    }
+    Ok(())
+}
+
 fn is_name_prefix(prefix: &str) -> bool {
     let bytes = prefix.as_bytes();
     bytes.len() <= MAX_PREFIX_LEN
@@ -286,6 +333,7 @@ mod tests {
             id: "id".to_owned(),
             scope,
             labels: map(labels),
+            services: Vec::new(),
             max_uses: 1,
             uses_left: 1,
             expires_at: 1,

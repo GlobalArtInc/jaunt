@@ -49,6 +49,7 @@ const HOST: FieldKind = FieldKind::Text(255);
 const LIST: FieldKind = FieldKind::Text(512);
 const ACCOUNT_GROUPS: FieldKind = FieldKind::Text(1100);
 const NETWORKS: FieldKind = FieldKind::Text(720);
+const ALLOWANCES: FieldKind = FieldKind::Text(jaunt_proto::MAX_JOIN_TOKEN_SERVICES_TEXT);
 const ERROR: FieldKind = FieldKind::Text(256);
 const QUERY: FieldKind = FieldKind::Text(jaunt_proto::MAX_QUERY_BYTES as usize);
 const DIGEST: FieldKind = FieldKind::Text(64);
@@ -238,8 +239,8 @@ events! {
     NodeCertRenewed => ("node.cert.renewed", "node.cert.renewed", ActorRule::Node("node_id"), NODE, None, None,
         [("name", NAME), ("x509_serial", ID), ("ssh_serial", ID), ("rotated", BOOL)]),
     JoinTokenCreated => ("join_token.created", "join_token.created", ActorRule::User("created_by"), None, None, None,
-        [("join_id", ID), ("name", NAME), ("name_prefix", NAME), ("labels", LIST), ("max_uses", INT),
-         ("expires_at", INT), ("allow_replace", BOOL)]),
+        [("join_id", ID), ("name", NAME), ("name_prefix", NAME), ("labels", LIST), ("services", ALLOWANCES),
+         ("max_uses", INT), ("expires_at", INT), ("allow_replace", BOOL)]),
     JoinTokenUsed => ("join_token.used", "join_token.used", ActorRule::Anonymous, NODE, None, None,
         [("join_id", ID), ("enrollment_id", ID), ("name", NAME), ("uses_left", INT),
          ("replaced_node_id", ID), ("source_ip", ADDR), ("source_network", ADDR)]),

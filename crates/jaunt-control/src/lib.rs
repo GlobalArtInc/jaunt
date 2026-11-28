@@ -91,7 +91,7 @@ pub use device::DeviceSettings;
 pub use error::ControlError;
 pub use join_tokens::{
     CreatedJoinToken, DEFAULT_JOIN_TOKEN_TTL, JoinTokenAdmin, JoinTokenError, JoinTokenRequest,
-    JoinTokenSecret, MAX_JOIN_TOKEN_TTL, MAX_JOIN_TOKEN_USES,
+    JoinTokenSecret, MAX_JOIN_TOKEN_SERVICES, MAX_JOIN_TOKEN_TTL, MAX_JOIN_TOKEN_USES,
 };
 pub use killer::{KillOrder, KillReason, KillScope, KilledSession, SessionKiller};
 pub use labels::{LabelError, Labels, MAX_LABELS};

@@ -8,6 +8,7 @@ use jaunt_control::{
     Clock, CreatedJoinToken, JoinTokenAdmin, JoinTokenError, JoinTokenRequest, LabelError, Labels,
     MAX_JOIN_TOKEN_TTL, system_clock,
 };
+use jaunt_proto::{ServiceAllowance, ServiceKind, service_allowances_text};
 use jaunt_store::{JoinToken, NameScope, Store, StoreError};
 
 use crate::audit::{self, AuditStartError, Surface};
@@ -33,6 +34,7 @@ pub struct CreateOptions {
     pub name: Option<String>,
     pub name_prefix: Option<String>,
     pub labels: Vec<String>,
+    pub services: Vec<String>,
     pub uses: u32,
     pub ttl: Duration,
     pub allow_replace: bool,
@@ -70,6 +72,12 @@ enum JoinTokenCommandError {
     Scope,
     #[error("invalid --label: {0}")]
     Labels(#[source] LabelError),
+    #[error(
+        "a --service is written as kind:name or kind:name@key=value,..., for example kubernetes:prod-eu@env=prod"
+    )]
+    ServiceSyntax,
+    #[error("invalid labels in --service: {0}")]
+    ServiceLabels(#[source] LabelError),
     #[error(transparent)]
     Token(#[from] JoinTokenError),
 }
@@ -79,11 +87,19 @@ impl JoinTokenCommandError {
         match self {
             JoinTokenCommandError::Scope
             | JoinTokenCommandError::Labels(_)
+            | JoinTokenCommandError::ServiceSyntax
+            | JoinTokenCommandError::ServiceLabels(_)
             | JoinTokenCommandError::Token(
                 JoinTokenError::InvalidName
                 | JoinTokenError::InvalidPrefix
                 | JoinTokenError::InvalidUses
-                | JoinTokenError::InvalidTtl,
+                | JoinTokenError::InvalidTtl
+                | JoinTokenError::TooManyServices
+                | JoinTokenError::ServiceKindNotAllowed
+                | JoinTokenError::InvalidServiceName
+                | JoinTokenError::InvalidServiceLabels(_)
+                | JoinTokenError::DuplicateService
+                | JoinTokenError::ServicesTooLong,
             ) => EXIT_USAGE,
             _ => EXIT_FAILED,
         }
@@ -175,6 +191,11 @@ fn request_of(options: CreateOptions) -> Result<JoinTokenRequest, JoinTokenComma
     Ok(JoinTokenRequest {
         scope,
         labels: parse_labels(&options.labels).map_err(JoinTokenCommandError::Labels)?,
+        services: options
+            .services
+            .iter()
+            .map(|text| parse_service(text))
+            .collect::<Result<_, _>>()?,
         uses: options.uses,
         ttl: options.ttl,
         allow_replace: options.allow_replace,
@@ -189,6 +210,34 @@ fn parse_labels(assignments: &[String]) -> Result<Labels, LabelError> {
         return Err(LabelError::Malformed);
     }
     Labels::parse_assignments(&assignments.join(","))
+}
+
+fn parse_service(text: &str) -> Result<ServiceAllowance, JoinTokenCommandError> {
+    let (head, assignments) = match text.split_once('@') {
+        Some((head, assignments)) => (head, Some(assignments)),
+        None => (text, None),
+    };
+    let (kind, name) = head
+        .split_once(':')
+        .ok_or(JoinTokenCommandError::ServiceSyntax)?;
+    let kind = match kind {
+        "kubernetes" => ServiceKind::Kubernetes,
+        "postgres" => ServiceKind::Postgres,
+        "tcp" => ServiceKind::Tcp,
+        _ => return Err(JoinTokenCommandError::ServiceSyntax),
+    };
+    let labels = match assignments {
+        None => Labels::default(),
+        Some("") => return Err(JoinTokenCommandError::ServiceSyntax),
+        Some(assignments) => {
+            Labels::parse_assignments(assignments).map_err(JoinTokenCommandError::ServiceLabels)?
+        }
+    };
+    Ok(ServiceAllowance {
+        kind,
+        name: name.to_owned(),
+        labels: labels.into_map(),
+    })
 }
 
 enum Planned {
@@ -273,8 +322,9 @@ async fn create(
         .write_all(line.as_bytes())
         .and_then(|()| terminal.stdout.flush())
         .map_err(JoinTokenCommandError::Output)?;
+    let services = services_text(&token);
     let summary = format!(
-        "created join token {} for {}; {} {}; labels {}; expires at {}{}\n\
+        "created join token {} for {}; {} {}; labels {}; expires at {}{}{}\n\
          the token above is shown only this once: put it in a file with mode 0600 owned by the \
          agent's user and run `jaunt-agent enroll --token-file <file>`\n",
         printable(&token.id),
@@ -287,6 +337,11 @@ async fn create(
             "; may replace an active node with the same name"
         } else {
             ""
+        },
+        if services.is_empty() {
+            String::new()
+        } else {
+            format!("; approves {services} when its nodes announce them")
         },
     );
     terminal
@@ -345,6 +400,10 @@ fn labels_text(token: &JoinToken) -> String {
     pairs.join(",")
 }
 
+fn services_text(token: &JoinToken) -> String {
+    printable(&service_allowances_text(&token.services))
+}
+
 fn or_dash(text: &str) -> String {
     if text.is_empty() {
         "-".to_owned()
@@ -358,6 +417,7 @@ fn render(tokens: &[JoinToken]) -> String {
         "ID".to_owned(),
         "NAME".to_owned(),
         "LABELS".to_owned(),
+        "SERVICES".to_owned(),
         "USES".to_owned(),
         "EXPIRES".to_owned(),
         "REVOKED".to_owned(),
@@ -368,13 +428,14 @@ fn render(tokens: &[JoinToken]) -> String {
             printable(&token.id),
             scope_cell(&token.scope),
             or_dash(&labels_text(token)),
+            or_dash(&services_text(token)),
             format!("{}/{}", token.uses_left, token.max_uses),
             format_utc(token.expires_at),
             token.revoked_at.map_or_else(|| "-".to_owned(), format_utc),
             if token.allow_replace { "yes" } else { "no" }.to_owned(),
         ]);
     }
-    let mut widths = [0_usize; 7];
+    let mut widths = [0_usize; 8];
     for row in &rows {
         for (width, cell) in widths.iter_mut().zip(row) {
             *width = (*width).max(cell.chars().count());

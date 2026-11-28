@@ -41,6 +41,10 @@ pub(crate) fn changed(change: &ServiceChange) {
                 labels = labels.as_str()
             );
         }
+        ServiceChange::PreApproved {
+            service,
+            approved_by,
+        } => approved(service, approved_by, false, None),
         ServiceChange::Superseded(service) => tracing::info!(
             target: "jaunt::audit",
             event = "service.superseded",

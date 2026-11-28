@@ -220,7 +220,7 @@ async fn creation_is_validated_like_the_cli_and_capped_per_principal_and_per_ser
             );
         }
         for body in [
-            json!({"scope": {"exact": "web-01"}, "services": []}),
+            json!({"scope": {"exact": "web-01"}, "allowances": []}),
             json!({"scope": {"exact": "web-01", "prefix": "web-"}}),
         ] {
             let reply = create(&harness, &approver, &body).await;
@@ -259,6 +259,7 @@ async fn creation_is_validated_like_the_cli_and_capped_per_principal_and_per_ser
                         hash: format!("planted-{index}"),
                         scope: NameScope::Prefix("db-".to_owned()),
                         labels: Default::default(),
+                        services: Vec::new(),
                         max_uses: 1,
                         allow_replace: false,
                         created_by: "cli:tester".to_owned(),

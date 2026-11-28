@@ -67,11 +67,13 @@ kubectl create namespace jaunt
 kubectl label namespace jaunt pod-security.kubernetes.io/enforce=restricted
 ```
 
-On the control host, create a token that allows exactly this name:
+On the control host, create a token that allows exactly this name and approves the cluster's Kubernetes service with its labels:
 
 ```sh
-(umask 077 && sudo -u jauntd jauntd --config /etc/jaunt/jauntd.yaml join-token create --name kube-prod-eu --uses 1 --ttl 1h > join-token.txt)
+(umask 077 && sudo -u jauntd jauntd --config /etc/jaunt/jauntd.yaml join-token create --name kube-prod-eu --service 'kubernetes:prod-eu@env=prod' --uses 1 --ttl 1h > join-token.txt)
 ```
+
+The `--service` value is `kubernetes:<cluster.name>@<cluster.labels>`, with the labels written exactly as in `cluster.labels` (`k=v` pairs separated by commas; nothing after the name and no `@` when `cluster.labels` is empty). Policy selects the cluster by these labels, so the token fixes them: the service is approved as soon as the agent announces it with exactly these labels, and with any other labels, or without `--service`, it waits for an administrator with `nodes.approve`. See [Services approved by the token](https://github.com/GlobalArtInc/jaunt/blob/main/docs/operations.md#services-approved-by-the-token).
 
 Move the file to a machine with `kubectl` through your own secret channel and put it into a Secret with the key `join-token`, then delete the file:
 
@@ -218,7 +220,7 @@ kubectl -n jaunt patch secret jaunt-agent-state --type=json -p='[{"op": "remove"
 Then put a replace token into the token Secret and restart the pod:
 
 ```sh
-(umask 077 && sudo -u jauntd jauntd --config /etc/jaunt/jauntd.yaml join-token create --name kube-prod-eu --allow-replace --uses 1 --ttl 30m > join-token.txt)
+(umask 077 && sudo -u jauntd jauntd --config /etc/jaunt/jauntd.yaml join-token create --name kube-prod-eu --allow-replace --service 'kubernetes:prod-eu@env=prod' --uses 1 --ttl 30m > join-token.txt)
 kubectl -n jaunt create secret generic jaunt-join-token --from-file=join-token=join-token.txt
 shred -u join-token.txt
 kubectl -n jaunt rollout restart deployment/jaunt-agent-jaunt-kube-agent

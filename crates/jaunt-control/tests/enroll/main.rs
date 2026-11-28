@@ -15,6 +15,7 @@ mod issuance_service;
 mod issuance_support;
 mod issuance_x509;
 mod join_token;
+mod join_token_services;
 mod recording_support;
 mod recordings;
 mod recordings_s3;

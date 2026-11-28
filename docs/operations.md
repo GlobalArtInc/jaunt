@@ -140,6 +140,7 @@ A join token pre-approves a bounded number of enrolments. The agent reads the to
 | uses | `--uses`, 1 to 1000, default 1 |
 | lifetime | `--ttl`, a whole number and one of `s`, `m`, `h`, `d` (`30m`, `2d`); at least 1 second, at most `7d`, default `1h` |
 | replacing a node | only when the token has `--allow-replace` and the agent runs `enroll --replace` |
+| services | `--service kubernetes:<name>[@k=v,...]`, at most 8, repeated once per service: the nodes enrolled with the token get that Kubernetes service approved when they announce it with exactly these labels, without an administrator (see [Services approved by the token](#services-approved-by-the-token)). Only `kubernetes` is accepted; the name follows the rules of a node name; the labels follow the rules of service labels (at most 16, the key `name` is refused); a service given twice is refused; all services of one token, written out, take at most 8192 characters |
 
 A token cannot widen its scope, be extended, or be shown again: the server keeps only its SHA-256 hash. It does not identify the host that uses it, so keep the scope as narrow as the job allows. A node that enrols with a token gets a name inside the token's scope and exactly the token's labels. Policy gives access by labels, so a token that pins `env=prod` gives the new host every access that `env=prod` nodes have.
 
@@ -170,7 +171,7 @@ Because stdout carries only the token, you can write it to a file that nobody el
 
 That file lives on the control host and is owned by you. Deliver the token to the node through your own secret channel, then delete the file at once (`shred -u join-token.txt` or `rm -- join-token.txt`).
 
-Exit codes: 0 done, 1 failed, 2 a usage error (a bad name, prefix, label, `--uses` or `--ttl`, or both or neither of `--name` and `--name-prefix`). The command needs the database, so start `jauntd` once before the first token. Creating a token is audited (`join_token.created`).
+Exit codes: 0 done, 1 failed, 2 a usage error (a bad name, prefix, label, `--service`, `--uses` or `--ttl`, or both or neither of `--name` and `--name-prefix`). The command needs the database, so start `jauntd` once before the first token. Creating a token is audited (`join_token.created`).
 
 ### 2. Put the token on the node
 
@@ -224,12 +225,12 @@ web-01  active  delivered  env=prod,role=web  join-token:5b0c0a3e-8d4f-4b1a-9c27
 ```
 
 ```text
-ID                                    NAME   LABELS             USES  EXPIRES               REVOKED               REPLACE
-5b0c0a3e-8d4f-4b1a-9c27-3f6e1d2a7b90  web-*  env=prod,role=web  4/5   2026-11-26T14:00:00Z  -                     no
-a4e1d7c2-0b35-4f68-8e19-72c5b9d03a16  db-01  -                  1/1   2026-11-26T13:30:00Z  2026-11-26T12:40:00Z  yes
+ID                                    NAME   LABELS             SERVICES  USES  EXPIRES               REVOKED               REPLACE
+5b0c0a3e-8d4f-4b1a-9c27-3f6e1d2a7b90  web-*  env=prod,role=web  -         4/5   2026-11-26T14:00:00Z  -                     no
+a4e1d7c2-0b35-4f68-8e19-72c5b9d03a16  db-01  -                  -         1/1   2026-11-26T13:30:00Z  2026-11-26T12:40:00Z  yes
 ```
 
-`USES` is the uses left and the uses allowed. The list never shows a token. An expired token stays in the list for about an hour and is then deleted; its audit events stay.
+`SERVICES` lists the services the token approves with their labels, separated by `;` (see [Services approved by the token](#services-approved-by-the-token)). `USES` is the uses left and the uses allowed. The list never shows a token. An expired token stays in the list for about an hour and is then deleted; its audit events stay.
 
 ### Uses
 
@@ -264,6 +265,8 @@ jd node list | grep 'join-token:5b0c0a3e-8d4f-4b1a-9c27-3f6e1d2a7b90'
 jd node rm web-03
 ```
 
+Revoking does not take back the services the token approves either: a node enrolled with the token keeps them (see [Services approved by the token](#services-approved-by-the-token)).
+
 Revoking an unknown id or a revoked token exits with 1 (`no join token has this id`, `the join token is already revoked`). `join_token.revoked` records the operator and the uses left.
 
 ### Join tokens from the console or the admin API
@@ -272,14 +275,39 @@ The console and admin clients manage the same tokens over HTTP (permission `node
 
 | Request | Answer |
 |---|---|
-| `POST /v1/admin/join-tokens` with `{"scope": {"exact": "web-01"}}` or `{"scope": {"prefix": "web-"}}`, and optionally `labels`, `uses`, `ttl_secs`, `allow_replace` | 201 with the token fields and `secret` (`jt1.` and 43 characters). The secret is in this answer only: the server keeps its hash and never returns either again. 422 `invalid_name`, `invalid_prefix`, `invalid_labels`, `invalid_uses` or `invalid_ttl`; 400 for an unknown field; 409 `too_many_tokens` when the caller already holds 50 live tokens, `too_many_server_tokens` when the server holds 500 |
-| `GET /v1/admin/join-tokens?state=active\|spent\|revoked&created_by=&limit=&cursor=` | `{"join_tokens": [...], "next": ...}`, newest first, 100 a page by default and at most 500; `spent` is used up or expired; `created_by` keeps the tokens of one caller string. No secret and no hash |
+| `POST /v1/admin/join-tokens` with `{"scope": {"exact": "web-01"}}` or `{"scope": {"prefix": "web-"}}`, and optionally `labels`, `uses`, `ttl_secs`, `allow_replace` and `services` (a list of `{"kind": "kubernetes", "name": "prod-eu", "labels": {"env": "prod"}}`, `labels` optional and empty by default; see [Services approved by the token](#services-approved-by-the-token)) | 201 with the token fields and `secret` (`jt1.` and 43 characters). The secret is in this answer only: the server keeps its hash and never returns either again. 422 `invalid_name`, `invalid_prefix`, `invalid_labels`, `invalid_uses` or `invalid_ttl`; for `services` 422 `too_many_services` (more than 8), `service_kind_not_allowed` (not `kubernetes`), `invalid_service_name`, `invalid_service_labels`, `duplicate_service` (the same kind and name twice) or `services_too_long` (more than 8192 characters written out); 400 for an unknown field; 409 `too_many_tokens` when the caller already holds 50 live tokens, `too_many_server_tokens` when the server holds 500 |
+| `GET /v1/admin/join-tokens?state=active\|spent\|revoked&created_by=&limit=&cursor=` | `{"join_tokens": [...], "next": ...}`, newest first, 100 a page by default and at most 500; `spent` is used up or expired; `created_by` keeps the tokens of one caller string. Each token carries `services` (kind, name, labels; `[]` when none). No secret and no hash |
 | `GET /v1/admin/join-tokens/{id}` | the token with `uses_left` and `nodes` (the nodes enrolled with it, at most 500, `nodes_truncated` says when there are more) |
 | `DELETE /v1/admin/join-tokens/{id}` | 204, at once; a second call answers 204 again and writes no event; 404 for an unknown id |
 
 A live token is one that is not revoked, not expired and has uses left. The limit of 50 counts per caller string as the audit names it: `web:<user id>` for a browser, `signed:<user id>` for a signed request, `token:<token id>` for an automation token. One person signed in to the console and signing requests from the CLI therefore has two quotas, and each automation token has its own; the server-wide limit of 500 bounds them all. Tokens made with `jd join-token create` (`cli:<operator>`) are not limited. `join_token.created` and `join_token.revoked` name that caller in `created_by` and `revoked_by`. A request that is cut off after the token was stored still leaves the token in the list: revoke it if its secret was lost.
 
-An automation token that holds `nodes.approve` can create join tokens like a person can: up to 7 days, up to 1000 uses, with the labels it chooses (labels drive policy, so a token that pins `env=prod` gives the enrolled hosts what `env=prod` nodes may reach) and with `allow_replace`. Revoking the automation token does not revoke the join tokens it created. List them with `GET /v1/admin/join-tokens?created_by=token:<token id>&state=active` (`created_by` takes any caller string, for example `web:<user id>`) and revoke each with `DELETE /v1/admin/join-tokens/{id}`.
+An automation token that holds `nodes.approve` can create join tokens like a person can: up to 7 days, up to 1000 uses, with the labels it chooses (labels drive policy, so a token that pins `env=prod` gives the enrolled hosts what `env=prod` nodes may reach) and with `allow_replace`. It can also create join tokens with `services`: the nodes enrolled with such a token get the named Kubernetes services, with the labels the join token pins, approved without an administrator, so the automation token decides which clusters policy selects by those labels, as an approval by hand would. Revoking the automation token does not revoke the join tokens it created. List them with `GET /v1/admin/join-tokens?created_by=token:<token id>&state=active` (`created_by` takes any caller string, for example `web:<user id>`) and revoke each with `DELETE /v1/admin/join-tokens/{id}`.
+
+### Services approved by the token
+
+A node that announces a service waits for an administrator with `nodes.approve` before the service is offered. For an agent in a cluster that starts unattended, the person who creates its token can make that decision in advance, for the service's kind, name and labels together:
+
+```sh
+jd join-token create --name kube-prod-eu --service 'kubernetes:prod-eu@env=prod' --uses 1 --ttl 1h
+```
+
+This matches the agent chart installed with `cluster.name: prod-eu` and `cluster.labels: {env: prod}` (`--set cluster.labels.env=prod`): the agent announces the Kubernetes service `prod-eu` with the labels `env=prod`, and the token approves exactly that. Write every label of `cluster.labels` after `@`, separated by commas (`kubernetes:prod-eu@env=prod,team=payments`); without `@` the service must announce no labels. If the chart's labels differ from the token's in any key or value, the service waits for an administrator, who sees the announced labels and approves or overrides them by hand.
+
+The rules:
+
+| Rule | What it means |
+|---|---|
+| only Kubernetes | a `postgres` or `tcp` service carries an address the node chooses, so it always waits for an administrator. A Kubernetes service has no address: the agent reaches the API server of the cluster it runs in |
+| exact kind, name and labels | `kubernetes:prod-eu@env=prod` approves the Kubernetes service `prod-eu` announced with the labels `env=prod` and nothing else: not `prod-eu2` or `Prod-EU`, not a `tcp` service named `prod-eu`, not `prod-eu` with no labels, with `env=dev` or with `env=prod,team=x`. Policy selects clusters by their labels, so the agent cannot choose them: the token fixes them. Any other service or label set waits as before |
+| only the nodes of the token | the approval belongs to the nodes enrolled with this token. Another node that announces the same name waits, and a node enrolled without such a token is not affected |
+| the first approval only | the token approves a service of the node while the node has no approved revision of it. The service is approved with the labels the token pins; `APPROVED BY` and the audit actor are `join-token:<id>`. Changing `kubernetes.api` or `kubernetes.audit` later needs no approval, as for any service: settings change in place within their values. Changing the labels opens a new revision that waits for an administrator, and the approved one stays in effect meanwhile. Renaming the service makes it another service, approved by the token only if the token names it |
+| the name held elsewhere | if another active node serves an approved service of that kind and name, the revision waits, exactly as an administrator's approval would be refused (`service_name_taken`). Once that node is removed, the next announcement with the pinned labels is approved by the token |
+| the token's life | the approval outlives the token: it holds after the token expires, is used up, is revoked or is deleted, for the nodes already enrolled with it |
+| the administrator's word | removing the service or rejecting a revision of it ends the token's approval for that service on that node: the next announcement waits for an administrator. This holds also when a pending revision is rejected while an earlier revision stays approved. Removing the node ends all of them |
+| the limits | the caps on services stay: 128 live and 64 pending services per node, 8 removed revisions kept per service. An announcement over a cap is refused whole, approvals included |
+
+The approval writes `service.requested` (actor: the node) and `service.approved` (actor: `join-token:<id>`). `join_token.created` lists the approved services in `services`. Revoking a token never takes back what it approved: remove the service with `DELETE /v1/admin/services/{id}` or the node with `jd node rm`.
 
 ### When a token is refused
 
@@ -383,19 +411,19 @@ jaunt-agent run --config /etc/jaunt/agent.yaml --server https://<host> --name ku
 
 `--state-backend kubernetes` does the same as `state.backend: kubernetes`; when both are given they must agree. `--server`, `--name`, `--labels`, `--ca-pin`, `--join-token-file` and `state.secret_name` are refused with the file backend, and `--server`, `--name` and `--ca-pin` are required with the Kubernetes one. The pin is the `internal-ca` line that `jauntd ca init` printed; see [Internal CA pin](#internal-ca-pin) to compute it again. It is checked at the enrollment and against the CA root in the Secret at every start.
 
-The agent announces the Kubernetes service at every connection, like any other service; an administrator or the join token approves it. The image is the `agent` target of the repository `Dockerfile` (`podman build --target agent .`): the agent binary alone, running as uid 65532.
+The agent announces the Kubernetes service at every connection, like any other service; an administrator approves it, or the join token when it was created with `--service kubernetes:<name>@<labels>` naming the same labels (see [Services approved by the token](#services-approved-by-the-token)). The chart is [deploy/helm/jaunt-kube-agent](../deploy/helm/jaunt-kube-agent/README.md) (see its README for the values and the token). The image is the `agent` target of the repository `Dockerfile` (`podman build --target agent .`): the agent binary alone, running as uid 65532.
 
 ### Enrol the cluster
 
-Create a token that allows exactly this name, then put it into the token Secret:
+Create a token that allows exactly this name and approves the cluster's service, then put it into the token Secret:
 
 ```sh
-(umask 077 && jd join-token create --name kube-prod-eu --uses 1 --ttl 1h > join-token.txt)
+(umask 077 && jd join-token create --name kube-prod-eu --service 'kubernetes:prod-eu@env=prod' --uses 1 --ttl 1h > join-token.txt)
 kubectl -n jaunt create secret generic jaunt-join-token --from-file=join-token=join-token.txt
 shred -u join-token.txt
 ```
 
-Start the Deployment. The pod log shows the fingerprints, `the join token was accepted` and then `starting the agent`. `jd node list` shows `kube-prod-eu` approved by the token. Delete the token Secret afterwards:
+Start the Deployment. The pod log shows the fingerprints, `the join token was accepted` and then `starting the agent`. `jd node list` shows `kube-prod-eu` approved by the token, and the service `prod-eu` is approved by the token as soon as the agent announces it with the labels `env=prod`. Without `--service`, or when the agent's configuration gives the service other labels, the service waits for an administrator. Delete the token Secret afterwards:
 
 ```sh
 kubectl -n jaunt delete secret jaunt-join-token
@@ -415,7 +443,7 @@ kubectl -n jaunt patch secret jaunt-agent-state --type=json -p='[{"op": "remove"
 Then give the agent a replace token and restart it:
 
 ```sh
-(umask 077 && jd join-token create --name kube-prod-eu --allow-replace --uses 1 --ttl 30m > join-token.txt)
+(umask 077 && jd join-token create --name kube-prod-eu --allow-replace --service 'kubernetes:prod-eu@env=prod' --uses 1 --ttl 30m > join-token.txt)
 kubectl -n jaunt create secret generic jaunt-join-token --from-file=join-token=join-token.txt
 shred -u join-token.txt
 kubectl -n jaunt rollout restart deployment/jaunt-agent-jaunt-kube-agent
@@ -637,7 +665,7 @@ The 111 types and their fields (generated from `crates/jaunt-audit/src/spec.rs`;
 | `node.enroll.delivered` | node | `enrollment_id`, `name`, `x509_serial`, `ssh_serial`; envelope: node |
 | `node.removed` | user | `name`, `reason`; envelope: node |
 | `node.cert.renewed` | node | `name`, `x509_serial`, `ssh_serial`, `rotated`; envelope: node |
-| `join_token.created` | user | `join_id`, `name`, `name_prefix`, `labels`, `max_uses`, `expires_at`, `allow_replace` |
+| `join_token.created` | user | `join_id`, `name`, `name_prefix`, `labels`, `services` (`kubernetes:<name>@<k>=<v>,...` entries separated by `;`, at most 8192 characters, empty when none), `max_uses`, `expires_at`, `allow_replace` |
 | `join_token.used` | anonymous | `join_id`, `enrollment_id`, `name`, `uses_left`, `replaced_node_id`, `source_ip`, `source_network`; envelope: node |
 | `join_token.refused` (noisy) | anonymous | `reason`, `join_id`, `name`, `source_ip`, `source_network` |
 | `token.created` | user | `jat_id`, `name`, `scope`, `cidrs`, `expires_at` |
@@ -651,7 +679,7 @@ The 111 types and their fields (generated from `crates/jaunt-audit/src/spec.rs`;
 | `service.superseded` | node | `service_id`, `kind`, `name`, `revision`; envelope: node |
 | `service.withdrawn` | node | `service_id`, `kind`, `name`, `revision`, `state`; envelope: node |
 | `service.reannounced` | node | `service_id`, `kind`, `name`, `revision`, `state`; envelope: node |
-| `service.approved` | user | `service_id`, `kind`, `name`, `revision`, `labels`, `labels_overridden`, `replaced_id`; envelope: node |
+| `service.approved` | user (`join-token:<id>` when the join token approved it) | `service_id`, `kind`, `name`, `revision`, `labels`, `labels_overridden`, `replaced_id`; envelope: node |
 | `service.rejected` | user | `service_id`, `kind`, `name`, `revision`; envelope: node |
 | `service.removed` | user | `service_id`, `kind`, `name`, `revision`; envelope: node |
 | `recording.completed` | node | `chunks`, `raw_bytes`, `incomplete`, `input_recorded`; envelope: node, session_id |

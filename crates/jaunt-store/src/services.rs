@@ -28,6 +28,10 @@ impl ServiceKind {
         }
     }
 
+    pub const fn pre_approvable(self) -> bool {
+        matches!(self, ServiceKind::Kubernetes)
+    }
+
     pub(crate) fn parse(value: &str) -> Result<ServiceKind, StoreError> {
         match value {
             "kubernetes" => Ok(ServiceKind::Kubernetes),
@@ -103,6 +107,10 @@ pub struct Announcement<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServiceChange {
     Requested(Service),
+    PreApproved {
+        service: Service,
+        approved_by: String,
+    },
     Superseded(Service),
     Withdrawn(Service),
     Reannounced(Service),
@@ -243,6 +251,12 @@ const INSERT_PENDING: &str = concat!(
 
 const NODE_ACTIVE: &str = "SELECT 1 AS active FROM nodes WHERE id = ? AND state = 'active'";
 
+const ALLOWANCES_FOR_NODE: &str =
+    "SELECT kind, name, labels, granted_by FROM node_service_allowances WHERE node_id = ?";
+
+const DROP_ALLOWANCE: &str =
+    "DELETE FROM node_service_allowances WHERE node_id = ? AND kind = ? AND name = ?";
+
 const HOLDER_ELSEWHERE: &str = "SELECT n.id AS node_id, n.name AS node_name FROM services s \
     JOIN nodes n ON n.id = s.node_id \
     WHERE s.kind = ? AND s.name = ? AND s.state = 'approved' AND n.state = 'active' \
@@ -318,6 +332,11 @@ const COUNT_PENDING: &str = "SELECT COUNT(*) AS pending FROM services s \
     WHERE s.state = 'pending' \
     AND EXISTS (SELECT 1 FROM nodes n WHERE n.id = s.node_id AND n.state = 'active')";
 
+struct Grant {
+    labels: Labels,
+    granted_by: String,
+}
+
 #[derive(Default)]
 struct Slot {
     approved: Option<Service>,
@@ -380,6 +399,7 @@ impl Services {
             }
         }
 
+        let allowances = allowances_for(&mut tx, announcement.node_id).await?;
         let mut seen = BTreeSet::new();
         for item in announcement.services {
             let key = (item.kind, item.name.clone());
@@ -390,12 +410,17 @@ impl Services {
                 ));
             }
             let slot = slots.remove(&key).unwrap_or_default();
+            let granted_by = allowances
+                .get(&key)
+                .filter(|grant| item.kind.pre_approvable() && grant.labels == item.labels)
+                .map(|grant| grant.granted_by.as_str());
             apply_item(
                 &mut tx,
                 announcement.node_id,
                 announcement.now,
                 item,
                 slot,
+                granted_by,
                 &mut announced.changes,
             )
             .await?;
@@ -527,6 +552,12 @@ impl Services {
         if let Some(row) = changed {
             let service = service_from_row(&row)?;
             prune_history(&mut tx, &service).await?;
+            sqlx::query(DROP_ALLOWANCE)
+                .bind(&service.node_id)
+                .bind(service.kind.as_str())
+                .bind(&service.name)
+                .execute(&mut *tx)
+                .await?;
             tx.commit().await?;
             return Ok(ServiceDecisionOutcome::Done(Box::new(service)));
         }
@@ -695,18 +726,21 @@ async fn apply_item(
     now: i64,
     item: &AnnouncedService,
     slot: Slot,
+    granted_by: Option<&str>,
     changes: &mut Vec<ServiceChange>,
 ) -> Result<(), StoreError> {
     let approved_matches = slot
         .approved
         .as_ref()
         .is_some_and(|approved| approved.announced_labels == item.labels);
+    let pre_approver = granted_by.filter(|_| slot.approved.is_none());
     if let Some(approved) = &slot.approved {
         refresh(tx, approved, item, now, changes).await?;
     }
-    match slot.pending {
+    let candidate = match slot.pending {
         Some(pending) if !approved_matches && pending.announced_labels == item.labels => {
             refresh(tx, &pending, item, now, changes).await?;
+            Some(pending)
         }
         Some(pending) => {
             let row = sqlx::query(SUPERSEDE)
@@ -714,13 +748,74 @@ async fn apply_item(
                 .fetch_one(&mut **tx)
                 .await?;
             changes.push(ServiceChange::Superseded(service_from_row(&row)?));
-            if !approved_matches {
-                request(tx, node_id, now, item, changes).await?;
+            if approved_matches {
+                None
+            } else {
+                Some(request(tx, node_id, now, item, changes).await?)
             }
         }
-        None if !approved_matches => request(tx, node_id, now, item, changes).await?,
-        None => {}
+        None if !approved_matches => Some(request(tx, node_id, now, item, changes).await?),
+        None => None,
+    };
+    if let (Some(candidate), Some(approver)) = (candidate, pre_approver) {
+        pre_approve(tx, &candidate, approver, now, changes).await?;
     }
+    Ok(())
+}
+
+async fn allowances_for(
+    tx: &mut Transaction<'_, Sqlite>,
+    node_id: &str,
+) -> Result<BTreeMap<(ServiceKind, String), Grant>, StoreError> {
+    let rows = sqlx::query(ALLOWANCES_FOR_NODE)
+        .bind(node_id)
+        .fetch_all(&mut **tx)
+        .await?;
+    rows.iter()
+        .map(|row| {
+            let kind: String = row.try_get("kind")?;
+            let labels: String = row.try_get("labels")?;
+            let labels = serde_json::from_str(&labels).map_err(|err| {
+                StoreError::Corrupt(format!("node_service_allowances.labels: {err}"))
+            })?;
+            Ok((
+                (ServiceKind::parse(&kind)?, row.try_get("name")?),
+                Grant {
+                    labels,
+                    granted_by: row.try_get("granted_by")?,
+                },
+            ))
+        })
+        .collect()
+}
+
+async fn pre_approve(
+    tx: &mut Transaction<'_, Sqlite>,
+    candidate: &Service,
+    approver: &str,
+    now: i64,
+    changes: &mut Vec<ServiceChange>,
+) -> Result<(), StoreError> {
+    let holder = sqlx::query(HOLDER_ELSEWHERE)
+        .bind(candidate.kind.as_str())
+        .bind(&candidate.name)
+        .bind(&candidate.node_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    if holder.is_some() {
+        return Ok(());
+    }
+    let row = sqlx::query(APPROVE)
+        .bind(labels_to_text(&candidate.announced_labels)?)
+        .bind(approver)
+        .bind(now)
+        .bind(&candidate.id)
+        .fetch_one(&mut **tx)
+        .await?;
+    changes.push(ServiceChange::PreApproved {
+        service: service_from_row(&row)?,
+        approved_by: approver.to_owned(),
+    });
     Ok(())
 }
 
@@ -765,7 +860,7 @@ async fn request(
     now: i64,
     item: &AnnouncedService,
     changes: &mut Vec<ServiceChange>,
-) -> Result<(), StoreError> {
+) -> Result<Service, StoreError> {
     let last: i64 = sqlx::query(LAST_REVISION)
         .bind(node_id)
         .bind(item.kind.as_str())
@@ -788,8 +883,9 @@ async fn request(
         .bind(now)
         .fetch_one(&mut **tx)
         .await?;
-    changes.push(ServiceChange::Requested(service_from_row(&row)?));
-    Ok(())
+    let service = service_from_row(&row)?;
+    changes.push(ServiceChange::Requested(service.clone()));
+    Ok(service)
 }
 
 fn labels_from(row: &SqliteRow, column: &'static str) -> Result<Labels, StoreError> {
