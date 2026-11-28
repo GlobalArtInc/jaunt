@@ -234,6 +234,23 @@ const RECORD_TRUST_SERVED: &str = "UPDATE nodes SET trust_served_id = ?, trust_s
     AND (trust_served_id IS NULL OR trust_served_id <> ? OR trust_served_at IS NULL \
          OR trust_served_at <= ?)";
 
+const ACTIVE_IDS_AFTER: &str =
+    "SELECT id FROM nodes WHERE state = 'active' AND id > ? ORDER BY id LIMIT ?";
+
+const OF_STATE: &str = concat!(
+    "SELECT ",
+    node_columns!(),
+    " FROM nodes WHERE state = ? ORDER BY name, id LIMIT ?"
+);
+
+const APPROVED_BY: &str = concat!(
+    "SELECT ",
+    node_columns!(),
+    " FROM nodes WHERE approved_by = ? ORDER BY created_at, id LIMIT ?"
+);
+
+const SEEN_BATCH: usize = 500;
+
 #[derive(Clone)]
 pub struct Nodes {
     pool: SqlitePool,
@@ -480,6 +497,82 @@ impl Nodes {
             .fetch_all(&self.pool)
             .await?;
         rows.iter().map(certificate_from_row).collect()
+    }
+
+    pub async fn mark_seen(&self, node_ids: &[String], now: i64) -> Result<u64, StoreError> {
+        if node_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut marked = 0;
+        for chunk in node_ids.chunks(SEEN_BATCH) {
+            let mut builder: QueryBuilder<Sqlite> =
+                QueryBuilder::new("UPDATE nodes SET last_seen_at = ");
+            builder.push_bind(now);
+            builder.push(" WHERE state = 'active' AND (last_seen_at IS NULL OR last_seen_at < ");
+            builder.push_bind(now);
+            builder.push(") AND id IN (");
+            let mut ids = builder.separated(", ");
+            for id in chunk {
+                ids.push_bind(id.clone());
+            }
+            builder.push(")");
+            marked += builder.build().execute(&self.pool).await?.rows_affected();
+        }
+        Ok(marked)
+    }
+
+    pub async fn last_seen_among(
+        &self,
+        node_ids: &[String],
+    ) -> Result<BTreeMap<String, i64>, StoreError> {
+        let mut seen = BTreeMap::new();
+        for chunk in node_ids.chunks(SEEN_BATCH) {
+            let mut builder: QueryBuilder<Sqlite> = QueryBuilder::new(
+                "SELECT id, last_seen_at FROM nodes WHERE last_seen_at IS NOT NULL AND id IN (",
+            );
+            let mut ids = builder.separated(", ");
+            for id in chunk {
+                ids.push_bind(id.clone());
+            }
+            builder.push(")");
+            for row in builder.build().fetch_all(&self.pool).await? {
+                seen.insert(row.try_get("id")?, row.try_get("last_seen_at")?);
+            }
+        }
+        Ok(seen)
+    }
+
+    pub async fn active_ids_after(
+        &self,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<String>, StoreError> {
+        let rows = sqlx::query(ACTIVE_IDS_AFTER)
+            .bind(after.unwrap_or_default())
+            .bind(i64::from(limit))
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter()
+            .map(|row| row.try_get("id").map_err(StoreError::from))
+            .collect()
+    }
+
+    pub async fn of_state(&self, state: NodeState, limit: u32) -> Result<Vec<Node>, StoreError> {
+        let rows = sqlx::query(OF_STATE)
+            .bind(state.as_str())
+            .bind(i64::from(limit))
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter().map(node_from_row).collect()
+    }
+
+    pub async fn approved_by(&self, approver: &str, limit: u32) -> Result<Vec<Node>, StoreError> {
+        let rows = sqlx::query(APPROVED_BY)
+            .bind(approver)
+            .bind(i64::from(limit))
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter().map(node_from_row).collect()
     }
 }
 

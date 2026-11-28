@@ -308,6 +308,16 @@ const HOLDERS: &str = "SELECT s.id AS service_id, s.node_id AS node_id, n.name A
 
 const SELECT_SERVICES: &str = concat!("SELECT ", service_columns!(), " FROM services WHERE 1 = 1");
 
+const REVISIONS: &str = concat!(
+    "SELECT ",
+    service_columns!(),
+    " FROM services WHERE node_id = ? AND kind = ? AND name = ? ORDER BY revision DESC LIMIT ?"
+);
+
+const COUNT_PENDING: &str = "SELECT COUNT(*) AS pending FROM services s \
+    WHERE s.state = 'pending' \
+    AND EXISTS (SELECT 1 FROM nodes n WHERE n.id = s.node_id AND n.state = 'active')";
+
 #[derive(Default)]
 struct Slot {
     approved: Option<Service>,
@@ -586,6 +596,48 @@ impl Services {
                 })
             })
             .collect()
+    }
+
+    pub async fn revisions(&self, id: &str) -> Result<Option<Vec<Service>>, StoreError> {
+        let Some(service) = self.get(id).await? else {
+            return Ok(None);
+        };
+        let rows = sqlx::query(REVISIONS)
+            .bind(&service.node_id)
+            .bind(service.kind.as_str())
+            .bind(&service.name)
+            .bind(MAX_SERVICE_HISTORY)
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter()
+            .map(service_from_row)
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
+    }
+
+    pub async fn count_pending(&self) -> Result<i64, StoreError> {
+        let row = sqlx::query(COUNT_PENDING).fetch_one(&self.pool).await?;
+        Ok(row.try_get("pending")?)
+    }
+
+    pub async fn of_states(
+        &self,
+        states: &[ServiceState],
+        limit: u32,
+    ) -> Result<Vec<Service>, StoreError> {
+        if states.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut builder: QueryBuilder<Sqlite> = QueryBuilder::new(SELECT_SERVICES);
+        builder.push(" AND state IN (");
+        let mut listed = builder.separated(", ");
+        for state in states {
+            listed.push_bind(state.as_str());
+        }
+        builder.push(") ORDER BY kind, name, node_id, revision LIMIT ");
+        builder.push_bind(i64::from(limit));
+        let rows = builder.build().fetch_all(&self.pool).await?;
+        rows.iter().map(service_from_row).collect()
     }
 
     pub async fn page(&self, query: &ServiceQuery) -> Result<ServicePage, StoreError> {

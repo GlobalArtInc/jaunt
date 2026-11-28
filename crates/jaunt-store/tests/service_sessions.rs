@@ -1926,3 +1926,87 @@ async fn parallel_children_at_a_limit_get_exactly_the_room_that_is_left() {
     .unwrap();
     assert_eq!(live, 5);
 }
+
+#[tokio::test]
+async fn the_session_list_filters_by_kind_and_service_and_a_service_counts_its_own_sessions() {
+    let fixture = fixture().await;
+    let db = fixture.active_db().await;
+    let tcp = fixture.routed(SessionKind::Tcp, "svc-tcp-2").await;
+    let ssh = fixture
+        .store
+        .sessions()
+        .create(
+            &NewSession {
+                user_id: fixture.alice().to_owned(),
+                serial: fixture.serial,
+                node_id: NODE.to_owned(),
+                ttl_secs: WINDOW,
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    let listed = |query: jaunt_store::SessionQuery| {
+        let sessions = fixture.store.sessions();
+        async move {
+            let mut ids: Vec<String> = sessions
+                .page(&query)
+                .await
+                .unwrap()
+                .sessions
+                .into_iter()
+                .map(|listing| listing.session.id)
+                .collect();
+            ids.sort();
+            ids
+        }
+    };
+    let query = |kind: Option<SessionKind>, service_id: Option<&str>| jaunt_store::SessionQuery {
+        kind,
+        service_id: service_id.map(str::to_owned),
+        limit: 10,
+        ..jaunt_store::SessionQuery::default()
+    };
+    let mut every = vec![db.id.clone(), tcp.id.clone(), ssh.id.clone()];
+    every.sort();
+    assert_eq!(listed(query(None, None)).await, every);
+    assert_eq!(
+        listed(query(Some(SessionKind::Db), None)).await,
+        [db.id.as_str()]
+    );
+    assert_eq!(
+        listed(query(Some(SessionKind::Ssh), None)).await,
+        [ssh.id.as_str()]
+    );
+    assert_eq!(
+        listed(query(None, Some("svc-tcp-2"))).await,
+        [tcp.id.as_str()]
+    );
+    assert!(
+        listed(query(Some(SessionKind::Db), Some("svc-tcp-2")))
+            .await
+            .is_empty()
+    );
+
+    let counts = fixture
+        .store
+        .sessions()
+        .service_counts("svc-db", NOW + 1)
+        .await
+        .unwrap();
+    assert_eq!((counts.open, counts.since), (1, 0));
+    let counts = fixture
+        .store
+        .sessions()
+        .service_counts("svc-db", NOW)
+        .await
+        .unwrap();
+    assert_eq!((counts.open, counts.since), (1, 1));
+    let none = fixture
+        .store
+        .sessions()
+        .service_counts("svc-metrics", 0)
+        .await
+        .unwrap();
+    assert_eq!((none.open, none.since), (0, 0));
+}

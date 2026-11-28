@@ -1,3 +1,5 @@
+mod access;
+mod add_config;
 mod admin_common;
 mod admin_principal;
 mod admin_sessions;
@@ -10,12 +12,16 @@ mod csrf;
 mod enrolments;
 mod headers;
 mod intents;
+mod join_tokens;
 mod login;
 mod lookup_limit;
 mod nodes;
 pub(crate) mod pages;
 mod recording_view;
+mod resources;
 mod revocations;
+mod route_limits;
+mod service_pages;
 mod services;
 mod session;
 mod signed;
@@ -56,6 +62,8 @@ pub(crate) struct WebState {
     pub(crate) nonces: signed::NonceCache,
     pub(crate) signed_noise: crate::limits::NoiseLog,
     pub(crate) tokens: tokens::TokenState,
+    pub(crate) route_limits: route_limits::RouteLimits,
+    pub(crate) resource_scan: resources::ScanCaps,
 }
 
 impl WebState {
@@ -71,6 +79,8 @@ impl WebState {
             nonces: signed::NonceCache::default(),
             signed_noise: crate::limits::NoiseLog::new(),
             tokens: tokens::TokenState::default(),
+            route_limits: route_limits::RouteLimits::default(),
+            resource_scan: resources::ScanCaps::default(),
         }
     }
 }
@@ -144,7 +154,31 @@ pub(crate) fn mount(
         )
         .route("/v1/admin/enrolments/{id}/reject", post(enrolments::reject))
         .route("/v1/admin/services", get(services::list))
-        .route("/v1/admin/services/{id}", delete(services::remove))
+        .route(
+            "/v1/admin/services/{id}",
+            get(service_pages::detail).delete(services::remove),
+        )
+        .route(
+            "/v1/admin/services/{id}/revisions",
+            get(service_pages::revisions),
+        )
+        .route("/v1/admin/services/{id}/access", get(access::service))
+        .route("/v1/admin/access/preview", post(access::preview))
+        .route("/v1/admin/pending", get(resources::pending))
+        .route(
+            "/v1/admin/join-tokens",
+            get(join_tokens::list).post(join_tokens::create),
+        )
+        .route(
+            "/v1/admin/join-tokens/{id}",
+            get(join_tokens::detail).delete(join_tokens::revoke),
+        )
+        .route(
+            "/v1/admin/ca/db-client.pem",
+            get(add_config::db_client_roots),
+        )
+        .route("/v1/web/resources", get(resources::list))
+        .route("/v1/web/add-config", get(add_config::show))
         .route("/v1/admin/services/{id}/approve", post(services::approve))
         .route("/v1/admin/services/{id}/reject", post(services::reject))
         .route("/v1/admin/sessions", get(admin_sessions::list))

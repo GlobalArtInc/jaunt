@@ -10,7 +10,7 @@ spec:
     logins: [deploy, "{username}"]
     portForwarding: false
     recordInput: false
-  admin: [nodes.approve, sessions.read, recordings.read, revocations.write, audit.read]
+  admin: [nodes.approve, sessions.read, recordings.read, revocations.write, audit.read, policy.read]
 ---
 apiVersion: jaunt/v1
 kind: Role

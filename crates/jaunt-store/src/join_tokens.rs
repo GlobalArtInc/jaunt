@@ -1,13 +1,13 @@
 use sqlx::sqlite::SqliteRow;
-use sqlx::{Row, SqlitePool};
+use sqlx::{QueryBuilder, Row, Sqlite, SqliteConnection, SqlitePool};
 use uuid::Uuid;
 
-use crate::StoreError;
 use crate::enrollments::{
     Enrollment, INSERT_NODE, REPLACE_ACTIVE_NODE, enrollment_columns, enrollment_from_row,
     is_unique_violation,
 };
 use crate::nodes::{Labels, Node, labels_to_text, node_from_row, reject_unclaimed_enrollments};
+use crate::{BEGIN_WRITE, StoreError};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NameScope {
@@ -90,6 +90,49 @@ pub enum JoinOutcome {
     NameTaken,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JoinTokenCaps {
+    pub max_live_per_creator: u32,
+    pub max_live: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JoinTokenCreation {
+    Created(Box<JoinToken>),
+    TooManyForCreator,
+    TooMany,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinTokenFilter {
+    Active,
+    Spent,
+    Revoked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinTokenCursor {
+    pub created_at: i64,
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinTokenQuery {
+    pub filter: Option<JoinTokenFilter>,
+    pub created_by: Option<String>,
+    pub now: i64,
+    pub after: Option<JoinTokenCursor>,
+    pub limit: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinTokenPage {
+    pub tokens: Vec<JoinToken>,
+    pub next: Option<JoinTokenCursor>,
+}
+
+pub const MAX_JOIN_TOKEN_PAGE: u32 = 500;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenRevokeOutcome {
     Revoked(Box<JoinToken>),
@@ -146,6 +189,29 @@ const REVOKE: &str = concat!(
 
 const EXISTS: &str = "SELECT 1 AS present FROM join_tokens WHERE id = ?";
 
+const GET: &str = concat!(
+    "SELECT ",
+    token_columns!(),
+    " FROM join_tokens WHERE id = ?"
+);
+
+const SELECT_TOKENS: &str = concat!("SELECT ", token_columns!(), " FROM join_tokens WHERE 1 = 1");
+
+const LIVE_TOTAL: &str = "SELECT COUNT(*) AS live FROM join_tokens \
+    WHERE revoked_at IS NULL AND uses_left > 0 AND expires_at > ?";
+
+macro_rules! live_of_creator {
+    () => {
+        "SELECT COUNT(*) AS live FROM join_tokens \
+         WHERE created_by = ? AND revoked_at IS NULL AND uses_left > 0 AND expires_at > ?"
+    };
+}
+
+const LIVE_OF_CREATOR: &str = live_of_creator!();
+
+#[cfg(test)]
+const LIVE_OF_CREATOR_PLAN: &str = concat!("EXPLAIN QUERY PLAN ", live_of_creator!());
+
 const PURGE_EXPIRED: &str = "DELETE FROM join_tokens WHERE expires_at < ?";
 
 #[derive(Clone)]
@@ -159,45 +225,98 @@ impl JoinTokens {
     }
 
     pub async fn create(&self, token: &NewJoinToken, now: i64) -> Result<JoinToken, StoreError> {
-        if token.hash.is_empty() {
-            return Err(StoreError::InvalidInput("the token hash must not be empty"));
-        }
-        if token.ttl_secs <= 0 {
-            return Err(StoreError::InvalidInput("ttl_secs must be positive"));
-        }
-        if token.max_uses <= 0 {
-            return Err(StoreError::InvalidInput("max_uses must be positive"));
-        }
-        if token.created_by.is_empty() {
-            return Err(StoreError::InvalidInput("created_by must not be empty"));
-        }
-        let expires_at = now
-            .checked_add(token.ttl_secs)
-            .ok_or(StoreError::InvalidInput("expiry overflows"))?;
-        let (name, name_prefix) = match &token.scope {
-            NameScope::Exact(name) => (Some(name.as_str()), None),
-            NameScope::Prefix(prefix) => (None, Some(prefix.as_str())),
-        };
-        if name.is_some_and(str::is_empty) || name_prefix.is_some_and(str::is_empty) {
-            return Err(StoreError::InvalidInput(
-                "the name or name prefix must not be empty",
-            ));
-        }
-        let row = sqlx::query(CREATE)
-            .bind(Uuid::new_v4().to_string())
-            .bind(&token.hash)
-            .bind(name)
-            .bind(name_prefix)
-            .bind(labels_to_text(&token.labels)?)
-            .bind(token.max_uses)
-            .bind(token.max_uses)
-            .bind(expires_at)
-            .bind(i64::from(token.allow_replace))
+        let mut connection = self.pool.acquire().await?;
+        insert(&mut connection, token, now).await
+    }
+
+    pub async fn create_capped(
+        &self,
+        token: &NewJoinToken,
+        now: i64,
+        caps: JoinTokenCaps,
+    ) -> Result<JoinTokenCreation, StoreError> {
+        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let mine: i64 = sqlx::query(LIVE_OF_CREATOR)
             .bind(&token.created_by)
             .bind(now)
-            .fetch_one(&self.pool)
-            .await?;
-        token_from_row(&row)
+            .fetch_one(&mut *tx)
+            .await?
+            .try_get("live")?;
+        let live: i64 = sqlx::query(LIVE_TOTAL)
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await?
+            .try_get("live")?;
+        if mine >= i64::from(caps.max_live_per_creator) {
+            tx.rollback().await?;
+            return Ok(JoinTokenCreation::TooManyForCreator);
+        }
+        if live >= i64::from(caps.max_live) {
+            tx.rollback().await?;
+            return Ok(JoinTokenCreation::TooMany);
+        }
+        let created = insert(&mut tx, token, now).await?;
+        tx.commit().await?;
+        Ok(JoinTokenCreation::Created(Box::new(created)))
+    }
+
+    pub async fn get(&self, id: &str) -> Result<Option<JoinToken>, StoreError> {
+        let row = sqlx::query(GET).bind(id).fetch_optional(&self.pool).await?;
+        row.as_ref().map(token_from_row).transpose()
+    }
+
+    pub async fn page(&self, query: &JoinTokenQuery) -> Result<JoinTokenPage, StoreError> {
+        if query.limit == 0 || query.limit > MAX_JOIN_TOKEN_PAGE {
+            return Err(StoreError::InvalidInput("the page size is out of range"));
+        }
+        let mut builder: QueryBuilder<Sqlite> = QueryBuilder::new(SELECT_TOKENS);
+        match query.filter {
+            Some(JoinTokenFilter::Active) => {
+                builder.push(" AND revoked_at IS NULL AND uses_left > 0 AND expires_at > ");
+                builder.push_bind(query.now);
+            }
+            Some(JoinTokenFilter::Spent) => {
+                builder.push(" AND revoked_at IS NULL AND (uses_left <= 0 OR expires_at <= ");
+                builder.push_bind(query.now);
+                builder.push(")");
+            }
+            Some(JoinTokenFilter::Revoked) => {
+                builder.push(" AND revoked_at IS NOT NULL");
+            }
+            None => {}
+        }
+        if let Some(created_by) = &query.created_by {
+            builder.push(" AND created_by = ");
+            builder.push_bind(created_by.clone());
+        }
+        if let Some(cursor) = &query.after {
+            builder.push(" AND (created_at < ");
+            builder.push_bind(cursor.created_at);
+            builder.push(" OR (created_at = ");
+            builder.push_bind(cursor.created_at);
+            builder.push(" AND id < ");
+            builder.push_bind(cursor.id.clone());
+            builder.push("))");
+        }
+        builder.push(" ORDER BY created_at DESC, id DESC LIMIT ");
+        builder.push_bind(i64::from(query.limit) + 1);
+        let rows = builder.build().fetch_all(&self.pool).await?;
+        let mut tokens = rows
+            .iter()
+            .map(token_from_row)
+            .collect::<Result<Vec<_>, _>>()?;
+        let wanted = usize::try_from(query.limit)
+            .map_err(|_| StoreError::InvalidInput("the page size is out of range"))?;
+        let next = if tokens.len() > wanted {
+            tokens.truncate(wanted);
+            tokens.last().map(|last| JoinTokenCursor {
+                created_at: last.created_at,
+                id: last.id.clone(),
+            })
+        } else {
+            None
+        };
+        Ok(JoinTokenPage { tokens, next })
     }
 
     pub async fn find_usable(&self, hash: &str, now: i64) -> Result<Option<JoinToken>, StoreError> {
@@ -373,6 +492,52 @@ impl JoinTokens {
     }
 }
 
+async fn insert(
+    connection: &mut SqliteConnection,
+    token: &NewJoinToken,
+    now: i64,
+) -> Result<JoinToken, StoreError> {
+    if token.hash.is_empty() {
+        return Err(StoreError::InvalidInput("the token hash must not be empty"));
+    }
+    if token.ttl_secs <= 0 {
+        return Err(StoreError::InvalidInput("ttl_secs must be positive"));
+    }
+    if token.max_uses <= 0 {
+        return Err(StoreError::InvalidInput("max_uses must be positive"));
+    }
+    if token.created_by.is_empty() {
+        return Err(StoreError::InvalidInput("created_by must not be empty"));
+    }
+    let expires_at = now
+        .checked_add(token.ttl_secs)
+        .ok_or(StoreError::InvalidInput("expiry overflows"))?;
+    let (name, name_prefix) = match &token.scope {
+        NameScope::Exact(name) => (Some(name.as_str()), None),
+        NameScope::Prefix(prefix) => (None, Some(prefix.as_str())),
+    };
+    if name.is_some_and(str::is_empty) || name_prefix.is_some_and(str::is_empty) {
+        return Err(StoreError::InvalidInput(
+            "the name or name prefix must not be empty",
+        ));
+    }
+    let row = sqlx::query(CREATE)
+        .bind(Uuid::new_v4().to_string())
+        .bind(&token.hash)
+        .bind(name)
+        .bind(name_prefix)
+        .bind(labels_to_text(&token.labels)?)
+        .bind(token.max_uses)
+        .bind(token.max_uses)
+        .bind(expires_at)
+        .bind(i64::from(token.allow_replace))
+        .bind(&token.created_by)
+        .bind(now)
+        .fetch_one(&mut *connection)
+        .await?;
+    token_from_row(&row)
+}
+
 fn token_from_row(row: &SqliteRow) -> Result<JoinToken, StoreError> {
     let name: Option<String> = row.try_get("name")?;
     let name_prefix: Option<String> = row.try_get("name_prefix")?;
@@ -409,4 +574,32 @@ fn token_from_row(row: &SqliteRow) -> Result<JoinToken, StoreError> {
         created_at: row.try_get("created_at")?,
         revoked_at: row.try_get("revoked_at")?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use sqlx::Row;
+
+    use super::LIVE_OF_CREATOR_PLAN;
+
+    #[tokio::test]
+    async fn the_live_tokens_of_a_creator_are_counted_through_the_creator_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::Store::open(&dir.path().join("jaunt.db"))
+            .await
+            .unwrap();
+        store.migrate().await.unwrap();
+        let rows = sqlx::query(LIVE_OF_CREATOR_PLAN)
+            .bind("web:a")
+            .bind(10_i64)
+            .fetch_all(&store.pool)
+            .await
+            .unwrap();
+        let plan: Vec<String> = rows.iter().map(|row| row.get("detail")).collect();
+        assert!(
+            plan.iter()
+                .any(|detail| detail.contains("join_tokens_created_by_idx")),
+            "{plan:?}"
+        );
+    }
 }

@@ -1247,3 +1247,89 @@ async fn admin_reads_give_certificate_expiry_agent_versions_pending_count_and_re
         .unwrap();
     assert_eq!(revoked.into_iter().collect::<Vec<_>>(), [node.id]);
 }
+
+#[tokio::test]
+async fn only_active_nodes_are_marked_seen_and_a_mark_never_goes_back_in_time() {
+    let (_dir, store) = open_store().await;
+    let web = enroll_labelled(&store, "web-1", "a", "prod").await;
+    let db = enroll_labelled(&store, "db-1", "b", "prod").await;
+    let gone = enroll_labelled(&store, "gone-1", "c", "prod").await;
+    store
+        .nodes()
+        .remove_by_name("gone-1", NOW + 2)
+        .await
+        .unwrap();
+    let nodes = store.nodes();
+    let every = vec![web.id.clone(), db.id.clone(), gone.id.clone()];
+    assert!(nodes.last_seen_among(&every).await.unwrap().is_empty());
+
+    let ids = [web.id.clone(), gone.id.clone(), "missing".to_owned()];
+    assert_eq!(nodes.mark_seen(&ids, 500).await.unwrap(), 1);
+    assert_eq!(
+        nodes
+            .mark_seen(std::slice::from_ref(&web.id), 400)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(nodes.mark_seen(&[], 600).await.unwrap(), 0);
+    let many: Vec<String> = (0..1200)
+        .map(|index| format!("other-{index}"))
+        .chain([db.id.clone()])
+        .collect();
+    assert_eq!(nodes.mark_seen(&many, 700).await.unwrap(), 1);
+    let seen = nodes.last_seen_among(&every).await.unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[&web.id], 500);
+    assert_eq!(seen[&db.id], 700);
+    assert_eq!(
+        nodes
+            .last_seen_among(std::slice::from_ref(&db.id))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        nodes
+            .last_seen_among(&many)
+            .await
+            .unwrap()
+            .contains_key(&db.id)
+    );
+
+    let mut active = vec![web.id.clone(), db.id.clone()];
+    active.sort();
+    assert_eq!(nodes.active_ids_after(None, 10).await.unwrap(), active);
+    assert_eq!(
+        nodes.active_ids_after(None, 1).await.unwrap(),
+        [active[0].as_str()]
+    );
+    assert_eq!(
+        nodes
+            .active_ids_after(Some(active[0].as_str()), 10)
+            .await
+            .unwrap(),
+        [active[1].as_str()]
+    );
+    assert!(
+        nodes
+            .active_ids_after(Some(active[1].as_str()), 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    assert_eq!(
+        names(&nodes.of_state(NodeState::Active, 10).await.unwrap()),
+        ["db-1", "web-1"]
+    );
+    assert_eq!(
+        names(&nodes.of_state(NodeState::Active, 1).await.unwrap()),
+        ["db-1"]
+    );
+    assert_eq!(
+        names(&nodes.of_state(NodeState::Removed, 10).await.unwrap()),
+        ["gone-1"]
+    );
+}

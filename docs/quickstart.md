@@ -101,7 +101,7 @@ spec:
   ssh:
     nodes: { env: [eval] }
     logins: [$NODE_LOGIN]
-  admin: [nodes.approve, sessions.read, recordings.read, revocations.write, audit.read]
+  admin: [nodes.approve, sessions.read, recordings.read, revocations.write, audit.read, policy.read]
 EOF
 ```
 

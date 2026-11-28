@@ -7,7 +7,7 @@ use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::Response;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use jaunt_policy::NodeInfo;
+use jaunt_policy::{NodeInfo, ResourceKind};
 use jaunt_store::{
     CertificateExpiry, CertificateState, Node, NodeCursor, NodeQuery, NodeState, RevocationKind,
     StoreError,
@@ -21,10 +21,12 @@ use crate::labels::Labels;
 use crate::node_removal;
 use crate::revocation::is_identifier;
 
+use super::access::{DenyBody, deny_bodies};
 use super::admin_common::{
     DEFAULT_PAGE, Refusal, conflict, invalid_value, known_id, not_found, once, page_limit,
     unix_secs,
 };
+use super::route_limits::LimitedRoute;
 use super::session::{NodesApprove, RequireAdmin, SessionsRead};
 
 const MAX_PREFIX_CHARS: usize = 128;
@@ -118,6 +120,7 @@ struct AccessBody {
     policy_hash: String,
     policy_loaded_at: Option<i64>,
     roles: Vec<RoleBody>,
+    denies: Vec<DenyBody>,
 }
 
 struct Facts {
@@ -334,9 +337,17 @@ pub(crate) async fn remove(
 
 pub(crate) async fn access(
     State(control): State<Control>,
-    _admin: RequireAdmin<SessionsRead>,
+    admin: RequireAdmin<SessionsRead>,
     Path(id): Path<String>,
 ) -> Response {
+    if let Err(limited) =
+        control
+            .web
+            .route_limits
+            .admit(&control, LimitedRoute::NodeAccess, &admin.principal.actor())
+    {
+        return limited.into_response();
+    }
     let Some(id) = known_id(&id) else {
         return not_found();
     };
@@ -349,12 +360,19 @@ pub(crate) async fn access(
         }
     };
     let loaded = control.policy().loaded();
+    let info = NodeInfo {
+        name: node.name.clone(),
+        labels: node.labels.clone(),
+    };
+    let denies = deny_bodies(
+        loaded
+            .set
+            .roles_reaching_resource(ResourceKind::Node, &info)
+            .denies,
+    );
     let roles = loaded
         .set
-        .roles_reaching(&NodeInfo {
-            name: node.name.clone(),
-            labels: node.labels.clone(),
-        })
+        .roles_reaching(&info)
         .into_iter()
         .map(|role| RoleBody {
             role: role.role,
@@ -379,6 +397,7 @@ pub(crate) async fn access(
             policy_hash: loaded.set.hash().to_owned(),
             policy_loaded_at: loaded.loaded_at.and_then(unix_secs),
             roles,
+            denies,
         },
     )
 }

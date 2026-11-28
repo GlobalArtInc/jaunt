@@ -57,6 +57,8 @@ pub enum ControlError {
     PurgeWebSessions(#[source] StoreError),
     #[error("purging expired service certificates failed: {0}")]
     PurgeServiceCertificates(#[source] StoreError),
+    #[error("recording when connected nodes were last seen failed: {0}")]
+    NodesSeen(#[source] StoreError),
     #[error("closing ended sessions failed: {0}")]
     Sessions(#[source] StoreError),
     #[error("every recording limit must be positive")]

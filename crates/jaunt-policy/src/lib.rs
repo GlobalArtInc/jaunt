@@ -15,9 +15,9 @@ pub use access_test::{AccessTarget, AccessTest, AccessTestResult, Expect, run_ac
 pub use handle::{LoadedPolicy, PolicyHandle, ReloadOutcome};
 pub use loader::{LoadError, LoadErrors, load_dir};
 pub use model::{
-    AdminPermission, DbDecision, DeniedPrincipals, DeniedSet, GrantPrincipals, Identity,
-    KubeDecision, NodeInfo, PolicyWarning, ResourceInfo, ResourceKind, ResourceReach, RoleAccess,
-    RoleDenial, RoleGrant, SshDecision, TcpDecision, UnknownAdminPermission,
+    AdminPermission, DatabaseReach, DbDecision, DeniedPrincipals, DeniedSet, GrantPrincipals,
+    Identity, KubeDecision, NodeInfo, PolicyWarning, ResourceInfo, ResourceKind, ResourceReach,
+    RoleAccess, RoleDenial, RoleGrant, SshDecision, TcpDecision, UnknownAdminPermission,
 };
 pub use policy::PolicySet;
 #[cfg(feature = "schema")]

@@ -149,6 +149,8 @@ pub struct SessionQuery {
     pub node: Option<String>,
     pub login: Option<String>,
     pub origin: Option<SessionOrigin>,
+    pub kind: Option<SessionKind>,
+    pub service_id: Option<String>,
     pub from: Option<i64>,
     pub to: Option<i64>,
     pub after: Option<SessionCursor>,
@@ -447,6 +449,11 @@ const NODE_COUNTS: &str = "SELECT \
     COALESCE(SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END), 0) AS since \
     FROM sessions WHERE node_id = ? AND parent_session_id IS NULL";
 
+const SERVICE_COUNTS: &str = "SELECT \
+    COALESCE(SUM(CASE WHEN state IN ('routed', 'active') THEN 1 ELSE 0 END), 0) AS open, \
+    COALESCE(SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END), 0) AS since \
+    FROM sessions WHERE service_id = ? AND parent_session_id IS NULL";
+
 macro_rules! recent_pairs {
     () => {
         "SELECT node_id, login, MAX(created_at) AS last_at FROM sessions \
@@ -688,6 +695,22 @@ impl Sessions {
         })
     }
 
+    pub async fn service_counts(
+        &self,
+        service_id: &str,
+        created_since: i64,
+    ) -> Result<NodeSessionCounts, StoreError> {
+        let row = sqlx::query(SERVICE_COUNTS)
+            .bind(created_since)
+            .bind(service_id)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(NodeSessionCounts {
+            open: row.try_get("open")?,
+            since: row.try_get("since")?,
+        })
+    }
+
     pub async fn recent_pairs(
         &self,
         user_id: &str,
@@ -752,6 +775,14 @@ fn page_builder(prefix: &str, query: &SessionQuery) -> QueryBuilder<Sqlite> {
     if let Some(origin) = query.origin {
         builder.push(" AND s.origin = ");
         builder.push_bind(origin.as_str());
+    }
+    if let Some(kind) = query.kind {
+        builder.push(" AND s.kind = ");
+        builder.push_bind(kind.as_str());
+    }
+    if let Some(service_id) = &query.service_id {
+        builder.push(" AND s.service_id = ");
+        builder.push_bind(service_id.clone());
     }
     if let Some(from) = query.from {
         builder.push(" AND s.created_at >= ");

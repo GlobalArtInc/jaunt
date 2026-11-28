@@ -478,3 +478,206 @@ async fn the_store_replaces_a_node_only_for_a_token_that_allows_it() {
     assert_eq!(free.replaced, None);
     assert!(!free.enrollment.replace_existing);
 }
+
+fn by(creator: &str, hash: &str, ttl_secs: i64) -> NewJoinToken {
+    NewJoinToken {
+        created_by: creator.to_owned(),
+        ttl_secs,
+        ..new_token(hash, NameScope::Prefix("web-".to_owned()), 1, false)
+    }
+}
+
+#[tokio::test]
+async fn capped_creation_counts_live_tokens_per_creator_and_in_total() {
+    let (_dir, store) = open_store().await;
+    let tokens = store.join_tokens();
+    let caps = jaunt_store::JoinTokenCaps {
+        max_live_per_creator: 2,
+        max_live: 3,
+    };
+    let created = |outcome: jaunt_store::JoinTokenCreation| match outcome {
+        jaunt_store::JoinTokenCreation::Created(token) => *token,
+        other => panic!("{other:?}"),
+    };
+    let first = created(
+        tokens
+            .create_capped(&by("web:a", "h1", TTL), NOW, caps)
+            .await
+            .unwrap(),
+    );
+    created(
+        tokens
+            .create_capped(&by("web:a", "h2", TTL), NOW, caps)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        tokens
+            .create_capped(&by("web:a", "h3", TTL), NOW, caps)
+            .await
+            .unwrap(),
+        jaunt_store::JoinTokenCreation::TooManyForCreator
+    );
+    created(
+        tokens
+            .create_capped(&by("web:b", "h4", TTL), NOW, caps)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        tokens
+            .create_capped(&by("web:c", "h5", TTL), NOW, caps)
+            .await
+            .unwrap(),
+        jaunt_store::JoinTokenCreation::TooMany
+    );
+
+    tokens.revoke(&first.id, NOW).await.unwrap();
+    created(
+        tokens
+            .create_capped(&by("web:a", "h6", TTL), NOW, caps)
+            .await
+            .unwrap(),
+    );
+    let later = NOW + TTL;
+    created(
+        tokens
+            .create_capped(&by("web:c", "h7", TTL), later, caps)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(tokens.list().await.unwrap().len(), 5);
+}
+
+#[tokio::test]
+async fn pages_filter_by_state_newest_first_and_resume_after_the_cursor() {
+    let (_dir, store) = open_store().await;
+    let tokens = store.join_tokens();
+    let active = tokens.create(&by("web:a", "h1", TTL), NOW).await.unwrap();
+    let revoked = tokens
+        .create(&by("web:a", "h2", TTL), NOW + 1)
+        .await
+        .unwrap();
+    tokens.revoke(&revoked.id, NOW + 2).await.unwrap();
+    let expired = tokens.create(&by("web:a", "h3", 5), NOW + 2).await.unwrap();
+    let used = tokens
+        .create(&by("web:a", "h4", TTL), NOW + 3)
+        .await
+        .unwrap();
+    let joined = join(&store, &used, "h4", "web-01", "u", false, NOW + 4).await;
+    assert!(matches!(joined, JoinOutcome::Joined(_)));
+    let now = NOW + 10;
+    let ids = |page: &jaunt_store::JoinTokenPage| -> Vec<String> {
+        page.tokens.iter().map(|token| token.id.clone()).collect()
+    };
+    let query = |filter, after, limit| jaunt_store::JoinTokenQuery {
+        filter,
+        created_by: None,
+        now,
+        after,
+        limit,
+    };
+
+    let all = tokens.page(&query(None, None, 500)).await.unwrap();
+    assert_eq!(
+        ids(&all),
+        [
+            used.id.clone(),
+            expired.id.clone(),
+            revoked.id.clone(),
+            active.id.clone()
+        ]
+    );
+    for (filter, expected) in [
+        (
+            jaunt_store::JoinTokenFilter::Active,
+            vec![active.id.clone()],
+        ),
+        (
+            jaunt_store::JoinTokenFilter::Spent,
+            vec![used.id.clone(), expired.id.clone()],
+        ),
+        (
+            jaunt_store::JoinTokenFilter::Revoked,
+            vec![revoked.id.clone()],
+        ),
+    ] {
+        let page = tokens.page(&query(Some(filter), None, 500)).await.unwrap();
+        assert_eq!(ids(&page), expected, "{filter:?}");
+    }
+    let first = tokens.page(&query(None, None, 3)).await.unwrap();
+    assert_eq!(first.tokens.len(), 3);
+    let rest = tokens
+        .page(&query(None, first.next.clone(), 3))
+        .await
+        .unwrap();
+    assert_eq!(ids(&rest), [active.id.as_str()]);
+    assert_eq!(rest.next, None);
+    for limit in [0, jaunt_store::MAX_JOIN_TOKEN_PAGE + 1] {
+        assert!(tokens.page(&query(None, None, limit)).await.is_err());
+    }
+    let other = tokens
+        .create(&by("token:otherAAAAAA", "h5", TTL), NOW + 4)
+        .await
+        .unwrap();
+    let mine = tokens
+        .page(&jaunt_store::JoinTokenQuery {
+            created_by: Some("token:otherAAAAAA".to_owned()),
+            ..query(None, None, 500)
+        })
+        .await
+        .unwrap();
+    assert_eq!(ids(&mine), [other.id.as_str()]);
+    assert_eq!(tokens.get(&active.id).await.unwrap(), Some(active));
+    assert_eq!(tokens.get("missing").await.unwrap(), None);
+    let enrolled = store
+        .nodes()
+        .approved_by(&format!("join-token:{}", used.id), 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        enrolled
+            .iter()
+            .map(|node| node.name.as_str())
+            .collect::<Vec<_>>(),
+        ["web-01"]
+    );
+    assert!(
+        store
+            .nodes()
+            .approved_by("join-token:none", 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn of_sixteen_concurrent_capped_creations_by_one_creator_exactly_the_cap_succeed() {
+    let (_dir, store) = open_store().await;
+    let caps = jaunt_store::JoinTokenCaps {
+        max_live_per_creator: 3,
+        max_live: 100,
+    };
+    let mut tasks = Vec::new();
+    for index in 0..16 {
+        let store = store.clone();
+        tasks.push(tokio::spawn(async move {
+            store
+                .join_tokens()
+                .create_capped(&by("web:a", &format!("c{index}"), TTL), NOW, caps)
+                .await
+                .unwrap()
+        }));
+    }
+    let mut created = 0;
+    for task in tasks {
+        match task.await.unwrap() {
+            jaunt_store::JoinTokenCreation::Created(_) => created += 1,
+            jaunt_store::JoinTokenCreation::TooManyForCreator => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(created, 3);
+    assert_eq!(store.join_tokens().list().await.unwrap().len(), 3);
+}

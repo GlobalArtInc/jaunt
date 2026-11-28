@@ -6,7 +6,7 @@ use jaunt_proto::{
     is_valid_substituted_db_user, is_valid_substituted_kube_principal,
 };
 
-use crate::model::{DbDecision, Identity, KubeDecision, ResourceInfo, TcpDecision};
+use crate::model::{DatabaseReach, DbDecision, Identity, KubeDecision, ResourceInfo, TcpDecision};
 use crate::policy::{ANY_VALUE, DeniedValues, LabelRequirement, PolicySet, Role, selector_matches};
 use crate::template::{Target, ValueSpec};
 
@@ -365,6 +365,43 @@ impl PolicySet {
                         }
                     })
                 })
+        })
+    }
+
+    pub fn database_reach(
+        &self,
+        identity: &Identity,
+        server: &ResourceInfo,
+    ) -> Option<DatabaseReach> {
+        if !self.reaches_database_server(identity, server) {
+            return None;
+        }
+        let denials: Vec<&DbDenyRule> = self
+            .db_denials(identity, server)
+            .map(|(_, rule)| rule)
+            .collect();
+        let rules: Vec<&DbRule> = self
+            .db_rules(identity, server)
+            .map(|(_, rule)| rule)
+            .collect();
+        let users: BTreeSet<String> = rules
+            .iter()
+            .flat_map(|rule| rule.resolved_users(identity))
+            .filter(|user| is_db_user(user) && !denials.iter().any(|deny| deny.removes_user(user)))
+            .map(Cow::into_owned)
+            .collect();
+        let names: BTreeSet<String> = rules
+            .iter()
+            .flat_map(|rule| rule.resolved_names(identity))
+            .filter(|name| {
+                (name == ANY_VALUE || is_db_name(name))
+                    && !denials.iter().any(|deny| deny.removes_name(name))
+            })
+            .map(Cow::into_owned)
+            .collect();
+        Some(DatabaseReach {
+            users: users.into_iter().collect(),
+            names: names.into_iter().collect(),
         })
     }
 

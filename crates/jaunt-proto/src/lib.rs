@@ -10,6 +10,7 @@ mod enroll;
 mod error;
 mod host_account;
 mod issuance;
+mod join_token;
 mod kube_principal;
 mod login;
 mod plane;
@@ -70,6 +71,12 @@ pub use issuance::{
     AGENT_SERVICE_CERTIFICATE_PATH, GATE_ALPN_SSH, GATE_ALPN_SVC, GateTlsCertificate,
     GateTlsIssueError, GateTlsIssuer, ServiceCertificateRequest, ServiceCertificateResponse,
     X509_CERTIFICATES_PATH, X509CertificateRequest, X509CertificateResponse,
+};
+pub use join_token::{
+    JOIN_TOKEN_DEFAULT_TTL_SECS, JOIN_TOKEN_DEFAULT_USES, JOIN_TOKEN_MAX_LIVE,
+    JOIN_TOKEN_MAX_LIVE_PER_CREATOR, JOIN_TOKENS_PATH, JoinTokenCreateRequest, JoinTokenCreated,
+    JoinTokenDetail, JoinTokenList, JoinTokenNode, JoinTokenScope, JoinTokenState, JoinTokenView,
+    join_token_path,
 };
 pub use kube_principal::{is_kube_principal, is_valid_substituted_kube_principal};
 pub use login::{FinishRequest, FinishResponse, StartRequest, StartResponse};

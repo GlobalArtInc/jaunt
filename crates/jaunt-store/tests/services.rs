@@ -707,3 +707,81 @@ async fn a_node_reads_only_its_own_approved_and_announced_services() {
     assert!(services.served_by("n1", 64).await.unwrap().is_empty());
     assert!(services.served_by("unknown", 64).await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn revisions_come_newest_first_and_pending_services_are_counted_on_active_nodes_only() {
+    let fixture = fixture().await;
+    let services = fixture.store.services();
+    let first = requested(
+        &fixture
+            .announce_as("n1", &[item("grafana", "prod", "{}")], 10)
+            .await,
+    )[0]
+    .id
+    .clone();
+    assert!(matches!(
+        fixture.approve(&first, None).await,
+        ServiceApproveOutcome::Approved(_)
+    ));
+    let second = requested(
+        &fixture
+            .announce_as("n1", &[item("grafana", "dev", "{}")], 20)
+            .await,
+    )[0]
+    .id
+    .clone();
+    fixture
+        .announce_as("n2", &[item("metrics", "prod", "{}")], 30)
+        .await;
+    sqlx::query(
+        "INSERT INTO services (id, node_id, kind, name, labels, announced_labels, settings, \
+         state, revision, announced, created_at, last_seen_at) \
+         VALUES ('stale', 'gone', 'tcp', 'old', '{}', '{}', '{}', 'pending', 1, 1, 1, 1)",
+    )
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+
+    let revisions = services.revisions(&first).await.unwrap().unwrap();
+    let seen: Vec<(i64, ServiceState)> = revisions
+        .iter()
+        .map(|service| (service.revision, service.state))
+        .collect();
+    assert_eq!(
+        seen,
+        [(2, ServiceState::Pending), (1, ServiceState::Approved)]
+    );
+    assert_eq!(services.revisions(&second).await.unwrap().unwrap().len(), 2);
+    assert_eq!(services.revisions("missing").await.unwrap(), None);
+    assert_eq!(services.count_pending().await.unwrap(), 2);
+
+    let live = services
+        .of_states(&[ServiceState::Pending, ServiceState::Approved], 10)
+        .await
+        .unwrap();
+    let names: Vec<(&str, i64)> = live
+        .iter()
+        .map(|service| (service.name.as_str(), service.revision))
+        .collect();
+    assert_eq!(
+        names,
+        [("grafana", 1), ("grafana", 2), ("metrics", 1), ("old", 1)]
+    );
+    assert_eq!(
+        services
+            .of_states(&[ServiceState::Approved], 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        services
+            .of_states(&[ServiceState::Pending], 1)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(services.of_states(&[], 10).await.unwrap().is_empty());
+}

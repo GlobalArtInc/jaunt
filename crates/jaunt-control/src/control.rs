@@ -57,6 +57,7 @@ const STALE_DELIVERY_SECS: i64 = 120;
 const STALE_SESSION_RETENTION_SECS: i64 = 3600;
 const SERVICE_CERTIFICATE_RETENTION_SECS: i64 = 30 * 24 * 60 * 60;
 const CLOSE_POLL: Duration = Duration::from_millis(20);
+const SEEN_PAGE: u32 = 1_000;
 
 pub struct ControlParts {
     pub store: Store,
@@ -385,6 +386,12 @@ impl Control {
         self.web.terminals.issued()
     }
 
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn set_resource_scan_caps(&self, nodes: u32, services: u32) {
+        self.web.resource_scan.set(nodes, services);
+    }
+
     pub fn set_recording_playback_limit(&self, bytes: u64) {
         self.web.playback.set(bytes);
     }
@@ -409,6 +416,7 @@ impl Control {
         let tick = self.tick();
         self.request_limits.sweep(tick);
         self.web.tokens.sweep(tick);
+        self.web.route_limits.sweep(tick);
         self.x509_issuance.sweep(tick);
         self.service_issuance.sweep(tick);
         self.service_reads.sweep(tick);
@@ -493,6 +501,32 @@ impl Control {
             .purge_expired(now.secs.saturating_sub(SERVICE_CERTIFICATE_RETENTION_SECS))
             .await
             .map_err(ControlError::PurgeServiceCertificates)
+    }
+
+    pub async fn record_connected_nodes_seen(&self) -> Result<u64, ControlError> {
+        let now = self.now().ok_or(ControlError::Clock)?;
+        let nodes = self.store.nodes();
+        let mut after: Option<String> = None;
+        let mut marked = 0;
+        loop {
+            let page = nodes
+                .active_ids_after(after.as_deref(), SEEN_PAGE)
+                .await
+                .map_err(ControlError::NodesSeen)?;
+            let connected: Vec<String> = page
+                .iter()
+                .filter(|id| self.presence.connected_since(id).is_some())
+                .cloned()
+                .collect();
+            marked += nodes
+                .mark_seen(&connected, now.secs)
+                .await
+                .map_err(ControlError::NodesSeen)?;
+            if page.len() < SEEN_PAGE as usize {
+                return Ok(marked);
+            }
+            after = page.last().cloned();
+        }
     }
 
     pub async fn recover_stale_deliveries(&self) -> Result<u64, ControlError> {
@@ -702,6 +736,9 @@ async fn sweep_forever(control: Control, sweep_interval: Duration) {
         }
         if let Err(err) = control.purge_service_certificates().await {
             tracing::warn!(target: "jaunt::control", error = %err, "purging expired service certificates failed");
+        }
+        if let Err(err) = control.record_connected_nodes_seen().await {
+            tracing::warn!(target: "jaunt::control", error = %err, "recording when connected nodes were last seen failed");
         }
         control.sweep_idle_recordings().await;
         control.sweep_agent_events().await;

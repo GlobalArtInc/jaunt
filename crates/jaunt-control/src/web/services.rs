@@ -52,7 +52,7 @@ struct ConflictBody {
 }
 
 #[derive(Serialize)]
-struct ServiceBody {
+pub(super) struct ServiceBody {
     id: String,
     node: NodeRef,
     kind: &'static str,
@@ -118,12 +118,12 @@ fn saved(service: &Service, err: &StoreError) -> Response {
     )
 }
 
-struct Facts {
+pub(super) struct Facts {
     nodes: BTreeMap<String, Node>,
     holders: Vec<ApprovedHolder>,
 }
 
-async fn facts(control: &Control) -> Result<Facts, StoreError> {
+pub(super) async fn facts(control: &Control) -> Result<Facts, StoreError> {
     let nodes = control
         .store
         .nodes()
@@ -144,7 +144,7 @@ fn revision_ref(service: &Service) -> RevisionRef {
     }
 }
 
-fn service_body(
+pub(super) fn service_body(
     control: &Control,
     service: Service,
     facts: &Facts,

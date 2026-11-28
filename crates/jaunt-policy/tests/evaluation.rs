@@ -444,31 +444,41 @@ fn admin_permissions_are_the_union_of_applicable_roles() {
             "",
             "[sessions.terminate]",
         ),
+        role(
+            "policy-readers",
+            Some("{ groups: [policy-readers] }"),
+            "",
+            "[policy.read]",
+        ),
     ]);
     let cases = [
         (
             identity(ALICE, &["readers"]),
-            [true, true, false, true, false, false, false],
+            [true, true, false, true, false, false, false, false],
         ),
         (
             identity(ALICE, &[]),
-            [true, false, false, false, false, false, false],
+            [true, false, false, false, false, false, false, false],
         ),
         (
             identity("bob@example.com", &["readers"]),
-            [false, true, false, true, false, false, false],
+            [false, true, false, true, false, false, false, false],
         ),
         (
             identity("bob@example.com", &[]),
-            [false, false, false, false, false, false, false],
+            [false, false, false, false, false, false, false, false],
         ),
         (
             identity("bob@example.com", &["auditors"]),
-            [false, false, false, false, false, true, true],
+            [false, false, false, false, false, true, true, false],
         ),
         (
             identity("bob@example.com", &["readers", "terminators"]),
-            [false, true, true, true, false, false, false],
+            [false, true, true, true, false, false, false, false],
+        ),
+        (
+            identity("bob@example.com", &["policy-readers"]),
+            [false, false, false, false, false, false, false, true],
         ),
     ];
     for (who, expected) in cases {

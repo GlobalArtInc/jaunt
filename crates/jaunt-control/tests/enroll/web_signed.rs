@@ -107,6 +107,59 @@ pub async fn signed(
     send(harness.router.clone(), request).await
 }
 
+pub struct SignedHeaders(Vec<(&'static str, String)>);
+
+pub fn sign_headers(
+    harness: &Harness,
+    signer: &Signer,
+    method: &Method,
+    path: &str,
+    body: &[u8],
+) -> SignedHeaders {
+    let pem = signer.key.to_openssh(LineEnding::LF).unwrap();
+    let key_file = KeyFileSigner::from_openssh(&Secret::new(pem.to_string())).unwrap();
+    let target = format!("{PUBLIC_ORIGIN}{path}");
+    let headers = sign_request(
+        &key_file,
+        &signer.certificate,
+        RequestToSign {
+            method: method.as_str(),
+            target_uri: &target,
+            body,
+        },
+        harness.clock.now_secs(),
+        &new_nonce().unwrap(),
+    )
+    .unwrap();
+    SignedHeaders(vec![
+        ("jaunt-certificate", headers.certificate),
+        ("content-digest", headers.content_digest),
+        ("signature-input", headers.signature_input),
+        ("signature", headers.signature),
+    ])
+}
+
+pub async fn send_signed(
+    harness: &Harness,
+    method: Method,
+    path: &str,
+    headers: &SignedHeaders,
+    body: &[u8],
+) -> Reply {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("content-type", "application/json");
+    for (name, value) in &headers.0 {
+        builder = builder.header(*name, value);
+    }
+    send(
+        harness.router.clone(),
+        builder.body(Body::from(body.to_vec())).unwrap(),
+    )
+    .await
+}
+
 fn actor_of(events: &[Captured], name: &str, field: &str) -> String {
     events
         .iter()

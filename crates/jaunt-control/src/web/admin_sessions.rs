@@ -5,8 +5,8 @@ use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::Response;
 use jaunt_audit::clean_text;
 use jaunt_store::{
-    AuditQuery, OpenSessions, Session, SessionCursor, SessionEndReason, SessionListing,
-    SessionOrigin, SessionQuery, SessionState, StoreError,
+    AuditQuery, OpenSessions, Session, SessionCursor, SessionEndReason, SessionKind,
+    SessionListing, SessionOrigin, SessionQuery, SessionState, StoreError,
 };
 use serde::{Deserialize, Serialize};
 
@@ -48,12 +48,23 @@ struct SessionBody {
     audit_incomplete: bool,
     target: Option<String>,
     parent_session_id: Option<String>,
+    kind: &'static str,
+    service_id: Option<String>,
+    service: Option<String>,
+    db_user: Option<String>,
+    db_name: Option<String>,
 }
 
 impl From<SessionListing> for SessionBody {
     fn from(listing: SessionListing) -> SessionBody {
         let session = listing.session;
+        let database = session.kind == SessionKind::Db;
         SessionBody {
+            kind: session.kind.as_str(),
+            service_id: session.service_id,
+            service: session.service_name,
+            db_user: session.login.clone().filter(|_| database),
+            db_name: session.target.clone().filter(|_| database),
             recording: listing.recording.as_str(),
             origin: session.origin.as_str(),
             state: session.state.as_str(),
@@ -317,6 +328,13 @@ fn list_query(query: Option<&str>) -> Result<SessionQuery, Refusal> {
                 &mut parsed.origin,
                 SessionOrigin::parse(&value).ok_or(Refusal::Invalid("invalid_origin"))?,
             )?,
+            "kind" => once(&mut parsed.kind, session_kind(&value)?)?,
+            "service_id" => once(
+                &mut parsed.service_id,
+                known_id(&value)
+                    .map(str::to_owned)
+                    .ok_or(Refusal::Invalid("invalid_service_id"))?,
+            )?,
             "from" => once(&mut parsed.from, time(&value)?)?,
             "to" => once(&mut parsed.to, time(&value)?)?,
             "limit" => once(&mut limit, page_limit(&value)?)?,
@@ -342,6 +360,16 @@ fn session_state(value: &str) -> Result<SessionState, Refusal> {
         "active" => Ok(SessionState::Active),
         "ended" => Ok(SessionState::Ended),
         _ => Err(Refusal::Invalid("invalid_state")),
+    }
+}
+
+fn session_kind(value: &str) -> Result<SessionKind, Refusal> {
+    match value {
+        "ssh" => Ok(SessionKind::Ssh),
+        "kube" => Ok(SessionKind::Kube),
+        "db" => Ok(SessionKind::Db),
+        "tcp" => Ok(SessionKind::Tcp),
+        _ => Err(Refusal::Invalid("invalid_kind")),
     }
 }
 
@@ -378,7 +406,7 @@ fn parse_cursor(text: &str) -> Option<SessionCursor> {
 
 #[cfg(test)]
 mod tests {
-    use jaunt_store::{SessionCursor, SessionOrigin, SessionState};
+    use jaunt_store::{SessionCursor, SessionKind, SessionOrigin, SessionState};
 
     use super::{
         MAX_TERMINATE_REASON_CHARS, Refusal, cursor_text, is_printable_reason, list_query,
@@ -425,6 +453,11 @@ mod tests {
         );
         assert_eq!(parsed.after, Some(cursor));
         assert_eq!(list_query(None).unwrap().limit, 50);
+        let services = list_query(Some("kind=db&service_id=svc-1")).unwrap();
+        assert_eq!(
+            (services.kind, services.service_id.as_deref()),
+            (Some(SessionKind::Db), Some("svc-1"))
+        );
 
         for (query, refusal) in [
             ("state=live", Refusal::Invalid("invalid_state")),
@@ -439,6 +472,9 @@ mod tests {
             ("user=a&user=b", Refusal::Malformed),
             ("cursor=1.bad/id", Refusal::Malformed),
             ("recording=complete", Refusal::Malformed),
+            ("kind=postgres", Refusal::Invalid("invalid_kind")),
+            ("kind=db&kind=tcp", Refusal::Malformed),
+            ("service_id=a/b", Refusal::Invalid("invalid_service_id")),
         ] {
             assert_eq!(list_query(Some(query)), Err(refusal), "{query}");
         }

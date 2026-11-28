@@ -360,7 +360,7 @@ spec:
     logins: [deploy, "{username}"]
     portForwarding: false
     recordInput: false
-  admin: [nodes.approve, sessions.read, recordings.read, revocations.write, audit.read]
+  admin: [nodes.approve, sessions.read, recordings.read, revocations.write, audit.read, policy.read]
 ```
 
 | Key | Type | Meaning |
@@ -388,12 +388,14 @@ There is no key for pseudo-terminals, session length or command filtering. A rol
 
 | Permission | Gates |
 |---|---|
-| `nodes.approve` | `GET /v1/admin/whoami`; `GET /v1/admin/nodes`, `GET`/`DELETE /v1/admin/nodes/{id}`; `POST /v1/admin/enrolments/lookup`, `/v1/admin/enrolments/{id}/approve` and `/reject`; `GET /v1/admin/services`, `POST /v1/admin/services/{id}/approve` and `/reject`, `DELETE /v1/admin/services/{id}` |
-| `sessions.read` | `GET /v1/admin/sessions`, `GET /v1/admin/sessions/{id}`, `GET /v1/admin/nodes/{id}/access` (who may reach a node), `GET /v1/admin/revocations` |
+| `nodes.approve` | `GET /v1/admin/whoami`; `GET /v1/admin/nodes`, `GET`/`DELETE /v1/admin/nodes/{id}`; `POST /v1/admin/enrolments/lookup`, `/v1/admin/enrolments/{id}/approve` and `/reject`; `GET /v1/admin/services`, `GET /v1/admin/services/{id}` and `/revisions`, `POST /v1/admin/services/{id}/approve` and `/reject`, `DELETE /v1/admin/services/{id}`; `GET /v1/admin/pending`; `GET`/`POST /v1/admin/join-tokens`, `GET`/`DELETE /v1/admin/join-tokens/{id}`; `GET /v1/admin/ca/db-client.pem`; the whole inventory in `GET /v1/web/resources` (without it the list shows only what the caller's roles reach) |
+| `sessions.read` | `GET /v1/admin/sessions`, `GET /v1/admin/sessions/{id}`, `GET /v1/admin/nodes/{id}/access` and `GET /v1/admin/services/{id}/access` (who may reach a node or a service, with the denies), `GET /v1/admin/revocations` |
 | `sessions.terminate` | `POST /v1/admin/sessions/{id}/terminate` (ends one session; the user can connect again) |
 | `recordings.read` | `GET /v1/admin/sessions/{id}/recording` and `/recording/manifest` |
 | `revocations.write` | `POST /v1/admin/revocations`, `DELETE /v1/admin/revocations/{id}` |
 | `audit.read` | `GET /v1/admin/audit`, `GET /v1/admin/ca` |
+| `policy.read` | `POST /v1/admin/access/preview` (who would reach a resource with a given kind, name and labels). Read-only; an automation token may hold it. The answer lists, for every matching role, its member e-mail addresses, its groups and its admin rights, so whoever holds this right can read the whole map of role membership: give a long-lived automation token `policy.read` only if that map may leave the server |
+| `tokens.write` | `GET`/`POST /v1/admin/tokens`, `DELETE /v1/admin/tokens/{id}` (automation tokens). Never held by an automation token, and neither is `sessions.terminate` |
 
 Answers of `POST /v1/admin/sessions/{id}/terminate` (body `{"reason": "..."}` is optional, at most 200 printable characters):
 

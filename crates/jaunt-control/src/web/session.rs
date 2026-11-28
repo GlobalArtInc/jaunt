@@ -266,6 +266,12 @@ impl Permission for TokensWrite {
     const REQUIRED: AdminPermission = AdminPermission::TokensWrite;
 }
 
+pub(crate) struct PolicyRead;
+
+impl Permission for PolicyRead {
+    const REQUIRED: AdminPermission = AdminPermission::PolicyRead;
+}
+
 pub(crate) struct RequireAdmin<P: Permission> {
     pub(crate) principal: AdminPrincipal,
     permission: PhantomData<P>,

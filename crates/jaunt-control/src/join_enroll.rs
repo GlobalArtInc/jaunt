@@ -18,7 +18,7 @@ use crate::source_ip::Source;
 
 pub(crate) const REFUSED: &str = "join_token_refused";
 const INVALID_LABELS: &str = "invalid_labels";
-const APPROVER_PREFIX: &str = "join-token:";
+pub(crate) const APPROVER_PREFIX: &str = "join-token:";
 
 pub(crate) async fn enroll(
     control: &Control,

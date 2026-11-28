@@ -596,3 +596,264 @@ fn a_server_is_reached_exactly_when_some_pair_is_allowed() {
     let template = roles(&[grant("'u_{username}'", "app")]);
     assert!(!template.reaches_database_server(&invalid, &lk()));
 }
+
+#[test]
+fn the_reach_of_a_server_lists_the_users_and_names_left_after_whole_denies() {
+    let set = roles(&[
+        databases(
+            "reader",
+            "{ servers: { env: [prod] }, users: [readonly, \"u_{username}\", app], names: [app, secrets] }",
+        ),
+        databases(
+            "everything",
+            "{ servers: { env: [prod] }, users: [app], names: ['*'] }",
+        ),
+        deny(
+            "limits",
+            "{ groups: [ops] }",
+            "{ servers: { env: [prod] }, users: [app] }",
+        ),
+        deny(
+            "secrets",
+            "{ groups: [ops] }",
+            "{ servers: { env: [prod] }, names: [secrets] }",
+        ),
+        databases(
+            "elsewhere",
+            "{ servers: { env: [dev] }, users: [dev], names: [scratch] }",
+        ),
+    ]);
+
+    let reach = set.database_reach(&alice(), &lk()).unwrap();
+    assert_eq!(reach.users, ["readonly", "u_alice"]);
+    assert_eq!(reach.names, ["*", "app"]);
+    assert_eq!(set.database_reach(&person("alice", &["dev"]), &lk()), None);
+    assert_eq!(
+        set.database_reach(&alice(), &server("lk-dev", "stage")),
+        None
+    );
+    let invalid = person("Not Valid", &["ops"]);
+    assert_eq!(
+        set.database_reach(&invalid, &lk()).unwrap().users,
+        ["readonly"]
+    );
+}
+
+const SOUND_USERS: [&str; 6] = [
+    "ro",
+    "app",
+    "app_owner",
+    "dev",
+    "{username}",
+    "u_{username}",
+];
+const SOUND_NAMES: [&str; 6] = ["app", "billing", "secrets", "lk", "db_{username}", "*"];
+const DENY_USERS: [&str; 5] = ["ro", "app", "app_owner", "alice", "*"];
+const DENY_NAMES: [&str; 5] = ["app", "billing", "secrets", "fresh_db", "*"];
+
+struct Draw(u64);
+
+impl Draw {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, bound: u64) -> u64 {
+        self.next() % bound
+    }
+
+    fn chance(&mut self, percent: u64) -> bool {
+        self.below(100) < percent
+    }
+
+    fn subset(&mut self, from: &[&str], at_least: usize) -> Vec<String> {
+        let mut picked: Vec<String> = from
+            .iter()
+            .filter(|_| self.chance(40))
+            .map(|value| format!("\"{value}\""))
+            .collect();
+        while picked.len() < at_least {
+            let value = format!("\"{}\"", from[self.below(from.len() as u64) as usize]);
+            if !picked.contains(&value) {
+                picked.push(value);
+            }
+        }
+        picked
+    }
+}
+
+fn generated_policy(draw: &mut Draw, index: usize) -> Vec<String> {
+    let mut roles = Vec::new();
+    for role_index in 0..=draw.below(3) {
+        let name = format!("r{index}-{role_index}");
+        let members = if draw.chance(80) {
+            "{ groups: [ops] }"
+        } else {
+            "{ groups: [others] }"
+        };
+        let env = if draw.chance(85) { "prod" } else { "dev" };
+        let mut body = String::new();
+        let grant = draw.chance(80);
+        if grant {
+            body.push_str(&format!(
+                "  databases: {{ servers: {{ env: [{env}] }}, users: [{}], names: [{}] }}\n",
+                draw.subset(&SOUND_USERS, 1).join(", "),
+                draw.subset(&SOUND_NAMES, 1).join(", ")
+            ));
+        }
+        if !grant || draw.chance(45) {
+            let mut fields = vec!["servers: { env: [prod] }".to_owned()];
+            if draw.chance(60) {
+                fields.push(format!(
+                    "users: [{}]",
+                    draw.subset(&DENY_USERS, 1).join(", ")
+                ));
+            }
+            if draw.chance(60) {
+                fields.push(format!(
+                    "names: [{}]",
+                    draw.subset(&DENY_NAMES, 1).join(", ")
+                ));
+            }
+            body.push_str(&format!(
+                "  deny: {{ databases: {{ {} }} }}\n",
+                fields.join(", ")
+            ));
+        }
+        roles.push(role(&name, members, &body));
+    }
+    roles
+}
+
+fn sound_on(label: &str, set: &PolicySet) -> (usize, usize) {
+    let mut outcomes = (0, 0);
+    let target = lk();
+    for who in [
+        person("alice", &["ops"]),
+        person("bob", &["ops", "others"]),
+        person("Not Valid", &["ops"]),
+    ] {
+        let users = [
+            "ro",
+            "app",
+            "app_owner",
+            "dev",
+            "alice",
+            "u_alice",
+            "bob",
+            "u_bob",
+            "outsider",
+        ];
+        let names = [
+            "app", "billing", "secrets", "lk", "db_alice", "db_bob", "fresh_db",
+        ];
+        let allowed: Vec<(&str, &str)> = users
+            .iter()
+            .flat_map(|user| names.iter().map(move |name| (*user, *name)))
+            .filter(|(user, name)| set.authorize_db(&who, &target, user, name).allowed)
+            .collect();
+        let reach = set.database_reach(&who, &target);
+        assert_eq!(
+            reach.is_some(),
+            !allowed.is_empty(),
+            "{label} {}: {reach:?} {allowed:?}",
+            who.username
+        );
+        let Some(reach) = reach else {
+            outcomes.1 += 1;
+            continue;
+        };
+        outcomes.0 += 1;
+        for (user, name) in &allowed {
+            assert!(
+                reach.users.iter().any(|offered| offered == user),
+                "{label} {}: {user} not in {reach:?}",
+                who.username
+            );
+            assert!(
+                reach
+                    .names
+                    .iter()
+                    .any(|offered| offered == name || offered == "*"),
+                "{label} {}: {name} not in {reach:?}",
+                who.username
+            );
+        }
+    }
+    outcomes
+}
+
+#[test]
+fn every_allowed_pair_lies_inside_the_reach_and_the_reach_exists_exactly_when_a_pair_is_allowed() {
+    let fixed = [
+        (
+            "reader and owner",
+            vec![
+                databases(
+                    "reader",
+                    "{ servers: { env: [prod] }, users: [ro], names: [app, billing] }",
+                ),
+                databases(
+                    "owner",
+                    "{ servers: { env: [prod] }, users: [app_owner], names: [app] }",
+                ),
+            ],
+        ),
+        (
+            "any name with one denied pair",
+            vec![
+                databases(
+                    "any",
+                    "{ servers: { env: [prod] }, users: [app], names: ['*'] }",
+                ),
+                deny(
+                    "secrets",
+                    "{ groups: [ops] }",
+                    "{ servers: { env: [prod] }, users: [app], names: [secrets] }",
+                ),
+            ],
+        ),
+        (
+            "templates under a user deny",
+            vec![
+                databases(
+                    "own",
+                    "{ servers: { env: [prod] }, users: [\"u_{username}\", app], names: [\"db_{username}\", lk] }",
+                ),
+                deny(
+                    "no-app",
+                    "{ groups: [ops] }",
+                    "{ servers: { env: [prod] }, users: [app] }",
+                ),
+            ],
+        ),
+        (
+            "a whole server denied",
+            vec![
+                databases(
+                    "any",
+                    "{ servers: { env: [prod] }, users: [ro], names: ['*'] }",
+                ),
+                deny(
+                    "closed",
+                    "{ groups: [ops] }",
+                    "{ servers: { env: [prod] } }",
+                ),
+            ],
+        ),
+    ];
+    for (label, parts) in &fixed {
+        sound_on(label, &roles(parts));
+    }
+    let mut draw = Draw(0x9e37_79b9_7f4a_7c15);
+    let mut seen = (0, 0);
+    for index in 0..300 {
+        let parts = generated_policy(&mut draw, index);
+        let outcomes = sound_on(&parts.join("---\n"), &roles(&parts));
+        seen = (seen.0 + outcomes.0, seen.1 + outcomes.1);
+    }
+    assert!(seen.0 >= 100 && seen.1 >= 100, "{seen:?}");
+}

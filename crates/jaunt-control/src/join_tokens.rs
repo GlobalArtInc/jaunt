@@ -3,7 +3,8 @@ use std::fmt;
 use std::time::Duration;
 
 use jaunt_store::{
-    JoinToken, NameScope, NewJoinToken, Store, StoreError, TokenFailure, TokenRevokeOutcome,
+    JoinToken, JoinTokenCaps, JoinTokenCreation, NameScope, NewJoinToken, Store, StoreError,
+    TokenFailure, TokenRevokeOutcome,
 };
 
 use crate::clock::{Clock, Moment};
@@ -69,6 +70,10 @@ pub enum JoinTokenError {
     UnknownToken,
     #[error("the join token is already revoked")]
     AlreadyRevoked,
+    #[error("this operator already holds the most live join tokens allowed")]
+    TooManyForCreator,
+    #[error("the server already holds the most live join tokens allowed")]
+    TooMany,
     #[error("the clock is before the unix epoch")]
     Clock,
     #[error("the system entropy source failed")]
@@ -158,6 +163,24 @@ impl JoinTokenAdmin {
         request: JoinTokenRequest,
         created_by: &str,
     ) -> Result<CreatedJoinToken, JoinTokenError> {
+        self.issue(request, created_by, None).await
+    }
+
+    pub(crate) async fn create_capped(
+        &self,
+        request: JoinTokenRequest,
+        created_by: &str,
+        caps: JoinTokenCaps,
+    ) -> Result<CreatedJoinToken, JoinTokenError> {
+        self.issue(request, created_by, Some(caps)).await
+    }
+
+    async fn issue(
+        &self,
+        request: JoinTokenRequest,
+        created_by: &str,
+        caps: Option<JoinTokenCaps>,
+    ) -> Result<CreatedJoinToken, JoinTokenError> {
         if !is_valid_author(created_by) {
             return Err(JoinTokenError::InvalidAuthor);
         }
@@ -172,22 +195,26 @@ impl JoinTokenAdmin {
         let ttl_secs = i64::try_from(ttl_secs).map_err(|_| JoinTokenError::InvalidTtl)?;
         let now = Moment::read(&self.clock).ok_or(JoinTokenError::Clock)?;
         let issued = join_secrets::issue().map_err(|_| JoinTokenError::Entropy)?;
-        let token = self
-            .store
-            .join_tokens()
-            .create(
-                &NewJoinToken {
-                    hash: issued.hash,
-                    scope: request.scope,
-                    labels: request.labels.into_map(),
-                    max_uses: i64::from(request.uses),
-                    allow_replace: request.allow_replace,
-                    created_by: created_by.to_owned(),
-                    ttl_secs,
-                },
-                now.secs,
-            )
-            .await?;
+        let new = NewJoinToken {
+            hash: issued.hash,
+            scope: request.scope,
+            labels: request.labels.into_map(),
+            max_uses: i64::from(request.uses),
+            allow_replace: request.allow_replace,
+            created_by: created_by.to_owned(),
+            ttl_secs,
+        };
+        let tokens = self.store.join_tokens();
+        let token = match caps {
+            None => tokens.create(&new, now.secs).await?,
+            Some(caps) => match tokens.create_capped(&new, now.secs, caps).await? {
+                JoinTokenCreation::Created(token) => *token,
+                JoinTokenCreation::TooManyForCreator => {
+                    return Err(JoinTokenError::TooManyForCreator);
+                }
+                JoinTokenCreation::TooMany => return Err(JoinTokenError::TooMany),
+            },
+        };
         join_token_audit::created(&token);
         Ok(CreatedJoinToken {
             secret: JoinTokenSecret(issued.secret),

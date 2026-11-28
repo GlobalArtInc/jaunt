@@ -9,12 +9,13 @@ use jaunt_proto::{
 };
 use serde::Deserialize;
 
-pub(crate) const TOKEN_RIGHTS: [AdminPermission; 5] = [
+pub(crate) const TOKEN_RIGHTS: [AdminPermission; 6] = [
     AdminPermission::NodesApprove,
     AdminPermission::SessionsRead,
     AdminPermission::RecordingsRead,
     AdminPermission::RevocationsWrite,
     AdminPermission::AuditRead,
+    AdminPermission::PolicyRead,
 ];
 
 #[derive(Deserialize)]
@@ -196,10 +197,16 @@ mod tests {
                 AdminPermission::SessionsRead
             ]))
         );
+        assert_eq!(
+            parse_scope(&texts(&["policy.read"])),
+            Some(BTreeSet::from([AdminPermission::PolicyRead]))
+        );
         for bad in [
             texts(&[]),
             texts(&["tokens.write"]),
+            texts(&["sessions.terminate"]),
             texts(&["audit.read", "tokens.write"]),
+            texts(&["audit.read", "sessions.terminate"]),
             texts(&["audit.read", "audit.read"]),
             texts(&["ssh"]),
             texts(&["Audit.Read"]),
@@ -207,6 +214,8 @@ mod tests {
             assert_eq!(parse_scope(&bad), None, "{bad:?}");
         }
         assert!(!super::TOKEN_RIGHTS.contains(&AdminPermission::TokensWrite));
+        assert!(!super::TOKEN_RIGHTS.contains(&AdminPermission::SessionsTerminate));
+        assert!(super::TOKEN_RIGHTS.contains(&AdminPermission::PolicyRead));
     }
 
     #[test]

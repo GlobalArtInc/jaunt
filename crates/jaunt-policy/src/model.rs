@@ -61,6 +61,12 @@ pub struct DbDecision {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DatabaseReach {
+    pub users: Vec<String>,
+    pub names: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TcpDecision {
     pub allowed: bool,
     pub roles: Vec<String>,
@@ -155,10 +161,11 @@ pub enum AdminPermission {
     RevocationsWrite,
     AuditRead,
     TokensWrite,
+    PolicyRead,
 }
 
 impl AdminPermission {
-    pub const ALL: [AdminPermission; 7] = [
+    pub const ALL: [AdminPermission; 8] = [
         AdminPermission::NodesApprove,
         AdminPermission::SessionsRead,
         AdminPermission::SessionsTerminate,
@@ -166,6 +173,7 @@ impl AdminPermission {
         AdminPermission::RevocationsWrite,
         AdminPermission::AuditRead,
         AdminPermission::TokensWrite,
+        AdminPermission::PolicyRead,
     ];
 
     pub fn as_str(&self) -> &'static str {
@@ -177,6 +185,7 @@ impl AdminPermission {
             AdminPermission::RevocationsWrite => "revocations.write",
             AdminPermission::AuditRead => "audit.read",
             AdminPermission::TokensWrite => "tokens.write",
+            AdminPermission::PolicyRead => "policy.read",
         }
     }
 }

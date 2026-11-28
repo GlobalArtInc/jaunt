@@ -41,8 +41,9 @@ pub use enrollments::{
 };
 pub use error::StoreError;
 pub use join_tokens::{
-    JoinEnrollment, JoinOutcome, JoinToken, JoinTokens, Joined, NameScope, NewJoinToken,
-    TokenFailure, TokenRevokeOutcome, Unusable,
+    JoinEnrollment, JoinOutcome, JoinToken, JoinTokenCaps, JoinTokenCreation, JoinTokenCursor,
+    JoinTokenFilter, JoinTokenPage, JoinTokenQuery, JoinTokens, Joined, MAX_JOIN_TOKEN_PAGE,
+    NameScope, NewJoinToken, TokenFailure, TokenRevokeOutcome, Unusable,
 };
 pub use login_requests::{
     LoginRequest, LoginRequestState, LoginRequests, NewDeviceLoginRequest, NewLoginRequest,

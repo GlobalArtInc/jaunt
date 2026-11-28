@@ -16,7 +16,7 @@ use jaunt_ssh::{EphemeralKey, ForwardRefusal, JumpError, TunnelStream};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) use self::live::{End, LiveTerminals};
-pub(crate) use self::open::{limits, open, recent, targets, ticket};
+pub(crate) use self::open::{limits, node_logins, open, recent, targets, ticket};
 pub(crate) use self::pins::{pin, unpin};
 
 pub const DEFAULT_MAX_TERMINALS_PER_USER: usize = 4;
