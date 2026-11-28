@@ -8,6 +8,8 @@ spec:
     logins: [deploy]
     portForwarding: true
     recordInput: false
+  tcp:
+    services: { name: [web], env: [stand] }
 ---
 apiVersion: jaunt/v1
 kind: Role

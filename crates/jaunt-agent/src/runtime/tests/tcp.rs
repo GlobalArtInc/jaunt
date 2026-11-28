@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use jaunt_proto::{
-    AgentEvent, AgentEventValue, AnnouncedService, ServiceAccess, ServiceAnnouncement, ServiceEnd,
-    ServiceKind, ServiceOutcome, TcpSettings,
+    AGENT_EVENT_CONTROL_FIELDS, AgentEvent, AgentEventValue, AnnouncedService, ServiceAccess,
+    ServiceAnnouncement, ServiceEnd, ServiceKind, ServiceOutcome, TcpSettings,
 };
 use jaunt_tunnel::{BoxFuture, ServiceName, StreamKind};
 use rustix::net::sockopt;
@@ -281,22 +281,16 @@ async fn four_mebibytes_pass_both_ways_and_the_session_is_reported_once_without_
     assert_eq!(events.len(), 2);
     assert_eq!(
         events[0].fields,
-        BTreeMap::from([
-            (
-                "client_addr".to_owned(),
-                AgentEventValue::Text(CLIENT.to_owned())
-            ),
-            (
-                "service".to_owned(),
-                AgentEventValue::Text(SERVICE.to_owned())
-            ),
-        ])
+        BTreeMap::from([(
+            "client_addr".to_owned(),
+            AgentEventValue::Text(CLIENT.to_owned())
+        )])
     );
     let (fields, end) = setup.ended("s-bulk");
     let length = i64::try_from(payload.len()).unwrap();
     assert_eq!(
         fields.keys().map(String::as_str).collect::<Vec<_>>(),
-        ["bytes_down", "bytes_up", "duration_ms", "reason", "service"]
+        ["bytes_down", "bytes_up", "duration_ms", "reason"]
     );
     assert_eq!(
         (
@@ -319,6 +313,38 @@ async fn four_mebibytes_pass_both_ways_and_the_session_is_reported_once_without_
     for (place, written) in [("events", &wire), ("log", &log)] {
         assert!(!written.contains("CONTENT-MARKER"), "{place}");
         assert!(!written.contains(&address), "{place}");
+    }
+}
+
+#[tokio::test]
+async fn session_events_carry_no_field_that_control_owns() {
+    let (address, listener) = manual_upstream().await;
+    let setup = setup(&announcement(Some(&address), None), TCP_LIMITS);
+
+    let (mut client, opened) = setup.connect("s-owned").await;
+    let (mut upstream, _) = soon("the upstream", listener.accept()).await.unwrap();
+    client.shutdown().await.unwrap();
+    let mut got = Vec::new();
+    soon("the end of the request", upstream.read_to_end(&mut got))
+        .await
+        .unwrap();
+    upstream.shutdown().await.unwrap();
+    let mut back = Vec::new();
+    soon("the end of the answer", client.read_to_end(&mut back))
+        .await
+        .unwrap();
+    opened.finished().await;
+
+    let events = setup.events("s-owned");
+    assert_eq!(events.len(), 2);
+    for event in &events {
+        for owned in AGENT_EVENT_CONTROL_FIELDS {
+            assert!(
+                !event.fields.contains_key(*owned),
+                "{} carries {owned}",
+                event.name
+            );
+        }
     }
 }
 

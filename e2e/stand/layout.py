@@ -25,6 +25,7 @@ WEB_HOST = "jaunt.{}".format(SUFFIX)
 IDP_HOST = "idp.{}".format(SUFFIX)
 AGENTS_HOST = "agents.{}".format(SUFFIX)
 GATE_HOST = "gate.{}".format(SUFFIX)
+SERVICES_HOST = "svc.{}".format(SUFFIX)
 WEB_ORIGIN = "https://{}".format(WEB_HOST)
 GATE_PORT = 2222
 AGENTS_PORT = 8444

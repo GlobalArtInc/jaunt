@@ -8,3 +8,8 @@ spec:
   - { user: carol@e2e.test, node: { env: test }, login: deploy, expect: deny }
   - { user: carol@e2e.test, node: { env: prod }, login: deploy, expect: deny }
   - { user: dave@e2e.test, node: { env: test }, login: deploy, expect: allow }
+  - { user: alice@e2e.test, tcp: { service: { name: web, env: stand } }, expect: allow }
+  - { user: alice@e2e.test, tcp: { service: { name: web, env: prod } }, expect: deny }
+  - { user: alice@e2e.test, tcp: { service: { name: other, env: stand } }, expect: deny }
+  - { user: bob@e2e.test, tcp: { service: { name: web, env: stand } }, expect: deny }
+  - { user: carol@e2e.test, tcp: { service: { name: web, env: stand } }, expect: deny }

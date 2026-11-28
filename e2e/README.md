@@ -104,6 +104,34 @@ The reference is checked in the three places: the agent audit lines `agent.host_
 
 Known limit: systemd inside a podman container cannot create a network namespace, so `PrivateNetwork=yes` is ignored on Debian 13 in this stand (the journal says so and the step notes it); it is enforced on Rocky Linux 9, where the step proves it. SELinux is off in containers, so the labels of the home directories are not checked.
 
+## Services
+
+`jauntd` runs with `services.domain: svc.e2e.test`, so the agents' port (8444) is also the services entry: the gate
+holds a certificate for that name from the internal authority, and `GET /v2/client/config` names `jaunt-svc/1` and the
+pinned internal root. `svc.e2e.test` is a network alias of the `jauntd` container (no hosts file, no real DNS), the CLI
+in the `client` container resolves it through the engine, and `jaunt login` stores the root in `services.json`; the CLI
+trusts nothing else. `client_transport` is therefore `tls`, and the SSH scenarios reach the gate through the same entry
+(`jaunt proxy ssh` on port 8444). The rotation (`just e2e-rotation`) and systemd (`just e2e-systemd`) stands have no `services.domain` (`Stand(services_entry=False)`), so they keep the plain SSH transport to port 2222 and cover it end to end. No port of this entry is published to the host: `just e2e` publishes nothing, and
+`just e2e-web` publishes only the two TLS edges (18443, 18444).
+
+The generic helpers are in `stand/services.py`: `add_services(stand, node, [...])` declares services in the agent
+config of a node and restarts the agent (`restore_agent` puts the original file back), `wait_service`, `approve` and
+`remove` work through the admin API as the `admin` person, `start_target` runs a plain HTTP server on a node,
+`start_proxy(stand, user, ["tcp", name])` runs `jaunt proxy ...` in the client and returns a handle with `stop()`,
+`events_since` and `wait_events` read audit events of a type, and `put_policy` and `drop_policy` add and remove a policy
+file of the running server and wait for the reload. The `ops` role (alice) reaches the TCP service `web` labelled
+`env=stand`; bob and carol reach nothing.
+
+`scenarios/tcp_service.py` runs the TCP case: a Python HTTP server on `node-a` (`127.0.0.1:8080`, a 1 MiB file with a
+known pattern and a marker file), the service announced as pending and approved, `jaunt ls --kind tcp` for alice and
+bob, downloads through `jaunt proxy tcp web` compared byte for byte, parallel connections, the refusal of bob, a held
+session ended by closing the proxy, a policy deny and its removal, and a stopped target (`upstream_error`). It also
+checks that the audit trail and the logs hold neither the marker nor `127.0.0.1:8080`. Run it alone with
+`python3 e2e/run.py --skip-build --only tcp_service debian:13`: the `enrol` and `logins` scenarios it needs run first
+(`PREREQUISITES` in `scenarios/__init__.py`).
+
+The scenario does not restart the agent after the approval: it polls through the proxy, up to 150 s, until the agent has read the approval (about once a minute) and obtained the certificate of the service, and prints the measured time as a note. Only a step that needs another agent configuration restarts the agent (`services.add_services` and `services.restore_agent`).
+
 ## The browser run
 
 `just e2e-web` starts the same stand with the TLS edges published on `127.0.0.1:18443` and `:18444`, enrols the nodes,

@@ -1,4 +1,4 @@
-use jaunt_proto::{AgentEventValue, PostgresAudit, QueryAudit};
+use jaunt_proto::{AGENT_EVENT_CONTROL_FIELDS, AgentEventValue, PostgresAudit, QueryAudit};
 use tokio::io::AsyncWriteExt;
 
 use super::fake_pg::{cstr, message};
@@ -585,4 +585,26 @@ async fn statements_with_high_bytes_behind_unconfirmed_ones_keep_only_their_comm
     }
     expected.extend([true, true, true, false]);
     assert_eq!(texts, expected);
+}
+
+#[tokio::test]
+async fn database_events_carry_no_field_that_control_owns() {
+    let harness = DbHarness::new().await;
+    let (_opened, mut client, _) = harness.login("s-owned").await;
+    client.send(&query("SELECT 1")).await;
+    client.until_ready().await;
+    client.send(&query("FAIL now")).await;
+    client.until_ready().await;
+    finish(&harness, &mut client, "s-owned").await;
+
+    let events = harness.session_events("s-owned");
+    let names: Vec<&str> = events.iter().map(|(name, _)| name.as_str()).collect();
+    for expected in ["db.session.start", "db.query", "db.error", "db.session.end"] {
+        assert!(names.contains(&expected), "{expected} in {names:?}");
+    }
+    for (name, fields) in &events {
+        for owned in AGENT_EVENT_CONTROL_FIELDS {
+            assert!(!fields.contains_key(*owned), "{name} carries {owned}");
+        }
+    }
 }

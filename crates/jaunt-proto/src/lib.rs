@@ -38,10 +38,11 @@ pub use admin_token::{
     admin_token_path, is_admin_token_id, is_admin_token_name,
 };
 pub use agent_events::{
-    AGENT_EVENT_NAMES, AGENT_EVENTS_INVALID_SESSION, AGENT_EVENTS_MAX_BATCH,
-    AGENT_EVENTS_MAX_BODY_BYTES, AGENT_EVENTS_MAX_DROPPED, AGENT_EVENTS_MAX_REFUSED_SESSIONS,
-    AGENT_EVENTS_PATH, AgentEvent, AgentEventBatch, AgentEventKind, AgentEventName,
-    AgentEventValue, AgentEventsAccepted, AgentEventsRefusal, DroppedEvents, agent_event_name,
+    AGENT_EVENT_CONTROL_FIELDS, AGENT_EVENT_NAMES, AGENT_EVENTS_INVALID_SESSION,
+    AGENT_EVENTS_MAX_BATCH, AGENT_EVENTS_MAX_BODY_BYTES, AGENT_EVENTS_MAX_DROPPED,
+    AGENT_EVENTS_MAX_REFUSED_SESSIONS, AGENT_EVENTS_PATH, AgentEvent, AgentEventBatch,
+    AgentEventKind, AgentEventName, AgentEventValue, AgentEventsAccepted, AgentEventsRefusal,
+    DroppedEvents, agent_event_name,
 };
 pub use agent_trust::{
     AGENT_TRUST_V3_PATH, AgentTrust, AgentTrustV2, AgentTrustV3, TrustRole, TrustedX509Root,

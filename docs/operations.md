@@ -718,8 +718,8 @@ The 111 types and their fields (generated from `crates/jaunt-audit/src/spec.rs`;
 | `db.error` (noisy) | user | `sqlstate`, `error_message`, `observed_at`; envelope: node, session_id |
 | `db.session.end` | user | `service`, `queries`, `errors`, `bytes`, `duration_ms`, `observed_at`; envelope: node, session_id |
 | `db.protocol_error` | user | `reason`, `observed_at`; envelope: node, session_id |
-| `tcp.session.start` | user | `service`, `client_addr`, `bytes_up`, `bytes_down`, `duration_ms`, `reason`, `observed_at`; envelope: node, session_id |
-| `tcp.session.end` | user | `service`, `client_addr`, `bytes_up`, `bytes_down`, `duration_ms`, `reason`, `observed_at`; envelope: node, session_id |
+| `tcp.session.start` | user | `service`, `client_addr`, `observed_at`; envelope: node, session_id |
+| `tcp.session.end` | user | `service`, `bytes_up`, `bytes_down`, `duration_ms`, `reason`, `observed_at`; envelope: node, session_id |
 | `agent.events.dropped` (noisy) | node | `count`, `reason` (`invalid`, `budget`, `duplicate`, `node_ceiling`, `agents_ceiling`, `expired` or `agent_queue`), `suppressed`; envelope: node, session_id |
 | `agent.events.refused` | node | `reason` (`malformed`, `too_large`, `too_many_events`, `too_many_reports`, `session_id_shape`, `unknown_session`, `foreign_session`, `ssh_session`, `not_authorized`), `events`, `sessions`, `suppressed`; envelope: node |
 | `session.audit_incomplete` | user | `dropped_total`; envelope: node, session_id |

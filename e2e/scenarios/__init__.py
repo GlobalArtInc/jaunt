@@ -1,6 +1,6 @@
 from . import (
     enrol, expiry, forwarding, host_users, host_users_systemd, logins, nodes, policy, recording, recording_faults, revocation, rotation_audit,
-    rotation_force, rotation_host, rotation_setup, rotation_user, ssh, transfers,
+    rotation_force, rotation_host, rotation_setup, rotation_user, ssh, tcp_service, transfers,
 )
 
 SCENARIOS = [
@@ -10,6 +10,7 @@ SCENARIOS = [
     ("transfers", transfers.run),
     ("forwarding", forwarding.run),
     ("policy", policy.run),
+    ("tcp_service", tcp_service.run),
     ("host_users", host_users.run),
     ("recording", recording.run),
     ("recording_faults", recording_faults.run),
@@ -17,6 +18,10 @@ SCENARIOS = [
     ("nodes", nodes.run),
     ("expiry", expiry.run),
 ]
+
+PREREQUISITES = {
+    "tcp_service": ["enrol", "logins"],
+}
 
 ROTATION_SCENARIOS = [
     ("rotation_setup", rotation_setup.run),

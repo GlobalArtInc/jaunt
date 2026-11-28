@@ -8,7 +8,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-from scenarios import ROTATION_SCENARIOS, SCENARIOS, SYSTEMD_SCENARIOS
+from scenarios import PREREQUISITES, ROTATION_SCENARIOS, SCENARIOS, SYSTEMD_SCENARIOS
 from stand.cleanup import remove_everything
 from stand.layout import OUT, ROTATION_NODES, SYSTEMD_NODES
 from stand.report import Report
@@ -59,15 +59,26 @@ def rotation_selection(only):
     return chosen
 
 
+def with_prerequisites(only):
+    wanted = set(only)
+    for name in only:
+        wanted.update(PREREQUISITES.get(name, ()))
+    chosen = [name for name, _ in SCENARIOS if name in wanted]
+    added = [name for name in chosen if name not in only]
+    if added:
+        print("INFO running {} first: {} need them".format(", ".join(added), ", ".join(only)), flush=True)
+    return chosen + [name for name in only if name not in chosen]
+
+
 def run_image(image, args):
     if args.rotation:
         stand = Stand(image, transfer_mib=args.transfer_mib, keep=args.keep, nodes=ROTATION_NODES,
-                      agent_env=ROTATION_AGENT_ENV)
+                      agent_env=ROTATION_AGENT_ENV, services_entry=False)
         stand.cert_ttl_secs = ROTATION_CERT_TTL_SECS
         stand.log_dir = os.path.join(OUT, "logs", slug(image) + "-rotation")
         scenarios = ROTATION_SCENARIOS
     elif args.systemd:
-        stand = Stand(image, transfer_mib=args.transfer_mib, keep=args.keep, nodes=SYSTEMD_NODES)
+        stand = Stand(image, transfer_mib=args.transfer_mib, keep=args.keep, nodes=SYSTEMD_NODES, services_entry=False)
         stand.log_dir = os.path.join(OUT, "logs", slug(image) + "-systemd")
         scenarios = SYSTEMD_SCENARIOS
     else:
@@ -115,6 +126,8 @@ def main(argv):
         return 2
     if args.rotation and args.only:
         args.only = rotation_selection(args.only)
+    elif args.only and not args.systemd:
+        args.only = with_prerequisites(args.only)
     if args.list:
         for name, _ in ROTATION_SCENARIOS if args.rotation else SYSTEMD_SCENARIOS if args.systemd else SCENARIOS:
             print(name)

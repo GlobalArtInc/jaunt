@@ -456,13 +456,10 @@ impl Ledger {
         let service = session.service.as_str().to_owned();
         session.events.emit(SessionEvent {
             name: SESSION_START,
-            fields: BTreeMap::from([
-                ("service".to_owned(), AgentEventValue::Text(service.clone())),
-                (
-                    "client_addr".to_owned(),
-                    AgentEventValue::Text(bounded(client_addr, CLIENT_ADDR_BYTES)),
-                ),
-            ]),
+            fields: BTreeMap::from([(
+                "client_addr".to_owned(),
+                AgentEventValue::Text(bounded(client_addr, CLIENT_ADDR_BYTES)),
+            )]),
         });
         Self {
             events: session.events.clone(),
@@ -519,10 +516,6 @@ impl Ledger {
         self.events.emit(SessionEvent {
             name: SESSION_END,
             fields: BTreeMap::from([
-                (
-                    "service".to_owned(),
-                    AgentEventValue::Text(self.service.clone()),
-                ),
                 (
                     "bytes_up".to_owned(),
                     AgentEventValue::Int(widen(u128::from(bytes_up))),

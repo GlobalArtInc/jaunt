@@ -233,13 +233,20 @@ mod tests {
     use std::collections::BTreeMap;
 
     use jaunt_audit::{EventType, FieldKind};
-    use jaunt_proto::{AGENT_EVENT_NAMES, AgentEvent, AgentEventValue};
+    use jaunt_proto::{AGENT_EVENT_CONTROL_FIELDS, AGENT_EVENT_NAMES, AgentEvent, AgentEventValue};
     use jaunt_store::{MAX_AUDIT_PAYLOAD_BYTES, Session, SessionKind, SessionOrigin, SessionState};
 
     use super::{
         CONTROL_FIELDS, FUTURE_SKEW_MS, Fitting, Invalid, WITHHELD, check, clamp_observed, cut,
         stored_size,
     };
+
+    #[test]
+    fn every_field_control_sets_itself_is_named_in_the_list_the_agent_checks() {
+        for field in CONTROL_FIELDS {
+            assert!(AGENT_EVENT_CONTROL_FIELDS.contains(field), "{field}");
+        }
+    }
 
     const NOW_MS: i64 = 1_800_000_000_000;
 

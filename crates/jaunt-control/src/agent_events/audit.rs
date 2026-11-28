@@ -221,10 +221,6 @@ fn tcp_session_start(event: &Accepted<'_>) {
         node_id = event.node_id(),
         service = event.service(),
         client_addr = event.text("client_addr"),
-        bytes_up = event.int("bytes_up"),
-        bytes_down = event.int("bytes_down"),
-        duration_ms = event.int("duration_ms"),
-        reason = event.text("reason"),
         observed_at = event.observed_at
     );
 }
@@ -237,7 +233,6 @@ fn tcp_session_end(event: &Accepted<'_>) {
         user_id = event.user_id(),
         node_id = event.node_id(),
         service = event.service(),
-        client_addr = event.text("client_addr"),
         bytes_up = event.int("bytes_up"),
         bytes_down = event.int("bytes_down"),
         duration_ms = event.int("duration_ms"),

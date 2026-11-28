@@ -10,6 +10,14 @@ pub const AGENT_EVENTS_MAX_DROPPED: usize = 256;
 pub const AGENT_EVENTS_MAX_BODY_BYTES: usize = 256 * 1024;
 pub const AGENT_EVENTS_MAX_REFUSED_SESSIONS: usize = 64;
 pub const AGENT_EVENTS_INVALID_SESSION: &str = "invalid_session";
+pub const AGENT_EVENT_CONTROL_FIELDS: &[&str] = &[
+    "actor",
+    "node",
+    "session",
+    "service",
+    "observed_at",
+    "policy_hash",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AgentEventKind {

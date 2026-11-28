@@ -10,7 +10,7 @@ from .engine import Streaming, exec_detached, exec_in
 from .layout import (
     AGENTS_HOST, AGENTS_PORT, ALL_ROLES, BINARIES, CA_PEM, CLI_SERVER, CLIENT_FORWARD_PORT, CLIENT_USERS,
     CONTAINER_DIR, CONTROL_PORT, DATA_VOLUME, FIXTURES, GATE_HOST, GATE_PORT, IDP_CLIENT_ID,
-    IDP_HOST, NETWORK, NODES, OLD_AGENT_DIR, OUT, PROJECT, RUN_DIR, SUFFIX, WEB_HOST, WEB_ORIGIN, container, node_host,
+    IDP_HOST, NETWORK, NODES, OLD_AGENT_DIR, OUT, PROJECT, RUN_DIR, SERVICES_HOST, SUFFIX, WEB_HOST, WEB_ORIGIN, container, node_host,
 )
 from .report import StepFailed
 
@@ -43,7 +43,7 @@ def write_file(path, text, mode=0o644):
     os.chmod(path, mode)
 
 
-def jauntd_config(cert_ttl_secs, recordings=True, web_idle_timeout_secs=None):
+def jauntd_config(cert_ttl_secs, recordings=True, web_idle_timeout_secs=None, services_entry=True):
     return "\n".join([
         "data_dir: /var/lib/jaunt",
         "listen: 0.0.0.0:{}".format(CONTROL_PORT),
@@ -63,17 +63,19 @@ def jauntd_config(cert_ttl_secs, recordings=True, web_idle_timeout_secs=None):
         "  client_id: {}".format(IDP_CLIENT_ID),
         "  client_secret_file: /etc/jaunt/oidc-client-secret",
         "  extra_root_certificates_file: {}".format(CA_PEM),
-    ] + (["recordings:", "  dir: /var/lib/jaunt/recordings"] if recordings else [])
+    ] + (["services:", "  domain: {}".format(SERVICES_HOST)] if services_entry else [])
+        + (["recordings:", "  dir: /var/lib/jaunt/recordings"] if recordings else [])
         + (["web_terminal:", "  idle_timeout_secs: {}".format(web_idle_timeout_secs)] if web_idle_timeout_secs else []) + [""])
 
 
 class Stand:
-    def __init__(self, base_image, transfer_mib=256, keep=False, nodes=None, agent_env=None):
+    def __init__(self, base_image, transfer_mib=256, keep=False, nodes=None, agent_env=None, services_entry=True):
         self.nodes = nodes or NODES
         self.agent_env = agent_env or {}
         self.base_image = qualify(base_image)
         self.label = base_image
         self.transfer_mib = transfer_mib
+        self.services_entry = services_entry
         self.keep = keep
         self.node_image = "{}:{}".format(PROJECT, slug(base_image))
         self.tool_image = "{}:debian-13".format(PROJECT)
@@ -93,6 +95,8 @@ class Stand:
         self.cli_revocation = ""
         self.digest = None
         self.revocation = None
+        self.agent_bases = {}
+        self.service_ids = {}
 
     def build_images(self):
         wanted = [(self.tool_image, qualify("debian:13"))]
@@ -171,7 +175,7 @@ class Stand:
         if not made.ok:
             raise RuntimeError("creating the test certificates failed:\n" + made.err[-2000:])
 
-        write_file(os.path.join(etc, "jauntd.yaml"), jauntd_config(self.cert_ttl_secs, self.recordings_enabled, self.web_idle_timeout_secs))
+        write_file(os.path.join(etc, "jauntd.yaml"), jauntd_config(self.cert_ttl_secs, self.recordings_enabled, self.web_idle_timeout_secs, self.services_entry))
         write_file(os.path.join(etc, "oidc-client-secret"), CLIENT_SECRET + "\n")
         shutil.copytree(os.path.join(FIXTURES, "policy"), os.path.join(etc, "policy"))
         write_file(os.path.join(idp, "client-secret"), CLIENT_SECRET + "\n")
@@ -222,7 +226,7 @@ class Stand:
                     publish=self.publish_ports.get("edge-web"))
         self.create("edge-idp", self.tool_image, [IDP_HOST], [certs_ro, e2e], ["/e2e/edge.sh", "idp", "idp:8080"],
                     publish=self.publish_ports.get("edge-idp"))
-        self.create("jauntd", self.tool_image, ["jauntd", AGENTS_HOST, GATE_HOST], [
+        self.create("jauntd", self.tool_image, ["jauntd", AGENTS_HOST, GATE_HOST] + ([SERVICES_HOST] if self.services_entry else []), [
             (self.binary("jauntd"), "{}:ro".format(JAUNTD_BIN)), (DATA_VOLUME, "/var/lib/jaunt"),
             (etc, "/etc/jaunt:ro"), certs_ro,
         ], [JAUNTD_BIN, "run", "--config", "/etc/jaunt/jauntd.yaml"], user="65532:65532", env={"RUST_LOG": "info"})
@@ -435,7 +439,7 @@ class Stand:
             self.cert_ttl_secs = cert_ttl_secs
         if recordings is not None:
             self.recordings_enabled = recordings
-        write_file(os.path.join(self.etc, "jauntd.yaml"), jauntd_config(self.cert_ttl_secs, self.recordings_enabled, self.web_idle_timeout_secs))
+        write_file(os.path.join(self.etc, "jauntd.yaml"), jauntd_config(self.cert_ttl_secs, self.recordings_enabled, self.web_idle_timeout_secs, self.services_entry))
         restarted = engine.engine("restart", "-t", "30", container("jauntd"), timeout=90)
         if not restarted.ok:
             raise StepFailed("restarting jauntd failed: " + restarted.text())

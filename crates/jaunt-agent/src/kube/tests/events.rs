@@ -1,6 +1,6 @@
 use http::{HeaderValue, Method, StatusCode};
 use http_body_util::BodyExt;
-use jaunt_proto::KubernetesAudit;
+use jaunt_proto::{AGENT_EVENT_CONTROL_FIELDS, KubernetesAudit};
 
 use super::support::{
     Alpn, CLIENT_ADDR, CONFIGMAPS, H2, Kube, Options, PODS, TestBody, alice, body_text, h2,
@@ -204,6 +204,40 @@ async fn audit_all_writes_every_request_and_a_hostile_decision_still_starts_and_
     assert_eq!(text(last, "client_addr").as_deref(), Some(CLIENT_ADDR));
     kube_api.events_settled(SESSION_END, 2).await;
     assert_eq!(kube_api.api.seen().len(), 4);
+}
+
+#[tokio::test]
+async fn kubernetes_events_carry_no_field_that_control_owns() {
+    let kube_api = Kube::new().await;
+    let mut session = kube_api.open(alice(), Alpn::H2).await;
+    let mut client = h2(session.take()).await;
+    let body = TestBody::empty();
+    assert_eq!(
+        send(
+            &mut client,
+            Method::DELETE,
+            &format!("{CONFIGMAPS}/old"),
+            body
+        )
+        .await,
+        StatusCode::OK
+    );
+    session.cancel.cancel();
+    session.finished().await;
+    drop(client);
+
+    kube_api.events_settled(SESSION_START, 1).await;
+    kube_api.events_settled(REQUEST, 1).await;
+    kube_api.events_settled(SESSION_END, 1).await;
+    for event in kube_api.captured.events() {
+        for owned in AGENT_EVENT_CONTROL_FIELDS {
+            assert!(
+                !event.fields.contains_key(*owned),
+                "{} carries {owned}",
+                event.name
+            );
+        }
+    }
 }
 
 #[tokio::test]
