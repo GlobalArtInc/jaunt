@@ -39,11 +39,29 @@ pub(crate) async fn show(State(control): State<Control>, session: WebSession) ->
     ) {
         return limited.into_response();
     }
+    add_config(&control)
+}
+
+pub(crate) async fn admin_show(
+    State(control): State<Control>,
+    admin: RequireAdmin<NodesApprove>,
+) -> Response {
+    if let Err(limited) = control.web.route_limits.admit(
+        &control,
+        LimitedRoute::AdminAddConfig,
+        &admin.principal.actor(),
+    ) {
+        return limited.into_response();
+    }
+    add_config(&control)
+}
+
+fn add_config(control: &Control) -> Response {
     json_response(
         StatusCode::OK,
         &AddConfigBody {
             server: control.public_origin().to_owned(),
-            ca_pin: ca_pin(&control),
+            ca_pin: ca_pin(control),
             services_domain: control
                 .services_domain
                 .as_ref()

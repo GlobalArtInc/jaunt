@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use axum::extract::State;
@@ -8,7 +9,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jaunt_policy::{AdminPermission, Identity, PolicySet, ResourceInfo};
 use jaunt_store::{
-    Node, NodeState, RevocationKind, Service, ServiceKind, ServiceState, StoreError,
+    Node, NodeState, RevocationKind, Service, ServiceKind, ServiceState, StoreError, User,
 };
 use serde::Serialize;
 
@@ -209,14 +210,38 @@ struct Inventory {
     truncated: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    CallerRoles,
+    Withheld,
+}
+
+#[derive(Default)]
+struct Reached {
+    connect: Option<Connect>,
+    not_reached: bool,
+}
+
 struct Viewer<'a> {
     control: &'a Control,
     policy: &'a PolicySet,
     identity: &'a Identity,
+    reach: Reach,
     now: i64,
 }
 
 impl Viewer<'_> {
+    fn reached(&self, usable: bool, connect: impl FnOnce() -> Option<Connect>) -> Reached {
+        let connect = match self.reach {
+            Reach::CallerRoles if usable => connect(),
+            Reach::CallerRoles | Reach::Withheld => return Reached::default(),
+        };
+        Reached {
+            not_reached: connect.is_none(),
+            connect,
+        }
+    }
+
     fn connected_since(&self, node: &Node) -> Option<std::time::SystemTime> {
         match node.state {
             NodeState::Active => self.control.presence.connected_since(&node.id),
@@ -348,11 +373,7 @@ fn admin_node_row(viewer: &Viewer<'_>, inventory: &Inventory, node: &Node) -> Ro
         NodeState::Active => shown_for_presence(connected_at.is_some()),
     };
     let usable = node.state == NodeState::Active && !revoked && node.ssh_enabled;
-    let connect = if usable {
-        viewer.server_connect(node)
-    } else {
-        None
-    };
+    let reached = viewer.reached(usable, || viewer.server_connect(node));
     let mut flags = Vec::new();
     if !node.ssh_enabled {
         flags.push("no_ssh");
@@ -366,7 +387,7 @@ fn admin_node_row(viewer: &Viewer<'_>, inventory: &Inventory, node: &Node) -> Ro
     {
         flags.push("creates_accounts");
     }
-    if usable && connect.is_none() {
+    if reached.not_reached {
         flags.push("not_reached");
     }
     let last_seen_at = if connected_at.is_some() {
@@ -386,7 +407,7 @@ fn admin_node_row(viewer: &Viewer<'_>, inventory: &Inventory, node: &Node) -> Ro
             name: node.name.clone(),
             labels: node.labels.clone(),
             state: state.as_str(),
-            connect,
+            connect: reached.connect,
             admin: Some(AdminFields {
                 id: node.id.clone(),
                 revoked,
@@ -418,11 +439,7 @@ fn admin_service_row(
         ServiceState::Approved => shown_for_presence(connected_at.is_some() && primary.announced),
     };
     let usable = host_active && !revoked && primary.state == ServiceState::Approved;
-    let connect = if usable {
-        viewer.service_connect(primary)
-    } else {
-        None
-    };
+    let reached = viewer.reached(usable, || viewer.service_connect(primary));
     let mut flags = Vec::new();
     if primary.state == ServiceState::Approved && slot.pending.is_some() {
         flags.push("change_waiting");
@@ -433,7 +450,7 @@ fn admin_service_row(
     if primary.state == ServiceState::Approved && !primary.announced {
         flags.push("withdrawn");
     }
-    if usable && connect.is_none() {
+    if reached.not_reached {
         flags.push("not_reached");
     }
     let last_seen_at = if state == Shown::Connected {
@@ -456,7 +473,7 @@ fn admin_service_row(
             name: primary.name.clone(),
             labels: primary.labels.clone(),
             state: state.as_str(),
-            connect,
+            connect: reached.connect,
             admin: Some(AdminFields {
                 id: primary.id.clone(),
                 revoked,
@@ -677,6 +694,33 @@ async fn load(control: &Control, admin: bool, removed: bool) -> Result<Inventory
     })
 }
 
+struct Listing {
+    control: Control,
+    policy: Arc<PolicySet>,
+    identity: Identity,
+    reach: Reach,
+    query: ListQuery,
+    now: i64,
+}
+
+impl Listing {
+    fn new(control: Control, user: &User, reach: Reach, query: ListQuery) -> Option<Listing> {
+        let Some(now) = control.now() else {
+            tracing::error!(target: "jaunt::control", "the clock is before the unix epoch");
+            return None;
+        };
+        let policy = control.policy_snapshot();
+        Some(Listing {
+            control,
+            policy,
+            identity: policy_identity(user),
+            reach,
+            query,
+            now: now.secs,
+        })
+    }
+}
+
 pub(crate) async fn list(
     State(control): State<Control>,
     session: WebSession,
@@ -691,38 +735,83 @@ pub(crate) async fn list(
     {
         return limited.into_response();
     }
-    let user = principal.user();
     let query = match list_query(uri.query()) {
         Ok(query) => query,
         Err(refusal) => return refusal.into_response(),
     };
-    let Some(now) = control.now() else {
-        tracing::error!(target: "jaunt::control", "the clock is before the unix epoch");
+    let Some(listing) = Listing::new(control, principal.user(), Reach::CallerRoles, query) else {
         return server_error();
     };
-    let policy = control.policy_snapshot();
-    let identity = policy_identity(user);
-    let admin = policy.admin_can(&identity, AdminPermission::NodesApprove);
-    let inventory = match load(&control, admin, query.state == Some(Shown::Removed)).await {
-        Ok(inventory) => inventory,
-        Err(err) => {
-            tracing::error!(target: "jaunt::control", error = %err, "listing the resources failed");
-            return server_error();
-        }
+    if listing
+        .policy
+        .admin_can(&listing.identity, AdminPermission::NodesApprove)
+    {
+        administrator_list(listing).await
+    } else {
+        person_list(listing).await
+    }
+}
+
+pub(crate) async fn admin_list(
+    State(control): State<Control>,
+    admin: RequireAdmin<NodesApprove>,
+    uri: Uri,
+) -> Response {
+    if let Err(limited) = control.web.route_limits.admit(
+        &control,
+        LimitedRoute::AdminResources,
+        &admin.principal.actor(),
+    ) {
+        return limited.into_response();
+    }
+    let query = match list_query(uri.query()) {
+        Ok(query) => query,
+        Err(refusal) => return refusal.into_response(),
     };
+    let reach = match &admin.principal {
+        AdminPrincipal::WebSession(_) | AdminPrincipal::SignedRequest(_) => Reach::CallerRoles,
+        AdminPrincipal::Token(_) => Reach::Withheld,
+    };
+    let Some(listing) = Listing::new(control, admin.principal.user(), reach, query) else {
+        return server_error();
+    };
+    administrator_list(listing).await
+}
+
+async fn administrator_list(listing: Listing) -> Response {
+    let removed = listing.query.state == Some(Shown::Removed);
+    match load(&listing.control, true, removed).await {
+        Ok(inventory) => respond(listing, inventory, admin_rows).await,
+        Err(err) => load_failed(&err),
+    }
+}
+
+async fn person_list(listing: Listing) -> Response {
+    match load(&listing.control, false, false).await {
+        Ok(inventory) => respond(listing, inventory, person_rows).await,
+        Err(err) => load_failed(&err),
+    }
+}
+
+fn load_failed(err: &StoreError) -> Response {
+    tracing::error!(target: "jaunt::control", error = %err, "listing the resources failed");
+    server_error()
+}
+
+async fn respond(
+    listing: Listing,
+    inventory: Inventory,
+    rows: fn(&Viewer<'_>, &Inventory) -> Vec<Row>,
+) -> Response {
     let built = tokio::task::spawn_blocking(move || {
         let viewer = Viewer {
-            control: &control,
-            policy: &policy,
-            identity: &identity,
-            now: now.secs,
+            control: &listing.control,
+            policy: &listing.policy,
+            identity: &listing.identity,
+            reach: listing.reach,
+            now: listing.now,
         };
-        let rows = if admin {
-            admin_rows(&viewer, &inventory)
-        } else {
-            person_rows(&viewer, &inventory)
-        };
-        let (resources, counts, next) = page(rows, &query);
+        let (resources, counts, next) = page(rows(&viewer, &inventory), &listing.query);
         ListBody {
             resources,
             counts,

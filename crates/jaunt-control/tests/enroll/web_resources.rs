@@ -10,11 +10,11 @@ use crate::support::Harness;
 use crate::web_resource_guard::bounded;
 use crate::web_support::{ADMIN_ROLES, Admin, admin, get};
 
-const SHELL_ROLE_GROUP: &str = "shell";
+pub const SHELL_ROLE_GROUP: &str = "shell";
 const DENY_METRICS: &str = "apiVersion: jaunt/v1\nkind: Role\nmetadata: { name: no-metrics }\nspec:\n  \
      members: { groups: [ops] }\n  deny: { tcp: { services: { name: [metrics] } } }\n";
 
-async fn person(harness: &Harness, subject: &str, groups: &[&str]) -> Admin {
+pub async fn person(harness: &Harness, subject: &str, groups: &[&str]) -> Admin {
     let user_id = user(harness, subject, groups).await;
     let opened = harness.control.open_web_session(&user_id).await.unwrap();
     Admin {
@@ -24,7 +24,7 @@ async fn person(harness: &Harness, subject: &str, groups: &[&str]) -> Admin {
     }
 }
 
-async fn inventory() -> Stand {
+pub async fn inventory() -> Stand {
     let stand = web_recording_stand(&[
         OPS_ROLE.to_owned(),
         ADMIN_ROLES.to_owned(),
@@ -63,7 +63,7 @@ async fn listed(harness: &Harness, who: &Admin, query: &str) -> Value {
     reply.json()
 }
 
-fn rows(body: &Value) -> Vec<String> {
+pub fn rows(body: &Value) -> Vec<String> {
     body["resources"]
         .as_array()
         .unwrap()
@@ -79,7 +79,7 @@ fn rows(body: &Value) -> Vec<String> {
         .collect()
 }
 
-fn row<'a>(body: &'a Value, kind: &str, name: &str) -> &'a Value {
+pub fn row<'a>(body: &'a Value, kind: &str, name: &str) -> &'a Value {
     body["resources"]
         .as_array()
         .unwrap()
@@ -291,7 +291,7 @@ async fn an_offline_node_keeps_the_last_time_the_sweep_saw_it_connected() {
     .await;
 }
 
-async fn exposure_stand() -> Stand {
+pub async fn exposure_stand() -> Stand {
     let stand = web_recording_stand(&[
         OPS_ROLE.to_owned(),
         ADMIN_ROLES.to_owned(),

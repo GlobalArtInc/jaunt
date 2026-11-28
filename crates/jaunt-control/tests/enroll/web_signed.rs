@@ -21,6 +21,7 @@ const REVOKERS: &str = "apiVersion: jaunt/v1\nkind: Role\nmetadata: { name: revo
 pub struct Signer {
     key: PrivateKey,
     certificate: String,
+    pub serial: i64,
 }
 
 pub async fn issue(harness: &Harness, user_id: &str) -> Signer {
@@ -68,6 +69,7 @@ pub async fn issue(harness: &Harness, user_id: &str) -> Signer {
     Signer {
         key,
         certificate: certificate.to_openssh().unwrap(),
+        serial,
     }
 }
 

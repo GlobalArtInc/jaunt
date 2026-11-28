@@ -33,6 +33,7 @@ mod support;
 mod sweep;
 mod trust;
 mod web_access;
+mod web_admin_resources;
 mod web_enrolments;
 mod web_guard;
 mod web_join_tokens;

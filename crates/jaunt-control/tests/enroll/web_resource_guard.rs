@@ -197,6 +197,20 @@ async fn every_new_route_decides_the_same_for_cookies_tokens_and_signed_requests
                 body: None,
                 allowed: StatusCode::OK,
             },
+            Route {
+                method: Method::GET,
+                path: "/v1/admin/resources".to_owned(),
+                needs: Needs::Right("nodes.approve"),
+                body: None,
+                allowed: StatusCode::OK,
+            },
+            Route {
+                method: Method::GET,
+                path: "/v1/admin/add-config".to_owned(),
+                needs: Needs::Right("nodes.approve"),
+                body: None,
+                allowed: StatusCode::OK,
+            },
         ];
 
         let session_token =
@@ -508,8 +522,9 @@ async fn every_limited_route_answers_429_one_call_past_its_rate_and_only_for_tha
             .id;
         let preview = json!({"kind": "tcp", "name": "grafana"});
         let create = json!({"scope": {"prefix": "web-"}});
-        let routes: [(Method, String, Option<&Value>, usize); 13] = [
+        let routes: [(Method, String, Option<&Value>, usize); 15] = [
             (Method::GET, "/v1/web/resources".to_owned(), None, 30),
+            (Method::GET, "/v1/admin/resources".to_owned(), None, 30),
             (Method::GET, "/v1/admin/pending".to_owned(), None, 30),
             (
                 Method::GET,
@@ -561,6 +576,7 @@ async fn every_limited_route_answers_429_one_call_past_its_rate_and_only_for_tha
                 60,
             ),
             (Method::GET, "/v1/web/add-config".to_owned(), None, 60),
+            (Method::GET, "/v1/admin/add-config".to_owned(), None, 60),
             (
                 Method::GET,
                 "/v1/admin/ca/db-client.pem".to_owned(),

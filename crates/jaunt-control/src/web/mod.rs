@@ -179,6 +179,8 @@ pub(crate) fn mount(
         )
         .route("/v1/web/resources", get(resources::list))
         .route("/v1/web/add-config", get(add_config::show))
+        .route("/v1/admin/resources", get(resources::admin_list))
+        .route("/v1/admin/add-config", get(add_config::admin_show))
         .route("/v1/admin/services/{id}/approve", post(services::approve))
         .route("/v1/admin/services/{id}/reject", post(services::reject))
         .route("/v1/admin/sessions", get(admin_sessions::list))

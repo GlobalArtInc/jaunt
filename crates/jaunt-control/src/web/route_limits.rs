@@ -14,6 +14,7 @@ const COSTLY: Rate = Rate::clamped(COSTLY_PER_MINUTE, COSTLY_PER_MINUTE);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum LimitedRoute {
     Resources,
+    AdminResources,
     Pending,
     ServiceAccess,
     NodeAccess,
@@ -25,6 +26,7 @@ pub(crate) enum LimitedRoute {
     JoinTokenCreate,
     JoinTokenRevoke,
     AddConfig,
+    AdminAddConfig,
     DbClientRoots,
 }
 
@@ -33,6 +35,7 @@ impl LimitedRoute {
         matches!(
             self,
             LimitedRoute::Resources
+                | LimitedRoute::AdminResources
                 | LimitedRoute::Pending
                 | LimitedRoute::ServiceAccess
                 | LimitedRoute::NodeAccess
@@ -96,6 +99,7 @@ mod tests {
     fn lists_and_previews_are_the_costly_routes_and_their_rates_are_fixed() {
         for route in [
             LimitedRoute::Resources,
+            LimitedRoute::AdminResources,
             LimitedRoute::Pending,
             LimitedRoute::ServiceAccess,
             LimitedRoute::NodeAccess,
@@ -111,6 +115,7 @@ mod tests {
             LimitedRoute::JoinTokenCreate,
             LimitedRoute::JoinTokenRevoke,
             LimitedRoute::AddConfig,
+            LimitedRoute::AdminAddConfig,
             LimitedRoute::DbClientRoots,
         ] {
             assert!(!route.costly(), "{route:?}");
