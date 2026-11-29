@@ -21,6 +21,8 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::support::key;
 
+pub const RELAY_READ: usize = 16 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoginMode {
     Accept,
@@ -32,9 +34,9 @@ pub enum LoginMode {
 pub struct SshdOptions {
     pub login: LoginMode,
     pub window: u32,
-    pub open_delay: Option<Duration>,
+    pub hold_first_open: bool,
     pub refuse_forwards: bool,
-    pub forward_delay: Option<Duration>,
+    pub hold_first_forward: bool,
     pub forward_exit_status: Option<u32>,
 }
 
@@ -43,9 +45,9 @@ impl Default for SshdOptions {
         Self {
             login: LoginMode::Accept,
             window: 2 * 1024 * 1024,
-            open_delay: None,
+            hold_first_open: false,
             refuse_forwards: false,
-            forward_delay: None,
+            hold_first_forward: false,
             forward_exit_status: None,
         }
     }
@@ -86,6 +88,7 @@ pub struct FakeSshd {
     pub addr: SocketAddr,
     pub host_key: PublicKey,
     pub stats: Arc<SshdStats>,
+    held: CancellationToken,
     listener: JoinHandle<()>,
 }
 
@@ -96,6 +99,10 @@ impl Drop for FakeSshd {
 }
 
 impl FakeSshd {
+    pub fn release(&self) {
+        self.held.cancel();
+    }
+
     pub async fn start(inner_ca: &PublicKey, options: SshdOptions) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -118,6 +125,8 @@ impl FakeSshd {
         let stats = Arc::new(SshdStats::default());
         let accepting = Arc::clone(&stats);
         let ca = inner_ca.key_data().clone();
+        let held = CancellationToken::new();
+        let hold = held.clone();
         let listener = tokio::spawn(async move {
             while let Ok((tcp, _)) = listener.accept().await {
                 accepting.connections.fetch_add(1, Ordering::SeqCst);
@@ -126,9 +135,10 @@ impl FakeSshd {
                     stats: Arc::clone(&accepting),
                     ca: ca.clone(),
                     mode: options.login,
-                    open_delay: options.open_delay,
+                    hold_first_open: options.hold_first_open,
                     refuse_forwards: options.refuse_forwards,
-                    forward_delay: options.forward_delay,
+                    hold_first_forward: options.hold_first_forward,
+                    held: hold.clone(),
                     forward_exit_status: options.forward_exit_status,
                     channels: HashMap::new(),
                 };
@@ -146,6 +156,7 @@ impl FakeSshd {
             addr,
             host_key,
             stats,
+            held,
             listener,
         }
     }
@@ -170,9 +181,10 @@ struct Sshd {
     stats: Arc<SshdStats>,
     ca: KeyData,
     mode: LoginMode,
-    open_delay: Option<Duration>,
+    hold_first_open: bool,
     refuse_forwards: bool,
-    forward_delay: Option<Duration>,
+    hold_first_forward: bool,
+    held: CancellationToken,
     forward_exit_status: Option<u32>,
     channels: HashMap<ChannelId, Script>,
 }
@@ -184,6 +196,7 @@ async fn relay(
     server: server::Handle,
     id: ChannelId,
     exit_status: Option<u32>,
+    stats: Arc<SshdStats>,
 ) {
     let (mut tcp_read, mut tcp_write) = tcp.into_split();
     let upstream = async move {
@@ -204,7 +217,7 @@ async fn relay(
         }
     };
     let downstream = async {
-        let mut buffer = vec![0; 16 * 1024];
+        let mut buffer = vec![0; RELAY_READ];
         loop {
             match tcp_read.read(&mut buffer).await {
                 Ok(0) | Err(_) => break,
@@ -213,6 +226,7 @@ async fn relay(
                     if out.data_bytes(chunk).await.is_err() {
                         return;
                     }
+                    stats.written.fetch_add(read, Ordering::SeqCst);
                 }
             }
         }
@@ -231,6 +245,7 @@ struct Program {
     server: server::Handle,
     id: ChannelId,
     stats: Arc<SshdStats>,
+    held: CancellationToken,
 }
 
 impl Program {
@@ -366,7 +381,7 @@ impl Program {
                 self.finish(0).await;
             }
             (Some("late"), None) => {
-                tokio::time::sleep(Duration::from_millis(800)).await;
+                self.held.cancelled().await;
                 let _ = self.server.channel_success(self.id).await;
                 self.say("late\n").await;
                 self.finish(0).await;
@@ -402,6 +417,7 @@ impl Sshd {
             server: session.handle(),
             id: channel,
             stats: Arc::clone(&self.stats),
+            held: self.held.clone(),
         };
         let command = match command.as_str() {
             "env" => format!("echo [{}]", script.env.join(",")),
@@ -488,14 +504,14 @@ impl server::Handler for Sshd {
             },
         );
         let first = self.stats.opens.fetch_add(1, Ordering::SeqCst) == 0;
-        match self.open_delay.filter(|_| first) {
-            Some(delay) => {
-                tokio::spawn(async move {
-                    tokio::time::sleep(delay).await;
-                    reply.accept().await;
-                });
-            }
-            None => reply.accept().await,
+        if self.hold_first_open && first {
+            let held = self.held.clone();
+            tokio::spawn(async move {
+                held.cancelled().await;
+                reply.accept().await;
+            });
+        } else {
+            reply.accept().await;
         }
         Ok(())
     }
@@ -518,7 +534,7 @@ impl server::Handler for Sshd {
             .unwrap()
             .push((originator_address.to_owned(), originator_port));
         let first = self.stats.forward_opens.fetch_add(1, Ordering::SeqCst) == 0;
-        let delay = self.forward_delay.filter(|_| first);
+        let held = (self.hold_first_forward && first).then(|| self.held.clone());
         if self.refuse_forwards {
             reply
                 .reject(ChannelOpenFailure::AdministrativelyProhibited)
@@ -556,10 +572,11 @@ impl server::Handler for Sshd {
             session.handle(),
             id,
             self.forward_exit_status,
+            Arc::clone(&self.stats),
         );
         tokio::spawn(async move {
-            if let Some(delay) = delay {
-                tokio::time::sleep(delay).await;
+            if let Some(held) = held {
+                held.cancelled().await;
             }
             reply.accept().await;
             closed.run_until_cancelled(relaying).await

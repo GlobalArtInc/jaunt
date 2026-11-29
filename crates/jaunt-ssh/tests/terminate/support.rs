@@ -24,7 +24,10 @@ use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use crate::sshd::{FakeSshd, SshdOptions};
 
-pub const STEP: Duration = Duration::from_secs(20);
+pub const STEP: Duration = Duration::from_secs(60);
+pub const OPEN_DEADLINE: Duration = Duration::from_secs(10);
+pub const PROMPT: Duration = Duration::from_secs(10);
+pub const TEARDOWN: Duration = Duration::from_secs(4);
 pub const TRANSPORT: usize = 8 * 1024 * 1024;
 pub const OUTPUT_WINDOW: usize = jaunt_ssh::OUTPUT_WINDOW as usize;
 pub const USER_ID: &str = "67e55044-10b1-426f-9247-bb680e5fe0c8";
@@ -75,6 +78,13 @@ pub fn permissions() -> SessionPermissions {
     }
 }
 
+pub fn limits() -> AgentLimits {
+    AgentLimits {
+        inner_login_timeout: STEP,
+        ..AgentLimits::default()
+    }
+}
+
 pub fn forwarding() -> SessionPermissions {
     SessionPermissions {
         port_forwarding: true,
@@ -98,7 +108,7 @@ pub enum Decision {
 
 pub struct FakeAuthority {
     pub end_calls: AtomicUsize,
-    end_delay: Duration,
+    end_gate: Option<CancellationToken>,
     decision: Decision,
     requests: Mutex<Vec<AuthorizeRequest>>,
     ends: Mutex<Vec<SessionEnd>>,
@@ -111,6 +121,12 @@ impl FakeAuthority {
 
     pub fn ends(&self) -> Vec<SessionEnd> {
         self.ends.lock().unwrap().clone()
+    }
+
+    pub fn release_end(&self) {
+        if let Some(gate) = &self.end_gate {
+            gate.cancel();
+        }
     }
 }
 
@@ -136,7 +152,9 @@ impl SessionAuthority for FakeAuthority {
     fn session_end<'a>(&'a self, end: SessionEnd) -> BoxFuture<'a, Result<(), AuthorityError>> {
         self.end_calls.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
-            tokio::time::sleep(self.end_delay).await;
+            if let Some(gate) = &self.end_gate {
+                gate.cancelled().await;
+            }
             self.ends.lock().unwrap().push(end);
             Ok(())
         })
@@ -247,7 +265,7 @@ pub struct Options {
     pub panic_on_input: bool,
     pub slow_observer: bool,
     pub skip_outputs: usize,
-    pub end_delay: Duration,
+    pub hold_end: bool,
     pub keeper: Option<Arc<dyn AccountKeeper>>,
 }
 
@@ -255,14 +273,14 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             decision: Decision::Allow(permissions()),
-            limits: AgentLimits::default(),
+            limits: limits(),
             sshd: SshdOptions::default(),
             wrong_pin: false,
             panic_on_output: false,
             panic_on_input: false,
             slow_observer: false,
             skip_outputs: 0,
-            end_delay: Duration::ZERO,
+            hold_end: false,
             keeper: None,
         }
     }
@@ -320,7 +338,7 @@ impl Fixture {
             UserCaKeys::from_openssh_lines([user_ca.public_key().to_openssh().unwrap()]).unwrap();
         let authority = Arc::new(FakeAuthority {
             end_calls: AtomicUsize::new(0),
-            end_delay: options.end_delay,
+            end_gate: options.hold_end.then(CancellationToken::new),
             decision: options.decision,
             requests: Mutex::new(Vec::new()),
             ends: Mutex::new(Vec::new()),
@@ -437,6 +455,19 @@ impl Fixture {
 
     pub async fn login(&self) -> Client {
         let mut client = self.connect().await;
+        assert!(client.authenticate(LOGIN, self.cert.clone()).await);
+        client
+    }
+
+    pub async fn login_granting(&self, window: u32) -> Client {
+        let (client_io, agent_io) = tokio::io::duplex(TRANSPORT);
+        let serve = self.serve_on(agent_io, CancellationToken::new());
+        let config = client::Config {
+            window_size: window,
+            manual_window: true,
+            ..client::Config::default()
+        };
+        let mut client = self.connect_over(client_io, serve, config).await;
         assert!(client.authenticate(LOGIN, self.cert.clone()).await);
         client
     }

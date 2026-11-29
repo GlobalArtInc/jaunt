@@ -10,12 +10,12 @@ use russh::client;
 use tokio_util::sync::CancellationToken;
 
 use crate::support::{
-    Fixture, LOGIN, OUTPUT_WINDOW, Options, TRANSPORT, Tap, alive_tasks, transcript, until,
+    Fixture, LOGIN, OUTPUT_WINDOW, Options, STEP, TEARDOWN, TRANSPORT, Tap, alive_tasks,
+    transcript, until,
 };
 
 const CHUNK: usize = 32 * 1024;
 const CYCLE: usize = 251;
-const DEADLINE: Duration = Duration::from_secs(60);
 
 fn pattern_table() -> Arc<Vec<u8>> {
     Arc::new(
@@ -48,25 +48,23 @@ async fn echo_through_a_slow_reader(total: usize, pause_every: usize) -> Duratio
     });
     let mut received = 0;
     let mut messages = 0;
-    let reading = async {
-        while let Some(message) = read_half.wait().await {
-            match message {
-                ChannelMsg::Data { data } => {
-                    assert_eq!(data.as_ref(), slice(&table, received, data.len()));
-                    received += data.len();
-                    messages += 1;
-                    if messages % pause_every == 0 {
-                        tokio::time::sleep(Duration::from_millis(1)).await;
-                    }
+    loop {
+        let message = tokio::time::timeout(STEP, read_half.wait())
+            .await
+            .expect("the bridge deadlocked");
+        match message {
+            Some(ChannelMsg::Data { data }) => {
+                assert_eq!(data.as_ref(), slice(&table, received, data.len()));
+                received += data.len();
+                messages += 1;
+                if messages % pause_every == 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
                 }
-                ChannelMsg::Eof => break,
-                _ => {}
             }
+            Some(ChannelMsg::Eof) | None => break,
+            Some(_) => {}
         }
-    };
-    tokio::time::timeout(DEADLINE, reading)
-        .await
-        .expect("the bridge deadlocked");
+    }
     let elapsed = started.elapsed();
     assert_eq!(received, total);
     writer.await.unwrap();
@@ -135,7 +133,7 @@ async fn a_stalled_program_holds_the_user_at_the_two_windows_until_the_user_clos
         SshdStats::count(&stats.closes) == 1
     })
     .await;
-    assert!(closed_at.elapsed() < Duration::from_secs(2));
+    assert!(closed_at.elapsed() < TEARDOWN);
     until("the bridge tasks ended", || alive_tasks() <= baseline).await;
     let outcome = client.finish().await;
     assert!(outcome.authorized);

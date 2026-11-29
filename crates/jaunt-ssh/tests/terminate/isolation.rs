@@ -6,25 +6,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::sshd::SshdStats;
 use crate::support::{
-    Client, Event, Fixture, LOGIN, OUTPUT_WINDOW, Options, STEP, TRANSPORT, TestClient, read_until,
-    reply, transcript, until,
+    Event, Fixture, OUTPUT_WINDOW, Options, PROMPT, STEP, TestClient, read_until, reply,
+    transcript, until,
 };
 
-const PROMPT: Duration = Duration::from_secs(2);
 const MIB: usize = 1024 * 1024;
-
-async fn granting_client(fixture: &Fixture, window: u32) -> Client {
-    let (client_io, agent_io) = tokio::io::duplex(TRANSPORT);
-    let serve = fixture.serve_on(agent_io, CancellationToken::new());
-    let config = client::Config {
-        window_size: window,
-        manual_window: true,
-        ..client::Config::default()
-    };
-    let mut client = fixture.connect_over(client_io, serve, config).await;
-    assert!(client.authenticate(LOGIN, fixture.cert.clone()).await);
-    client
-}
 
 #[derive(Debug, Default)]
 struct Drained {
@@ -115,7 +101,7 @@ async fn pipelined_requests_get_their_replies_in_order_and_the_command_runs() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_second_channel_gets_a_terminal_promptly_while_the_first_floods_a_slow_reader() {
     let fixture = Fixture::new(Options::default()).await;
-    let client = granting_client(&fixture, 64 * 1024).await;
+    let client = fixture.login_granting(64 * 1024).await;
     let mut flooding = client.exec("flood 64").await;
     let stats = &fixture.sshd.stats;
     let stop = CancellationToken::new();
@@ -158,7 +144,7 @@ async fn a_second_channel_gets_a_terminal_promptly_while_the_first_floods_a_slow
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_channel_without_any_window_neither_blocks_another_nor_loses_its_output() {
     let fixture = Fixture::new(Options::default()).await;
-    let client = granting_client(&fixture, 4 * 1024).await;
+    let client = fixture.login_granting(4 * 1024).await;
     let mut stuck = client.exec("floodsmall 8").await;
     let stats = &fixture.sshd.stats;
     until(
@@ -186,7 +172,7 @@ async fn a_channel_without_any_window_neither_blocks_another_nor_loses_its_outpu
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_exit_status_counts_when_the_user_leaves_before_reading_the_output() {
     let fixture = Fixture::new(Options::default()).await;
-    let client = granting_client(&fixture, 4 * 1024).await;
+    let client = fixture.login_granting(4 * 1024).await;
     let spilled = client.exec("spill 512 7").await;
     let number = spilled.id().number();
     let stats = &fixture.sshd.stats;
@@ -229,7 +215,7 @@ async fn the_exit_status_counts_when_the_user_leaves_before_reading_the_output()
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sshd_writes_at_most_the_output_window_while_the_user_grants_nothing() {
     let fixture = Fixture::new(Options::default()).await;
-    let client = granting_client(&fixture, 0).await;
+    let client = fixture.login_granting(0).await;
     let _stuck = client.exec("flood 8").await;
     let stats = &fixture.sshd.stats;
     until("sshd filled the agent window", || {

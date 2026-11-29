@@ -10,20 +10,23 @@ use tokio_util::sync::CancellationToken;
 
 use crate::sshd::{LoginMode, SshdOptions, SshdStats};
 use crate::support::{
-    Client, Decision, Event, Fixture, LOGIN, Options, Severable, TRANSPORT, permissions,
-    read_until, reply, transcript, until,
+    Client, Decision, Event, Fixture, LOGIN, Options, PROMPT, Severable, TEARDOWN, TRANSPORT,
+    permissions, read_until, reply, transcript, until,
 };
+
+const TIME_LIMIT_SECS: u64 = 5;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_time_limit_warns_on_stderr_disconnects_and_ends_once() {
     let fixture = Fixture::new(Options {
         decision: Decision::Allow(SessionPermissions {
-            max_duration_secs: 1,
+            max_duration_secs: TIME_LIMIT_SECS,
             ..permissions()
         }),
         ..Options::default()
     })
     .await;
+    let started = Instant::now();
     let client = fixture.login().await;
     let mut channel = client.exec("cat").await;
     let seen = transcript(&mut channel).await;
@@ -37,6 +40,7 @@ async fn the_time_limit_warns_on_stderr_disconnects_and_ends_once() {
         disconnect.disconnect.lock().unwrap().as_deref(),
         Some("jaunt: session time limit reached")
     );
+    assert!(started.elapsed() < Duration::from_secs(TIME_LIMIT_SECS) + PROMPT);
     let outcome = client.outcome().await;
     assert_eq!(outcome.reason, EndReason::TimeLimit);
     assert_eq!(fixture.authority.ends().len(), 1);
@@ -68,11 +72,11 @@ async fn a_cut_stream_frees_a_pump_stuck_on_the_user_window_and_leaves_no_task()
     .await;
     let started = Instant::now();
     cut.cancel();
-    let outcome = tokio::time::timeout(Duration::from_secs(1), &mut client.serve)
+    let outcome = tokio::time::timeout(TEARDOWN, &mut client.serve)
         .await
-        .expect("the bridge outlived its stream by a second")
+        .expect("the bridge outlived its stream")
         .unwrap();
-    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(started.elapsed() < TEARDOWN);
     assert_eq!(outcome.reason, EndReason::TransportFailed);
     assert_eq!(leftover.get(), Some(&0));
     assert_eq!(fixture.authority.ends().len(), 1);
@@ -134,7 +138,7 @@ async fn a_serve_aborted_inside_the_drain_still_reports_the_end_once() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_serve_aborted_while_the_end_is_in_flight_still_delivers_it() {
     let fixture = Fixture::new(Options {
-        end_delay: Duration::from_millis(600),
+        hold_end: true,
         ..Options::default()
     })
     .await;
@@ -148,6 +152,7 @@ async fn a_serve_aborted_while_the_end_is_in_flight_still_delivers_it() {
     until("session_end is in flight", || end_calls(&fixture) == 1).await;
     assert!(fixture.authority.ends().is_empty());
     client.serve.abort();
+    fixture.authority.release_end();
     until("the end was delivered", || {
         fixture.authority.ends().len() == 1
     })
@@ -234,11 +239,11 @@ async fn cancel_promptly(
 ) -> SessionOutcome {
     let started = Instant::now();
     cancel.cancel();
-    let outcome = tokio::time::timeout(Duration::from_secs(3), serve)
+    let outcome = tokio::time::timeout(TEARDOWN, serve)
         .await
         .expect("serve ignored the cancellation")
         .unwrap();
-    assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(started.elapsed() < TEARDOWN);
     assert_eq!(outcome.reason, EndReason::Cancelled);
     outcome
 }

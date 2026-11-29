@@ -6,13 +6,13 @@ use jaunt_ssh::{
     AgentLimits, ChannelExit, ChannelProgram, ChannelStart, EndReason, OutputStream, Terminal,
     TerminalSize,
 };
-use russh::{Sig, client};
+use russh::{Channel, Sig, client};
 use tokio_util::sync::CancellationToken;
 
 use crate::sshd::{SshdOptions, SshdStats};
 use crate::support::{
-    Decision, Event, Fixture, LOGIN, OUTPUT_WINDOW, Options, SESSION_ID, STEP, TRANSPORT,
-    permissions, read_until, reply, transcript, until,
+    Client, Decision, Event, Fixture, LOGIN, OPEN_DEADLINE, OUTPUT_WINDOW, Options, PROMPT,
+    SESSION_ID, STEP, TRANSPORT, limits, permissions, read_until, reply, transcript, until,
 };
 
 #[tokio::test(flavor = "multi_thread")]
@@ -148,7 +148,7 @@ async fn only_a_bounded_number_of_locale_variables_reach_sshd() {
     let fixture = Fixture::new(Options {
         limits: AgentLimits {
             max_env: 2,
-            ..AgentLimits::default()
+            ..limits()
         },
         ..Options::default()
     })
@@ -299,7 +299,7 @@ async fn session_channels_are_limited_but_finished_ones_free_their_slot() {
     let fixture = Fixture::new(Options {
         limits: AgentLimits {
             max_sessions: 2,
-            ..AgentLimits::default()
+            ..limits()
         },
         ..Options::default()
     })
@@ -379,16 +379,22 @@ async fn sshd_extended_data_other_than_stderr_is_dropped_but_its_window_comes_ba
     assert_eq!(outcome.bytes_out, 3);
 }
 
+async fn open_within_step(client: &Client) -> Result<Channel<client::Msg>, russh::Error> {
+    tokio::time::timeout(STEP, client.handle.channel_open_session())
+        .await
+        .expect("the open outlived its deadline")
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_late_inner_channel_holds_its_slot_until_it_is_closed() {
     let fixture = Fixture::new(Options {
         limits: AgentLimits {
             max_sessions: 1,
-            inner_login_timeout: Duration::from_millis(500),
+            inner_login_timeout: OPEN_DEADLINE,
             ..AgentLimits::default()
         },
         sshd: SshdOptions {
-            open_delay: Some(Duration::from_millis(1000)),
+            hold_first_open: true,
             ..SshdOptions::default()
         },
         ..Options::default()
@@ -396,18 +402,19 @@ async fn a_late_inner_channel_holds_its_slot_until_it_is_closed() {
     .await;
     let client = fixture.login().await;
     let started = Instant::now();
-    assert!(client.handle.channel_open_session().await.is_err());
-    assert!(started.elapsed() < Duration::from_secs(2));
-    assert!(client.handle.channel_open_session().await.is_err());
+    assert!(open_within_step(&client).await.is_err());
+    assert!(started.elapsed() < 2 * OPEN_DEADLINE);
+    assert!(open_within_step(&client).await.is_err());
     let stats = &fixture.sshd.stats;
     assert_eq!(SshdStats::count(&stats.opens), 1);
+    fixture.sshd.release();
     until("sshd closed the late channel", || {
         SshdStats::count(&stats.closes) == 1
     })
     .await;
     let deadline = Instant::now() + STEP;
     let mut next = loop {
-        if let Ok(channel) = client.handle.channel_open_session().await {
+        if let Ok(channel) = open_within_step(&client).await {
             break channel;
         }
         assert!(Instant::now() < deadline, "the slot was never released");
@@ -424,7 +431,7 @@ async fn a_late_inner_channel_holds_its_slot_until_it_is_closed() {
 async fn a_second_channel_opens_while_the_first_streams() {
     let fixture = Fixture::new(Options::default()).await;
     let client = fixture.login().await;
-    let (mut streaming, _input) = client.exec("flood 64").await.split();
+    let (mut streaming, _input) = client.exec("flood 1024").await.split();
     let reader = tokio::spawn(async move { while streaming.wait().await.is_some() {} });
     let stats = &fixture.sshd.stats;
     until("the first channel streams", || {
@@ -433,7 +440,8 @@ async fn a_second_channel_opens_while_the_first_streams() {
     .await;
     let started = Instant::now();
     let _second = client.open().await;
-    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(started.elapsed() < PROMPT);
+    assert_eq!(SshdStats::count(&stats.finished), 0);
     assert_eq!(SshdStats::count(&stats.opens), 2);
     reader.abort();
     client.finish().await;
@@ -443,8 +451,8 @@ async fn a_second_channel_opens_while_the_first_streams() {
 async fn a_reply_timeout_closes_the_channel_on_both_sides() {
     let fixture = Fixture::new(Options {
         limits: AgentLimits {
-            reply_timeout: Duration::from_millis(300),
-            ..AgentLimits::default()
+            reply_timeout: Duration::from_secs(3),
+            ..limits()
         },
         ..Options::default()
     })
@@ -461,7 +469,7 @@ async fn a_reply_timeout_closes_the_channel_on_both_sides() {
     let started = Instant::now();
     late.exec(true, "late").await.unwrap();
     assert!(!reply(&mut late).await);
-    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(started.elapsed() < PROMPT);
     let typed = late.data(&b"typed after the failure"[..]).await;
     let seen = transcript(&mut late).await;
     assert!(
@@ -472,6 +480,7 @@ async fn a_reply_timeout_closes_the_channel_on_both_sides() {
         SshdStats::count(&fixture.sshd.stats.closes) == 2
     })
     .await;
+    fixture.sshd.release();
     let mut alive = client.exec("echo alive").await;
     assert_eq!(transcript(&mut alive).await.stdout, b"alive\n");
     client.finish().await;
@@ -513,7 +522,7 @@ async fn a_burst_of_requests_on_an_idle_channel_next_to_a_stuck_one_is_answered_
     let started = Instant::now();
     idle.exec(true, "echo again").await.unwrap();
     reply(&mut idle).await;
-    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(started.elapsed() < PROMPT);
     client.finish().await;
     assert_eq!(fixture.authority.ends().len(), 1);
 }
@@ -542,7 +551,7 @@ async fn a_hung_inner_open_gives_its_slot_back_after_twice_the_open_deadline() {
             ..AgentLimits::default()
         },
         sshd: SshdOptions {
-            open_delay: Some(Duration::from_secs(24 * 3600)),
+            hold_first_open: true,
             ..SshdOptions::default()
         },
         ..Options::default()
@@ -551,9 +560,9 @@ async fn a_hung_inner_open_gives_its_slot_back_after_twice_the_open_deadline() {
     let client = fixture.login().await;
     tokio::time::pause();
     let started = tokio::time::Instant::now();
-    assert!(client.handle.channel_open_session().await.is_err());
+    assert!(open_within_step(&client).await.is_err());
     tokio::time::sleep_until(started + Duration::from_millis(29_900)).await;
-    assert!(client.handle.channel_open_session().await.is_err());
+    assert!(open_within_step(&client).await.is_err());
     tokio::time::sleep_until(started + Duration::from_millis(30_100)).await;
     tokio::time::resume();
     let mut next = client.exec("echo again").await;

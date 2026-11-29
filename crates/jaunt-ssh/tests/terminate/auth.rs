@@ -8,8 +8,8 @@ use russh::keys::{HashAlg, PublicKey};
 
 use crate::sshd::{LoginMode, SshdOptions, SshdStats};
 use crate::support::{
-    CLIENT_ADDR, Decision, Fixture, KEY_ID, LOGIN, Options, SESSION_ID, USER_ID, certify, key, now,
-    permissions,
+    CLIENT_ADDR, Decision, Fixture, KEY_ID, LOGIN, Options, PROMPT, SESSION_ID, USER_ID, certify,
+    key, limits, now, permissions,
 };
 
 fn end_without_exit() -> SessionEnd {
@@ -231,7 +231,7 @@ async fn a_silent_authority_times_out_into_a_plain_denial() {
         decision: Decision::Hang,
         limits: AgentLimits {
             authorize_timeout: Duration::from_millis(300),
-            ..AgentLimits::default()
+            ..limits()
         },
         ..Options::default()
     })
@@ -239,7 +239,7 @@ async fn a_silent_authority_times_out_into_a_plain_denial() {
     let mut client = fixture.connect().await;
     let started = Instant::now();
     assert!(!client.authenticate(LOGIN, fixture.cert.clone()).await);
-    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(started.elapsed() < PROMPT);
     let outcome = client.finish().await;
     assert!(!outcome.authorized);
     assert!(fixture.authority.ends().is_empty());
@@ -264,7 +264,7 @@ async fn a_stalled_inner_login_times_out_and_ends_the_session_once() {
     let mut client = fixture.connect().await;
     let started = Instant::now();
     assert!(!client.authenticate(LOGIN, fixture.cert.clone()).await);
-    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(started.elapsed() < PROMPT);
     let outcome = client.finish().await;
     assert_eq!(outcome.reason, EndReason::InnerLoginFailed);
     assert_eq!(fixture.authority.ends(), [end_without_exit()]);

@@ -15,7 +15,7 @@ use crate::host::read_pinned_host_key;
 use crate::inner_ca::{InnerCa, InnerCertRequest};
 
 const CLIENT_ID: &str = "SSH-2.0-Jaunt-agent";
-const CHANNEL_BUFFER: usize = 32;
+pub(crate) const CHANNEL_BUFFER: usize = 32;
 const MAX_PACKET: u32 = 32 * 1024;
 const HOST_KEY_ALGORITHMS: &[Algorithm] = &[Algorithm::Ed25519];
 pub const OUTPUT_WINDOW: u32 = 1024 * 1024;

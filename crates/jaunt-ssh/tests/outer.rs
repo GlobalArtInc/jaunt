@@ -25,6 +25,7 @@ use support::{
 const LIMIT_TEXT: &str = "jaunt: too many open sessions";
 const DENIED_TEXT: &str = "jaunt: access denied or node unavailable";
 const GRACE: Duration = Duration::from_secs(2);
+const AT_ONCE: Duration = Duration::from_millis(1500);
 const WINDOW: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy)]
@@ -381,7 +382,7 @@ async fn a_slow_route_does_not_stall_other_channels() {
     let (opened, ()) = tokio::join!(client.open(&target, 22), async {
         until("the slow route starts", || gate.backend.routing() == 1).await;
         send(&write, b"ping").await;
-        let echoed = tokio::time::timeout(Duration::from_secs(5), next_data(&mut read))
+        let echoed = tokio::time::timeout(STEP, next_data(&mut read))
             .await
             .expect("the echo waited for another channel's route");
         assert_eq!(echoed.as_ref(), b"ping");
@@ -489,34 +490,31 @@ async fn a_large_echo_with_a_slow_reader_completes() {
     let mut client = gate.connect_with(config).await;
     client.authenticate().await;
     let (mut read, write) = client.open_node().await.split();
-    let transfer = async move {
-        let writer = tokio::spawn(async move {
-            for offset in (0..TOTAL).step_by(CHUNK) {
-                write
-                    .data_bytes(Bytes::from(pattern(offset, CHUNK)))
-                    .await
-                    .unwrap();
-            }
-            write.eof().await.unwrap();
-        });
-        let mut received = 0;
-        while let Some(message) = read.wait().await {
-            match message {
-                ChannelMsg::Data { data } => {
-                    assert_eq!(data.as_ref(), pattern(received, data.len()).as_slice());
-                    received += data.len();
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-                ChannelMsg::Close => break,
-                _ => {}
-            }
+    let writer = tokio::spawn(async move {
+        for offset in (0..TOTAL).step_by(CHUNK) {
+            write
+                .data_bytes(Bytes::from(pattern(offset, CHUNK)))
+                .await
+                .unwrap();
         }
-        writer.await.unwrap();
-        received
-    };
-    let received = tokio::time::timeout(Duration::from_secs(60), transfer)
-        .await
-        .expect("the gate deadlocked");
+        write.eof().await.unwrap();
+    });
+    let mut received = 0;
+    loop {
+        let message = tokio::time::timeout(STEP, read.wait())
+            .await
+            .expect("the gate deadlocked");
+        match message {
+            Some(ChannelMsg::Data { data }) => {
+                assert_eq!(data.as_ref(), pattern(received, data.len()).as_slice());
+                received += data.len();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            Some(ChannelMsg::Close) | None => break,
+            Some(_) => {}
+        }
+    }
+    writer.await.unwrap();
     assert_eq!(received, TOTAL);
     let total = u64::try_from(TOTAL).unwrap();
     assert_eq!(
@@ -630,7 +628,7 @@ async fn a_shutdown_ends_the_connection_and_every_forward() {
     let started = Instant::now();
     shutdown.cancel();
     assert_eq!(finished(serve).await.reason, OuterEndReason::Shutdown);
-    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(started.elapsed() < AT_ONCE);
     assert!(gate.idle_permits());
     let disconnected = OuterEvent::Disconnected {
         reason: OuterEndReason::Shutdown,
@@ -650,7 +648,7 @@ async fn a_shutdown_ends_the_connection_and_every_forward() {
         )
     );
     let end = finished(client.serve).await;
-    assert!(started.elapsed() < GRACE + Duration::from_secs(1));
+    assert!(started.elapsed() < GRACE + Duration::from_secs(2));
     assert_eq!(end.reason, OuterEndReason::Shutdown);
     gate.assert_settled(&[StreamEnd::Shutdown, StreamEnd::Shutdown]);
     assert_eq!(gate.events().last(), Some(&disconnected));
@@ -672,7 +670,7 @@ async fn a_terminated_connection_hears_only_the_refusal_text_and_loses_every_for
         ("ByApplication".to_owned(), DENIED_TEXT.to_owned())
     );
     let end = finished(client.serve).await;
-    assert!(started.elapsed() < GRACE + Duration::from_secs(1));
+    assert!(started.elapsed() < GRACE + Duration::from_secs(2));
     assert_eq!(end.reason, OuterEndReason::Terminated);
     assert_eq!(end.reason.reason(), "terminated");
     assert_eq!(

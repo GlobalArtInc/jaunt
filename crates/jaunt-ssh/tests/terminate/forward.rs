@@ -10,10 +10,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
-use crate::sshd::{SshdOptions, SshdStats};
+use crate::sshd::{RELAY_READ, SshdOptions, SshdStats};
 use crate::support::{
-    CLIENT_ADDR, Client, Decision, Event, Fixture, Options, STEP, alive_tasks, forwarding,
-    read_until, transcript, until,
+    CLIENT_ADDR, Client, Decision, Event, Fixture, OPEN_DEADLINE, OUTPUT_WINDOW, Options, STEP,
+    alive_tasks, forwarding, limits, read_until, transcript, until,
 };
 
 const NOT_PERMITTED: &str = "jaunt: port forwarding is not allowed by your roles";
@@ -270,7 +270,7 @@ fn with_one_forward(sshd: SshdOptions) -> Options {
         sshd,
         limits: AgentLimits {
             max_forwards: 1,
-            ..AgentLimits::default()
+            ..limits()
         },
         ..with_forwarding()
     }
@@ -309,7 +309,7 @@ async fn forwards_are_limited_and_a_closed_one_frees_its_slot() {
     let fixture = Fixture::new(Options {
         limits: AgentLimits {
             max_forwards: 2,
-            ..AgentLimits::default()
+            ..limits()
         },
         ..with_forwarding()
     })
@@ -362,19 +362,22 @@ async fn a_forward_open_past_its_deadline_is_closed_late_and_frees_its_slot() {
     let fixture = Fixture::new(Options {
         limits: AgentLimits {
             max_forwards: 1,
-            inner_login_timeout: Duration::from_secs(2),
+            inner_login_timeout: OPEN_DEADLINE,
             ..AgentLimits::default()
         },
         sshd: SshdOptions {
-            forward_delay: Some(Duration::from_secs(3)),
+            hold_first_forward: true,
             ..SshdOptions::default()
         },
         ..with_forwarding()
     })
     .await;
     let client = fixture.login().await;
+    let started = Instant::now();
     assert!(forward(&client, "localhost", service.port()).await.is_err());
+    assert!(started.elapsed() < 2 * OPEN_DEADLINE);
     assert_eq!(refusals(&client, 1).await.1, [2]);
+    fixture.sshd.release();
     let stats = Arc::clone(&fixture.sshd.stats);
     until("the late inner channel was closed", || {
         SshdStats::count(&stats.closes) == 1
@@ -399,17 +402,12 @@ async fn a_forward_carries_no_exit_status_and_credits_extended_data() {
     .await;
     let client = fixture.login().await;
     let mut channel = forward(&client, "localhost", service.port()).await.unwrap();
-    let flooding = async {
-        for _ in 0..128 {
-            channel
-                .extended_data(1, &vec![3u8; 32 * 1024][..])
-                .await
-                .unwrap();
-        }
-    };
-    tokio::time::timeout(STEP, flooding)
-        .await
-        .expect("the window of extended data never came back");
+    for _ in 0..128 {
+        tokio::time::timeout(STEP, channel.extended_data(1, &vec![3u8; 32 * 1024][..]))
+            .await
+            .expect("the window of extended data never came back")
+            .unwrap();
+    }
     channel.data(&b"after"[..]).await.unwrap();
     channel.eof().await.unwrap();
     let seen = transcript(&mut channel).await;
@@ -422,12 +420,13 @@ async fn a_forward_carries_no_exit_status_and_credits_extended_data() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_reader_frozen_for_seconds_loses_nothing() {
+async fn a_reader_frozen_until_sshd_is_held_back_loses_nothing() {
     const TOTAL: usize = 8 * 1024 * 1024;
     let service = Service::start(Behaviour::Echo).await;
     let fixture = Fixture::new(with_forwarding()).await;
-    let client = fixture.login().await;
+    let client = fixture.login_granting(32 * 1024).await;
     let channel = forward(&client, "localhost", service.port()).await.unwrap();
+    let id = channel.id();
     let (mut read_half, write_half) = channel.split();
     let writer = tokio::spawn(async move {
         for _ in 0..TOTAL / (32 * 1024) {
@@ -439,20 +438,29 @@ async fn a_reader_frozen_for_seconds_loses_nothing() {
         write_half.eof().await.unwrap();
         write_half
     });
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    let stats = Arc::clone(&fixture.sshd.stats);
+    until(
+        "sshd used up the output window of the frozen reader",
+        || SshdStats::count(&stats.written) + RELAY_READ > OUTPUT_WINDOW,
+    )
+    .await;
     let mut received = 0;
-    let reading = async {
-        while let Some(message) = read_half.wait().await {
-            match message {
-                ChannelMsg::Data { data } => received += data.len(),
-                ChannelMsg::Eof => break,
-                _ => {}
+    loop {
+        let message = tokio::time::timeout(STEP, read_half.wait())
+            .await
+            .expect("the resumed reader stopped receiving");
+        match message {
+            Some(ChannelMsg::Data { data }) => {
+                received += data.len();
+                client
+                    .handle
+                    .grant_window(id, u32::try_from(data.len()).unwrap())
+                    .unwrap();
             }
+            Some(ChannelMsg::Eof) | None => break,
+            Some(_) => {}
         }
-    };
-    tokio::time::timeout(STEP, reading)
-        .await
-        .expect("the frozen reader never got the rest");
+    }
     assert_eq!(received, TOTAL);
     writer.await.unwrap();
     client.finish().await;
@@ -521,26 +529,24 @@ async fn a_16_mib_echo_through_a_forward_survives_a_slow_reader() {
         write_half
     });
     let mut received = 0;
-    let reading = async {
-        while let Some(message) = read_half.wait().await {
-            match message {
-                ChannelMsg::Data { data } => {
-                    assert!(
-                        data.iter()
-                            .enumerate()
-                            .all(|(index, byte)| *byte == pattern(received + index))
-                    );
-                    received += data.len();
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-                ChannelMsg::Eof => break,
-                _ => {}
+    loop {
+        let message = tokio::time::timeout(STEP, read_half.wait())
+            .await
+            .expect("the forward deadlocked");
+        match message {
+            Some(ChannelMsg::Data { data }) => {
+                assert!(
+                    data.iter()
+                        .enumerate()
+                        .all(|(index, byte)| *byte == pattern(received + index))
+                );
+                received += data.len();
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
+            Some(ChannelMsg::Eof) | None => break,
+            Some(_) => {}
         }
-    };
-    tokio::time::timeout(Duration::from_secs(60), reading)
-        .await
-        .expect("the forward deadlocked");
+    }
     eprintln!("16 MiB echo through a forward: {:?}", started.elapsed());
     assert_eq!(received, TOTAL);
     writer.await.unwrap();

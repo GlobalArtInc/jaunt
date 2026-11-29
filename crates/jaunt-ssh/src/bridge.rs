@@ -3,6 +3,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -16,7 +17,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::inner::{InnerClient, OUTPUT_WINDOW};
+use crate::inner::{CHANNEL_BUFFER, InnerClient, OUTPUT_WINDOW};
 use crate::intake::{ChannelGrant, ChannelIntake, IntakeError, IntakeEvent, IntakeReader};
 use crate::observer::{
     ChannelExit, ChannelProgram, ChannelStart, ObserverCell, OutputStream, Terminal, TerminalSize,
@@ -804,6 +805,7 @@ impl OutputDrain {
     async fn run(mut self) -> DrainEnd {
         let failure = loop {
             let Some(message) = self.cancel.run_until_cancelled(self.inner.wait()).await else {
+                self.keep_queued_exit();
                 break None;
             };
             match self.take(message) {
@@ -904,6 +906,47 @@ impl OutputDrain {
         self.exit = exit;
         true
     }
+
+    fn keep_queued_exit(&mut self) {
+        if self.kind == ChannelKind::Forward || self.exit != ChannelExit::Unknown {
+            return;
+        }
+        let inner = &mut self.inner;
+        let Some(exit) = queued_exit(|| poll_queued(inner), CHANNEL_BUFFER) else {
+            return;
+        };
+        let status = match &exit {
+            ChannelExit::Status(status) => i32::try_from(*status).ok(),
+            ChannelExit::Signal(_) | ChannelExit::Unknown => None,
+        };
+        if self.first_exit(exit) {
+            self.traffic.record_exit(status);
+        }
+    }
+}
+
+fn poll_queued(inner: &mut ChannelReadHalf) -> Poll<Option<ChannelMsg>> {
+    let mut context = Context::from_waker(Waker::noop());
+    std::pin::pin!(tokio::task::coop::unconstrained(inner.wait())).poll(&mut context)
+}
+
+fn queued_exit(
+    mut next: impl FnMut() -> Poll<Option<ChannelMsg>>,
+    limit: usize,
+) -> Option<ChannelExit> {
+    for _ in 0..limit {
+        match next() {
+            Poll::Ready(Some(ChannelMsg::ExitStatus { exit_status })) => {
+                return Some(ChannelExit::Status(exit_status));
+            }
+            Poll::Ready(Some(ChannelMsg::ExitSignal { signal_name, .. })) => {
+                return Some(ChannelExit::Signal(signal_text(&signal_name)));
+            }
+            Poll::Ready(Some(ChannelMsg::Close) | None) | Poll::Pending => return None,
+            Poll::Ready(Some(_)) => {}
+        }
+    }
+    None
 }
 
 struct OutputPump {
