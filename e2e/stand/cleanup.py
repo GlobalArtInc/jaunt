@@ -1,5 +1,5 @@
 from . import engine
-from .layout import ALL_ROLES, DATA_VOLUME, NETWORK, container
+from .layout import ALL_ROLES, DATA_VOLUME, NETWORK, PROJECT, container
 
 
 def names(*args):
@@ -20,6 +20,11 @@ def remove_everything():
         removed = engine.engine("rm", "-f", name)
         if not removed.ok:
             problems.append("removing container {}: {}".format(name, removed.text()))
+    k3s = PROJECT + "-kube-k3s"
+    if k3s in existing:
+        removed = engine.engine("rm", "--force", "--volumes", k3s)
+        if not removed.ok:
+            problems.append("removing container {}: {}".format(k3s, removed.text()))
     if NETWORK in names("network", "ls", "--format", "{{.Name}}"):
         removed = engine.engine("network", "rm", NETWORK)
         if not removed.ok:

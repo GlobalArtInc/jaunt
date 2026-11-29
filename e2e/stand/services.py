@@ -184,7 +184,7 @@ def copy_out(remote, local):
 
 
 def events_since(stand, marker, prefix, where=None, **fields):
-    found = audit.of_type(audit.after(stand.audit_events(), marker), prefix)
+    found = audit.of_type(audit.after(stand.audit_events(type=prefix), marker), prefix)
     matching = [event for event in found if all(event["fields"].get(key) == value for key, value in fields.items())]
     return [event for event in matching if where is None or where(event)]
 
@@ -220,7 +220,7 @@ def drop_policy(stand, name):
 
 def wait_policy_reload(stand, marker, timeout=30):
     def applied():
-        reloads = audit.of_type(audit.after(stand.audit_events(), marker), "policy.reload")
+        reloads = audit.of_type(audit.after(stand.audit_events(type="policy.reload"), marker), "policy.reload")
         if any(event["fields"].get("applied") is False for event in reloads):
             raise StepFailed("a policy reload was refused: {}".format([event["fields"] for event in reloads]))
         return any(event["fields"].get("applied") is True for event in reloads)

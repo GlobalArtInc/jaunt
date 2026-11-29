@@ -8,6 +8,7 @@ Every scenario asserts what a user can see and what the audit trail records.
     just e2e debian:13       # one image
     just e2e-rotation        # the CA rotation scenarios on debian:13, about 15 minutes
     just e2e-systemd         # account creation on a node with systemd as PID 1, debian:13 and rockylinux:9
+    just e2e-kube            # the Kubernetes scenarios against a k3s stand on debian:13, 5 to 6 minutes (more when images or binaries are cold)
     just e2e-down            # remove the containers, the network and the volume of an aborted run
 
 `CONTAINER_ENGINE` selects the engine (`podman` by default, `docker` on CI). `E2E_PROJECT` (default `jaunt-e2e`) is the
@@ -15,7 +16,13 @@ prefix of every container, network, volume and image tag of a run and of the run
 or a local run next to CI) do not touch each other; `just e2e-down` takes the same variable. The published ports of
 `just e2e-web` (18443, 18444) are fixed, so run only one browser run at a time. `E2E_TRANSFER_MIB` sets the size of the
 files moved by scp and rsync (256 by default). `python3 e2e/run.py --help` lists `--keep`, `--only`, `--list`,
-`--skip-build`, `--web`, `--rotation` and `--systemd`.
+`--skip-build`, `--web`, `--rotation`, `--systemd` and `--kube`.
+
+`E2E_PODMAN_CONNECTION` names a podman connection (`podman system connection list`) that the whole run uses; it sets
+`CONTAINER_CONNECTION` for the run and everything it starts. Unset, the default connection is used, as before. The
+Kubernetes run needs it on a Mac, where the default connection is rootless and k3s needs a rootful engine that shares the
+containers' network: `E2E_PODMAN_CONNECTION=podman-machine-default-root just e2e-kube`. Docker on a Linux runner is rootful and
+needs nothing.
 
 ## How it works
 
@@ -133,6 +140,112 @@ holds `127.0.0.1:8080`, and that `service.approved` does carry the approved addr
 (`PREREQUISITES` in `scenarios/__init__.py`).
 
 The scenario does not restart the agent after the approval: it polls through the proxy, up to 150 s, until the agent has read the approval (about once a minute) and obtained the certificate of the service, and prints the measured time as a note. Only a step that needs another agent configuration restarts the agent (`services.add_services` and `services.restore_agent`).
+
+## Kubernetes
+
+`just e2e-kube` (`python3 e2e/run.py --kube debian:13`, also written `--only kube`) runs `enrol`, `logins` and then `scenarios/kube.py` (with `kube_kit.py`,
+`kube_exec.py`, `kube_pin.py`, `kube_flow.py`, `kube_streams.py` and `kube_edge.py`): real `kubectl` through the gate and the
+agent of a chart installed in a real k3s. It needs a rootful engine that also runs the e2e containers (see
+`E2E_PODMAN_CONNECTION` above), `helm` and `curl` in `PATH`, and 5 to 6 minutes after the images and the Linux binaries are cached (a cold build, the k3s image and the base images come on top). The scenario is
+not in `SCENARIOS`: `just e2e` does not run it, and CI runs it in its own job `e2e-kube`.
+
+How the stand reaches everything:
+
+| piece | how |
+|---|---|
+| k3s | `scripts/kube-stand.sh up` with `KUBE_STAND_PROJECT=<E2E_PROJECT>-kube`, then `network connect` of its container to the e2e network. `just e2e-down` removes it |
+| pods to jauntd | the pod resolves `agents.e2e.test` through a `coredns-custom` ConfigMap (`hosts` for the zone `e2e.test`, the address of the `jauntd` container). Docker's embedded resolver is not reachable from a pod, so the e2e names are not forwarded to the engine |
+| kubectl to the gate | the kubeconfig written by `jaunt kube login` has no port, so `kubectl` dials `stand.kube.svc.e2e.test:443`, while the services entry listens on 8444 as an unprivileged user. The container `edge-kube` has that name as its alias and relays port 443 to `jauntd:8444` byte for byte (TLS stays end to end, the gate reads the SNI) |
+| kubectl | `v1.35.10` (the cluster's version) and `v1.29.15` (SPDY exec), downloaded by `scripts/kube-stand.sh kubectl VERSION OS/ARCH` and checked against the sums pinned in `scripts/kube-stand-kubectl.sha256` and copied into the client as `kubectl` and `kubectl-1.29`; the host copy of the first one drives the cluster-admin steps |
+| agent image | `e2e/kube/agent.Containerfile`: the stage `agent` of the repository `Dockerfile` (`debian:13-slim`, uid 65532) around the `jaunt-agent` that `just e2e` already built, so the agent is not compiled twice. Imported with `ctr images import` and used with `pullPolicy: Never` |
+| chart | `helm install` of `deploy/helm/jaunt-kube-agent` into a namespace that enforces PodSecurity `restricted`, `cluster.audit=all`, `impersonation.userNames` and `groupNames` bounded to the three people and three groups of the scenario, `networkPolicy` on with the addresses of the API server and of `jauntd` |
+| people | alice (`ops`: groups `e2e-viewers`, `e2e-operators`, `recordInput` off), dave (groups the same, `recordInput` on), carol (group `e2e-carol`), bob has no role. The roles are written to `e2e-kube.yaml` in the policy directory by the scenario and removed at its end; RBAC in the cluster: `e2e-viewers` list pods and nodes, `e2e-operators` read pods, exec, attach and port-forward in the namespace `e2e` and read nothing else, `e2e-carol` reads pods of `carol-only` |
+
+The agent is **not enrolled by the pod**. The agent enrols with `reqwest` and the built-in public roots only, and the web origin
+of this stand has a certificate of a throw-away CA, so a pod cannot complete the TLS handshake of its own enrolment, and there is no
+setting for an extra root. The stand therefore runs the real `jaunt-agent enroll --token-file` with a join token created with
+`--service kubernetes:stand@env=stand` on `node-a` (over the loopback relay the node containers use), copies the six state
+files into the Secret `jaunt-agent-state` (labelled and annotated so that Helm adopts it), and installs the chart. The pod starts
+from that Secret, connects its tunnel, announces the service, and the token approves it. The enrolment of an agent **inside the
+pod** through TLS, from a join token, is the part of the path this run does not cover.
+
+The NetworkPolicy of the chart is enforced by k3s (it ships a network policy controller): a step checks that the agent pod reaches
+`jauntd` on 8444 and cannot reach 8443.
+
+What the scenario checks, in order (every step asserts what the user sees and what the audit trail records):
+
+1. alice lists pods and nodes; a verb outside her groups is refused by the API server, not by Jaunt (`Forbidden` for
+   `alice@e2e.test`); `kubectl auth whoami` shows her mapped groups and the Jaunt session id as an extra; `kube.session.start` and
+   `kube.request` carry verb, resource and status and nothing else (no body, no token, no impersonation header).
+2. dave opens `logs -f` and `get -w` on a quiet pod and keeps them idle while the next steps run; they are checked after 95 s.
+3. bob (no role) gets a closed connection and `authz.service.deny`, no `kube.*` event; carol sees only her own RBAC and her own group.
+4. A deny rule for the cluster closes the connection at the gate (`authz.service.deny`, reason `denied_by_rule`) and lifting it
+   works at once; a deny of one Kubernetes group takes it out of the impersonation and the API server answers 403 for exec.
+5. `kubectl exec -it` (WebSocket) as alice and dave: interactive, recorded as a cast that verifies with `jauntd recordings
+   verify`, input in the cast only for dave (`recordInput`), a line typed with echo off is in no output, `kube.exec.end` has no
+   `recording_incomplete`; an exec without a terminal leaves a metadata-only recording.
+6. Receiver pinning, below. 64 KiB piped into `exec -i` and pasted through a terminal arrive intact and equal the cast; 4.5 MiB at
+   line speed (more than the 4 MiB recorder lane holds) also arrives and is recorded whole.
+7. `kubectl` 1.29 (SPDY) exec is refused with 403 while `recordExec` is on, and works, audited, with it off.
+8. `port-forward` by WebSocket, by SPDY with the new `kubectl` and by 1.29: works, the session end carries the bytes, refused while
+   a deny takes the group away.
+9. The idle `logs -f` and `get -w` of step 2 are still open after 95 s and deliver what is written later.
+10. Revoking carol (`jauntd revoke user`) ends her open watch (measured below), new requests fail, lifting it and a new sign-in
+    restore access.
+11. SNI of a cluster that does not exist (`gate.kube.stream` `unknown_cluster`), a Host that differs from the SNI (421), no client
+    certificate (the client sees a TLS failure and no HTTP byte; the agent logs `kube.tls.refused` with reason `no_certificate`; the gate's `gate.kube.stream` counts only the agent's handshake flight).
+12. The agent pod is deleted: same node identity in the Secret, no new enrolment, the cluster answers again (measured below).
+13. Before the agent pod is deleted: the markers typed during the run (the hidden lines of alice and dave and the token of the
+    pinning step) are first found where they must be (the cast of dave, the cast of the pinning exec), and then are in none of the
+    audit trail, the jauntd log, the whole log of the agent pod and the edge log, which must hold `kube.exec.end` (the agent log: `recording_stored`) to count as scanned;
+    the same for the service account token read from the agent pod, the impersonation headers and the secret patterns. A sweep of
+    ERROR lines in the jauntd log and the agent log follows. The pod is deleted only after this check.
+
+### Receiver pinning
+
+The recorder of an exec stream reads the client's WebSocket frames with its own model of the API server's reader
+(`crates/jaunt-kube/src/receiver.rs`: every frame is one message, FIN and RSV are ignored, the first payload byte is the
+channel, the length's high bit is cleared). `kube_pin.py` opens the exec WebSocket of dave by hand through the gate
+(`stand/wsexec.py`, TLS with the user certificate), runs in the pod a program that puts the terminal in raw mode and writes every
+byte it reads into a file, sends the vector, and then compares the file with the `i` events of the cast of that exec. The
+invariant is that every byte the pod received is in the cast in order; a vector where the pod got a byte that the cast does not
+hold fails the step. Every vector also pins what the pod must receive and how the connection must end (a normal close with the
+pod's program finished): only the unmasked frame, the 40 MiB header and, as an alternative to the delivered bytes, the 64-bit
+length with the high bit may end with the connection cut and nothing in the pod, and the first two must show `protocol_error`. Measured against k3s 1.35.10 (the API server's own handler):
+
+| vector | the pod received | the cast holds | end |
+|---|---|---|---|
+| one binary frame | the payload | the same | close 1000 |
+| FIN=0 binary, then a continuation with a channel byte | `AAABBB` (each frame one message) | `AAABBB` | close 1000 |
+| FIN=0 binary, then a continuation without a channel byte | `AAA` (`B` read as channel 66 and dropped) | `AAA` | close 1000 |
+| text frame (opcode 1) | the payload | the same | close 1000 |
+| 40 000 and 70 000 byte frames (16-bit and 64-bit length) | all bytes | all bytes | close 1000 |
+| RSV1 set | the payload | the same | close 1000 |
+| ping of 126 bytes, unsolicited pong, then data | the data; the API server answered with a 125 byte pong | the data | close 1000 |
+| resize with valid JSON, then data | the data | the data | close 1000 |
+| resize that is not JSON, then data | the data | the data, recording marked incomplete | close 1000 |
+| close signal for channel 0, then stdin | the bytes before the close only | the same | close 1000 |
+| 64-bit length with the high bit set (5 bytes) | the 5 bytes and the data after them | the same | close 1000 |
+| unmasked client frame | nothing | nothing; the agent ends the exec, outcome `protocol_error`, recording incomplete | connection closed, no close frame |
+| header that announces 40 MiB | nothing | nothing; the same `protocol_error` | connection closed, no close frame |
+
+No vector made the pod receive a byte that the cast lacks. The recorder lane (4 MiB or 1024 messages held by the recorder) is a
+constant of the agent (`KUBE_LIMITS`), not a setting, and the recorder keeps up with a pty, so the overflow path
+(`recorder_overflow`) is not reached by this stand.
+
+### What this run does not prove
+
+- The enrolment of the agent from inside the pod through TLS (above).
+- The API server's audit log is not enabled in k3s, so the impersonation is shown by `kubectl auth whoami` (the identity the API
+  server computed) and not by a cluster audit event.
+- Jaunt has no deny by namespace or resource: a deny rule selects clusters, Kubernetes groups and users, so the deny steps use
+  those. The deny of a cluster is a closed connection (`Unable to connect to the server: unexpected EOF`), not an HTTP 403.
+- `kubectl` 1.35 falls back to SPDY when the WebSocket upgrade is refused with 403 by the API server (an RBAC refusal of exec). The
+  fallback is then refused by Jaunt, so the user reads `exec and attach need kubectl 1.30 or newer when recording is required`
+  instead of the RBAC message.
+- The k3s stand has run only under podman on macOS; the hosted job has not run yet.
+- The `--kube` run does not call `hygiene.finish` (it stops every container and sweeps all logs for ERROR lines and secrets). The Kubernetes scenario does its own sweep of the jauntd log and the log of the agent pod, and the agents on `node-a` and `node-b` are not swept.
+- A failed run writes `k3s.log`, `agent-pod.log`, `agent-pod-previous.log`, `kube-events.txt` and `kube-pods.txt` next to the other logs in `target/e2e/logs/debian-13-kube` before the k3s container is removed.
 
 ## The browser run
 

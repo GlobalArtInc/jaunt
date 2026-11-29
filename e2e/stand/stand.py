@@ -97,6 +97,7 @@ class Stand:
         self.revocation = None
         self.agent_bases = {}
         self.service_ids = {}
+        self.kube_node_id = None
 
     def build_images(self):
         wanted = [(self.tool_image, qualify("debian:13"))]
@@ -432,7 +433,10 @@ class Stand:
 
     def marker(self):
         from .audit import last_marker
-        return last_marker(self.audit_events())
+        status, page = self.api("GET", "/v1/admin/audit?limit=50")
+        if status != 200 or page is None:
+            raise StepFailed("the audit query failed: {} {}".format(status, page))
+        return last_marker(sorted(page["events"], key=lambda event: (event["time"], event.get("id", ""))))
 
     def restart_jauntd(self, cert_ttl_secs=None, recordings=None):
         if cert_ttl_secs is not None:

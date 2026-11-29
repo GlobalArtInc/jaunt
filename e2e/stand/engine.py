@@ -4,6 +4,10 @@ import threading
 import time
 
 ENGINE = os.environ.get("CONTAINER_ENGINE", "podman")
+PODMAN_CONNECTION = os.environ.get("E2E_PODMAN_CONNECTION", "")
+
+if PODMAN_CONNECTION and ENGINE == "podman":
+    os.environ["CONTAINER_CONNECTION"] = PODMAN_CONNECTION
 
 
 class Result:
@@ -21,12 +25,29 @@ class Result:
         return (self.out + self.err).strip()
 
 
-def run(argv, timeout=120, input_text=None):
+def is_rootless():
+    template = "{{.Host.Security.Rootless}}" if ENGINE == "podman" else "{{.SecurityOptions}}"
+    shown = run([ENGINE, "info", "--format", template], timeout=60)
+    if not shown.ok:
+        raise RuntimeError("the container engine is not reachable: {}".format(shown.text()))
+    if ENGINE == "podman":
+        return shown.out.strip() == "true"
+    return "rootless" in shown.out
+
+
+def text_of(captured):
+    if captured is None:
+        return ""
+    return captured.decode("utf-8", "replace") if isinstance(captured, bytes) else captured
+
+
+def run(argv, timeout=120, input_text=None, env=None):
     started = time.monotonic()
     try:
         done = subprocess.run(
             argv,
-            stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+            env=dict(os.environ, **env) if env else None,
+            stdin=None if input_text is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             universal_newlines=True,
@@ -34,7 +55,7 @@ def run(argv, timeout=120, input_text=None):
             timeout=timeout,
         )
     except subprocess.TimeoutExpired as expired:
-        return Result(124, expired.stdout or "", (expired.stderr or "") + "\ntimed out", time.monotonic() - started)
+        return Result(124, text_of(expired.stdout), text_of(expired.stderr) + "\ntimed out", time.monotonic() - started)
     return Result(done.returncode, done.stdout, done.stderr, time.monotonic() - started)
 
 

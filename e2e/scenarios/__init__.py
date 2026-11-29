@@ -1,5 +1,5 @@
 from . import (
-    enrol, expiry, forwarding, host_users, host_users_systemd, logins, nodes, policy, recording, recording_faults, revocation, rotation_audit,
+    enrol, expiry, forwarding, host_users, host_users_systemd, kube, logins, nodes, policy, recording, recording_faults, revocation, rotation_audit,
     rotation_force, rotation_host, rotation_setup, rotation_user, ssh, tcp_service, transfers,
 )
 
@@ -22,6 +22,12 @@ SCENARIOS = [
 PREREQUISITES = {
     "tcp_service": ["enrol", "logins"],
 }
+
+KUBE_SCENARIOS = [
+    ("enrol", enrol.run),
+    ("logins", logins.run),
+    ("kube", kube.run),
+]
 
 ROTATION_SCENARIOS = [
     ("rotation_setup", rotation_setup.run),

@@ -5,6 +5,7 @@ A single-node k3s cluster in one privileged container. Later Kubernetes slices r
     just kube-stand                 # same as: scripts/kube-stand.sh up
     just kube-stand kubeconfig      # refresh the kubeconfig and print its path
     just kube-stand kubectl v1.29.15
+    just kube-stand kubectl v1.35.10 linux/arm64
     just kube-stand down            # remove the container, its anonymous volumes and the kubeconfig
     just kube-stand down --purge    # also empty the kubectl cache
 
@@ -33,8 +34,10 @@ else is in it, the directory.
   named volumes.
 - `KUBE_STAND_PROJECT` (letters, digits, `_`, `.`, `-`) is the prefix of the container name, so stands do not collide.
 - `kubectl VERSION` downloads that release from `dl.k8s.io` into `target/kube-stand-cache/bin/VERSION/` and stores the
-  published sha256 next to it. A cached binary whose sum matches the stored one is used without any network access. The sum
-  from dl.k8s.io protects against a damaged download, not against a tampered mirror.
+  published sha256 next to it; the sums of the versions the end-to-end run uses (`scripts/kube-stand-kubectl.sha256`, linux and darwin, amd64 and arm64) are pinned in the repository and checked instead of the published one. Other versions use the published sum only, which comes from the same origin as the binary. A cached binary whose sum matches the stored one is used without any network access. The sum
+  from dl.k8s.io protects against a damaged download, not against a tampered mirror. A second argument `OS/ARCH` (`linux/amd64`,
+  `linux/arm64`, `darwin/amd64`, `darwin/arm64`) fetches the binary of another platform, for a container, into
+  `target/kube-stand-cache/bin/VERSION-OS-ARCH/` with the same checksum rule.
 
 ## Older clusters
 
@@ -88,6 +91,8 @@ and a server name that does not resolve. It checks:
   and a new `helm install`; a hand-made state Secret gets the chart's labels and `keep` annotation back from `helm upgrade`;
   a release of another name adopts the kept Secret after its `meta.helm.sh/release-name` annotation is handed over.
 
-No Jaunt server is involved; the enrollment itself is covered by the Kubernetes end-to-end tests. The namespace and the
+No Jaunt server is involved. The end-to-end run with a Jaunt server, real `kubectl` and this chart is `just e2e-kube`
+(see the Kubernetes section of `e2e/README.md`); it builds the agent image from `e2e/kube/agent.Containerfile` and does not use this
+script's image or namespace. The namespace and the
 releases are removed at the end; the stand stays up. `AGENT_IMAGE`, `KUBE_STAND_PROJECT` and `KUBE_STAND_DIR` select another
 image or stand.

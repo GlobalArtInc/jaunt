@@ -17,6 +17,7 @@ LABEL=jaunt.kube-stand
 DIR_MARKER=.kube-stand-dir
 DEFAULT_DIR=$ROOT/target/kube-stand
 CACHE_DIR=${KUBE_STAND_CACHE:-$ROOT/target/kube-stand-cache}
+KUBECTL_PINS=$ROOT/scripts/kube-stand-kubectl.sha256
 
 engine=()
 container_created=0
@@ -27,12 +28,13 @@ usage() {
 usage: kube-stand.sh up [DIR]
        kube-stand.sh down [--purge] [DIR]
        kube-stand.sh kubeconfig [DIR]
-       kube-stand.sh kubectl VERSION
+       kube-stand.sh kubectl VERSION [OS/ARCH]
 
 up         start k3s ($K3S_TAG) and write DIR/kubeconfig; a healthy stand is left running
 down       remove the container, its anonymous volumes and DIR/kubeconfig; --purge also empties the kubectl cache
 kubeconfig refresh DIR/kubeconfig from the running stand and print its path
-kubectl    download kubectl VERSION (for example v1.29.15) into the cache, verify the published sha256, print the path
+kubectl    download kubectl VERSION (for example v1.29.15) into the cache, verify the published sha256, print the path;
+           OS/ARCH (for example linux/arm64) fetches the binary of another platform, for a container
 
 DIR defaults to target/kube-stand. Environment: CONTAINER_ENGINE, KUBE_STAND_PROJECT, KUBE_STAND_PODMAN_CONNECTION,
 KUBE_STAND_CACHE, KUBE_STAND_K3S_IMAGE (another k3s image, for tests against an older cluster).
@@ -304,7 +306,7 @@ sha256_of() {
 }
 
 cmd_kubectl() {
-  local version=${1:-}
+  local version=${1:-} platform=${2:-}
   [ -n "$version" ] || die "kubectl needs a version, for example v1.29.15"
   case $version in
     v*) ;;
@@ -324,19 +326,35 @@ cmd_kubectl() {
     arm64 | aarch64) arch=arm64 ;;
     *) die "unsupported CPU $(uname -m)" ;;
   esac
+  local host_platform=$os/$arch label=$version
+  if [ -n "$platform" ] && [ "$platform" != "$host_platform" ]; then
+    [[ $platform =~ ^(linux|darwin)/(amd64|arm64)$ ]] || die "the platform must be one of linux/amd64, linux/arm64, darwin/amd64, darwin/arm64"
+    os=${platform%/*}
+    arch=${platform#*/}
+    label=$version-$os-$arch
+  fi
 
-  local dest_dir=$CACHE_DIR/bin/$version dest sum_file url expected actual tmp
+  local dest_dir=$CACHE_DIR/bin/$label dest sum_file url expected actual tmp
   dest=$dest_dir/kubectl
   sum_file=$dest_dir/kubectl.sha256
   url=https://dl.k8s.io/release/$version/bin/$os/$arch/kubectl
-  if [ -x "$dest" ] && [ -f "$sum_file" ] && [ "$(sha256_of "$dest")" = "$(tr -d '[:space:]' <"$sum_file")" ]; then
+  local pinned origin
+  pinned=$(awk -v version="$version" -v platform="$os/$arch" '$1 == version && $2 == platform { print $3; exit }' "$KUBECTL_PINS" 2>/dev/null || true)
+  if [ -x "$dest" ] && [ -f "$sum_file" ] && [ "$(sha256_of "$dest")" = "${pinned:-$(tr -d '[:space:]' <"$sum_file")}" ]; then
     echo "$dest"
     return
   fi
 
-  expected=$(curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 30 "$url.sha256" | tr -d '[:space:]') ||
-    die "could not download the checksum of kubectl $version"
-  [[ $expected =~ ^[0-9a-f]{64}$ ]] || die "the published checksum of kubectl $version is malformed"
+  if [ -n "$pinned" ]; then
+    [[ $pinned =~ ^[0-9a-f]{64}$ ]] || die "the pinned checksum of kubectl $version for $os/$arch is malformed"
+    expected=$pinned
+    origin=pinned
+  else
+    expected=$(curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 30 "$url.sha256" | tr -d '[:space:]') ||
+      die "could not download the checksum of kubectl $version"
+    [[ $expected =~ ^[0-9a-f]{64}$ ]] || die "the published checksum of kubectl $version is malformed"
+    origin=published
+  fi
   tmp=$(mktemp)
   if ! curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time "$DOWNLOAD_DEADLINE" --output "$tmp" "$url"; then
     rm -f -- "$tmp"
@@ -345,7 +363,7 @@ cmd_kubectl() {
   actual=$(sha256_of "$tmp")
   if [ "$actual" != "$expected" ]; then
     rm -f -- "$tmp"
-    die "the sha256 of the downloaded kubectl $version does not match the published one"
+    die "the sha256 of the downloaded kubectl $version does not match the $origin one"
   fi
   mkdir -p -- "$dest_dir"
   chmod 755 "$tmp"

@@ -48,7 +48,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - run: docker run --rm -v "$PWD:/repo:ro" -w /repo koalaman/shellcheck:v0.11.0@sha256:61862eba1fcf09a484ebcc6feea46f1782532571a34ed51fedf90dd25f925a8d -S warning scripts/test-chart.sh e2e/kube/test-chart-install.sh
+      - run: docker run --rm -v "$PWD:/repo:ro" -w /repo koalaman/shellcheck:v0.11.0@sha256:61862eba1fcf09a484ebcc6feea46f1782532571a34ed51fedf90dd25f925a8d -S warning scripts/test-chart.sh scripts/kube-stand.sh e2e/kube/test-chart-install.sh
       - run: scripts/test-chart.sh
         env:
           CHART_TOOLS: container
@@ -160,4 +160,35 @@ jobs:
         if: failure()
         with:
           name: e2e-rotation-logs
+          path: target/e2e/logs
+  e2e-kube:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CONTAINER_ENGINE: docker
+      E2E_PROJECT: jaunt-e2e-kube-${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+      - uses: actions/cache@v4
+        with:
+          path: |
+            target/cargo-home
+            target/installer-linux
+          key: e2e-linux-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: e2e-linux-
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.20.0
+      - run: helm version
+      - run: just e2e-kube
+        timeout-minutes: 40
+      - run: just e2e-down
+        if: always()
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: e2e-kube-logs
           path: target/e2e/logs
