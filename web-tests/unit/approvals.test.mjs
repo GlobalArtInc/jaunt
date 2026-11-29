@@ -107,7 +107,8 @@ test("Reject selected needs a selection, counts it in a live region and names ev
   assert.match(dialog().textContent, /grafana \(TCP app\) on edge-01/);
   assert.match(dialog().textContent, /billing-pg \(database\) on db-02/);
   assert.match(dialog().textContent, /Where an approved revision exists, it keeps working as approved/);
-  assert.match(dialog().textContent, /does not remember a rejection yet/);
+  assert.match(dialog().textContent, /remembered for its exact announcement/);
+  assert.match(dialog().textContent, /under Rejected requests/);
   assert.ok(byText(dialog(), "button", "Reject 2 requests"));
   assert.equal(rejects().length, 0);
   click(byText(dialog(), "button", "Keep them"));

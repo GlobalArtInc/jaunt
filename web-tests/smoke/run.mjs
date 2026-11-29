@@ -455,6 +455,7 @@ async function runMatrix(browser, stub, width, theme) {
   await page.waitForSelector(".kv");
   await page.waitForSelector("section[aria-label='Who can reach this server'] table");
   await page.waitForSelector("section[aria-label='Services on this server'] table");
+  await page.waitForSelector("section[aria-label='Rejected requests'] table");
   await shot(page, "server", context, { pair: "2-server" });
 
   await page.click("button:has-text('Remove…')");
@@ -567,6 +568,7 @@ async function runMatrix(browser, stub, width, theme) {
   await page.click("[role=dialog] button:has-text('Remove flow-remove')");
   await page.waitForSelector("text=flow-remove was removed");
   if (!page.url().endsWith("#/resources")) fail(context, "removing a service left the address at " + page.url());
+  await rejectionScreens(page, stub, context);
   stub.resetServices();
 
   await addScreens(page, stub, context, width);
@@ -619,6 +621,51 @@ async function runMatrix(browser, stub, width, theme) {
 
 
 const SECRET_SHAPE = /jt1\.[A-Za-z0-9_-]{43}/;
+
+async function rejectionScreens(page, stub, context) {
+  await page.goto(stub.origin + "/#/resources?q=billing-pg");
+  await page.waitForSelector("table.data tbody tr");
+  const states = await page.evaluate(() => Array.from(document.querySelectorAll("table.data tbody tr td[data-label='State']")).map((cell) => cell.textContent));
+  if (states.length !== 2 || !states[0].includes("Change rejected") || !states[1].includes("Rejected")) fail(context, "the two rows of a rejected change are not listed together: " + JSON.stringify(states));
+  await shot(page, "resources-change-rejected", context, { pair: "x2b-resources-states" });
+  await page.goto(stub.origin + "/#/resources?state=rejected");
+  await page.waitForSelector("table.data tbody tr");
+  await shot(page, "resources-rejected", context);
+  await page.goto(stub.origin + "/#/resources/service/s-billing");
+  await page.waitForSelector(".banner-warn");
+  await page.waitForSelector("section[aria-label='Who can reach this database'] table");
+  await shot(page, "service-change-rejected", context, { pair: "x2b-service-change-rejected" });
+  await page.goto(stub.origin + "/#/resources/rejection/rj-billing?node=n-3");
+  await page.waitForSelector(".kv");
+  await shot(page, "rejection", context, { pair: "x2b-rejection" });
+  await page.click("button:has-text('Forget this rejection…')");
+  await page.waitForSelector("[role=dialog]");
+  await shot(page, "rejection-forget-dialog", context, { focus: false, pair: "x2b-rejection-forget-dialog" });
+  await page.keyboard.press("Escape");
+  await page.goto(stub.origin + "/#/resources/rejection/rj-old-wiki?node=n-3");
+  await page.waitForSelector(".kv");
+  await shot(page, "rejection-past", context);
+  await page.goto(stub.origin + "/#/resources/rejection/rj-hostile?node=n-8");
+  await page.waitForSelector(".kv");
+  await shot(page, "rejection-hostile", context);
+  if (await page.evaluate(() => window.__pwned !== undefined)) fail(context, "hostile rejection text ran");
+  await page.goto(stub.origin + "/#/resources/rejection/rj-metrics?node=n-1");
+  await page.waitForSelector(".kv");
+  await page.click("button:has-text('Forget this rejection…')");
+  await page.waitForSelector("[role=dialog]");
+  await page.click("[role=dialog] button:has-text('Forget the rejection')");
+  await page.waitForSelector("text=metrics-ui is waiting for your approval");
+  if (!page.url().endsWith("#/resources/service/s-asked-rj-metrics")) fail(context, "forgetting a current rejection left the address at " + page.url());
+  await shot(page, "rejection-forgotten-request", context);
+  await page.goto(stub.origin + "/#/resources/server/n-3");
+  await page.waitForSelector("section[aria-label='Rejected requests'] table");
+  await page.click("button[aria-label='Forget the rejection of old-wiki']");
+  await page.waitForSelector("[role=dialog]");
+  await page.click("[role=dialog] button:has-text('Forget the rejection')");
+  await page.waitForSelector("text=Nothing is pending because the agent no longer announces this");
+  if (await page.evaluate(() => document.querySelectorAll("section[aria-label='Rejected requests'] tbody tr").length) !== 1) fail(context, "the forgotten rejection is still listed");
+  await shot(page, "server-rejection-forgotten", context);
+}
 
 async function secretInPage(page) {
   return page.evaluate((source) => {
@@ -710,7 +757,7 @@ async function addScreens(page, stub, context, width) {
   await page.getByLabel("Name on the database certificate", { exact: true }).fill("lk-ru-prod-01");
   await page.getByLabel("CA file on the agent's server that signs it", { exact: true }).fill("/etc/jaunt/pg-ca.pem");
   await addLabel(page, "env", "prod");
-  await page.click("button:has-text('I restarted the agent, start watching')");
+  await page.click("button:has-text('I reloaded the agent, start watching')");
   await page.waitForSelector(".wait.found");
   await shot(page, "add-database", context, { pair: "3c-add-database" });
   const download = await page.getAttribute("a[download]", "href");
@@ -724,7 +771,7 @@ async function addScreens(page, stub, context, width) {
   await page.getByLabel("Name people will use", { exact: true }).fill("grafana");
   await page.getByLabel("Address the agent connects to", { exact: true }).fill("192.0.2.40:3000");
   await addLabel(page, "team", "ops");
-  await page.click("button:has-text('I restarted the agent, start watching')");
+  await page.click("button:has-text('I reloaded the agent, start watching')");
   await page.waitForSelector(".wait.found");
   await shot(page, "add-tcp", context, { pair: "3d-add-tcp" });
   stub.removeTokenNodes();

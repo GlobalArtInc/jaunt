@@ -7,10 +7,11 @@ import { S } from "../strings.js";
 import { banner, button, crumbs, errorLine, linkButton, pageHead, selectInput, textInput } from "../ui.js";
 import { currentStep, guideList, guideStep, labelsText, loadServers, snippet, validatedField, waitBox } from "./add-parts.js";
 import { labelEditor } from "./label-editor.js";
-import { serviceHref } from "./resource-parts.js";
-import { readService } from "./service-data.js";
+import { readResource, rejectionHref, serviceHref } from "./resource-parts.js";
+import { readService, sameLabels } from "./service-data.js";
 
 const SERVICES = "/v1/admin/services";
+const RESOURCES = "/v1/web/resources";
 const PAGE = 200;
 const PAGES = 3;
 const LABEL_MESSAGES = { count: S.add.form.labelsCount, key: S.add.form.labelsKey, reserved: S.add.form.labelsReserved, value: S.add.form.labelsValue };
@@ -49,6 +50,25 @@ async function findPending(ctx, nodeId, kind, name, wanted) {
     }
   }
   return { match: null, other };
+}
+
+async function findRejected(ctx, nodeId, kind, name, wanted) {
+  let cursor = null;
+  for (let round = 0; round < PAGES; round += 1) {
+    const page = await ctx.api.get(RESOURCES, { kind, state: "rejected", q: name, limit: PAGE, cursor });
+    const rows = Array.isArray(page && page.resources) ? page.resources.map(readResource).filter((row) => row !== null) : [];
+    const match = rows.find(
+      (row) => row.state === "rejected" && row.kind === kind && row.name === name && row.rejectionId !== null && row.host !== null && row.host.id === nodeId && row.addressHint === wanted.address && sameLabels(row.labels, wanted.labels),
+    );
+    if (match !== undefined) {
+      return match;
+    }
+    cursor = page && typeof page.next === "string" && page.next !== "" ? page.next : null;
+    if (cursor === null) {
+      break;
+    }
+  }
+  return null;
 }
 
 function agentStep(ctx, onChange) {
@@ -234,7 +254,7 @@ export async function addServiceView(ctx, kind) {
   const parts = createForm(kind, text, update);
   const yaml = snippet(ctx, { title: text.yamlTitle("…") });
   const apply = snippet(ctx, { title: S.add.apply.snippetTitle("…") });
-  const warning = el("p", { class: "warn-line", hidden: true });
+  const sessionsNote = el("p", { class: "muted note", hidden: true });
   const watch = button(S.add.apply.watch, { kind: "primary", small: true, disabled: true });
   const box = waitBox();
   let poller = null;
@@ -245,7 +265,14 @@ export async function addServiceView(ctx, kind) {
     steps[indexes.trust].set(...trustStep(ctx));
   }
   steps[indexes.describe].set(el("div", { class: "form-grid two" }, ...formNodes(postgres, parts, text)), yaml.element, postgres ? null : el("p", { class: "muted note", text: text.yamlNote }));
-  steps[indexes.apply].set(apply.element, warning, el("p", { class: "muted note", text: S.add.apply.note }), el("div", { class: "actions" }, watch));
+  steps[indexes.apply].set(
+    apply.element,
+    sessionsNote,
+    el("p", { class: "muted note", text: S.add.apply.note }),
+    el("p", { class: "muted note" }, S.add.apply.check, " ", el("code", { text: S.add.apply.checkCommand }), " ", S.add.apply.checkResult),
+    el("p", { class: "muted note", text: S.add.apply.older }),
+    el("div", { class: "actions" }, watch),
+  );
   steps[indexes.wait].set(box.element);
   box.show({ tone: "waiting", title: S.add.apply.idle });
   replace(ctx.main, crumbs([{ text: S.add.crumb, href: "#/add" }, { text: postgres ? S.nav.add.database : S.nav.add.tcp }]), pageHead(text.heading), el("p", { text: text.intro }), guideList(...steps));
@@ -265,8 +292,8 @@ export async function addServiceView(ctx, kind) {
     apply.element.querySelector(".snippet-head span").textContent = S.add.apply.snippetTitle(nodeName === null ? "…" : nodeName);
     yaml.setText(form.yaml, text.yamlNeeds);
     apply.setText(node === null ? null : S.add.apply.command, S.add.apply.needs);
-    warning.hidden = nodeName === null;
-    warning.textContent = nodeName === null ? "" : S.add.apply.warning(nodeName);
+    sessionsNote.hidden = nodeName === null;
+    sessionsNote.textContent = nodeName === null ? "" : S.add.apply.sessions(nodeName);
     const ready = node !== null && form.yaml !== null;
     watch.disabled = !ready || (poller !== null && poller.active());
     if (watching !== null && (!ready || watching !== stamp(node, form))) {
@@ -290,11 +317,11 @@ export async function addServiceView(ctx, kind) {
     const name = form.name;
     const address = form.address;
     const labels = form.labels;
-    const wanted = { address, serverName: form.serverName };
+    const wanted = { address, serverName: form.serverName, labels };
     watching = stamp(node, form);
     watch.disabled = true;
     watch.textContent = S.add.apply.watching;
-    const view = { phase: "waiting", found: null, other: null, line: null, paused: false };
+    const view = { phase: "waiting", found: null, other: null, rejected: null, line: null, paused: false };
 
     function paint() {
       if (view.phase === "found") {
@@ -303,6 +330,14 @@ export async function addServiceView(ctx, kind) {
           title: text.found(name, node.name),
           lines: [text.foundBody(address, labelsText(labels)), S.add.approvalDelay],
           actions: [linkButton(text.review(name), serviceHref(view.found.id), { kind: "primary", small: true })],
+        });
+      } else if (view.rejected !== null && view.phase === "waiting") {
+        box.show({
+          tone: "stuck",
+          title: S.add.rejectedBefore.title(name),
+          lines: [S.add.rejectedBefore.body, S.add.wait.leave],
+          actions: [linkButton(S.add.rejectedBefore.show, rejectionHref(view.rejected.rejectionId, node.id), { kind: "primary", small: true })],
+          meta: view.paused ? S.add.wait.paused : view.line,
         });
       } else if (view.other !== null) {
         box.show({
@@ -324,11 +359,13 @@ export async function addServiceView(ctx, kind) {
     poller = createPoller({
       check: async () => {
         const found = await findPending(ctx, node.id, kind, name, wanted);
-        return { done: found.match !== null, service: found.match, other: found.other };
+        const rejected = found.match === null ? await findRejected(ctx, node.id, kind, name, wanted) : null;
+        return { done: found.match !== null, service: found.match, other: found.other, rejected };
       },
       onUpdate(result) {
         view.line = S.add.wait.checked(timeWithSeconds(Math.floor(Date.now() / 1000)));
         view.other = result.other;
+        view.rejected = result.rejected;
         if (result.done) {
           view.found = result.service;
           view.phase = "found";

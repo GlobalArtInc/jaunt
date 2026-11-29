@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { afterEach, mock, test } from "node:test";
 
 import { S } from "../../crates/jaunt-web/assets/assets/js/strings.js";
-import { ADD_CONFIG, NOW, SECRET, TOKEN_ID, joinTokenCreated, joinTokenDetail, resourceRow, resourcesAnswer, serviceDetail, serviceRow } from "../fixtures.mjs";
+import { ADD_CONFIG, NOW, SECRET, TOKEN_ID, joinTokenCreated, joinTokenDetail, rejectedRow, resourceRow, resourcesAnswer, serviceDetail, serviceRow } from "../fixtures.mjs";
 import { byText, click, json, mount, setHidden, settle, signedIn, submit, type } from "./support.mjs";
 
 let ui = null;
@@ -220,21 +220,26 @@ test("the database page: CA download, the agent address for pg_hba, a validated 
   assert.match(ui.main().textContent, /Use lower-case letters, digits and dashes/);
 });
 
-test("the apply step says restart the agent and what it costs, never reload, and the words come from one string", async () => {
+test("the apply step says to reload the agent, that SSH sessions stay, how to check the journal and where older agents are handled, and the words come from one string", async () => {
   ui = await mount(routes(), "#/add/tcp");
   await chooseAgent();
   type(labelled("Name people will use").querySelector("input"), "grafana");
   type(labelled("Address the agent connects to").querySelector("input"), "192.0.2.40:3000");
   const step = Array.from(ui.root.querySelectorAll(".guide-step")).find((node) => node.querySelector("h2").textContent.includes("Apply it on the server"));
   const applyText = step.textContent;
-  const warn = step.querySelector(".warn-line");
-  assert.equal(warn.hidden, false);
-  assert.equal(warn.textContent, "Restarting the agent ends the open SSH sessions on db-01.");
-  assert.match(applyText, new RegExp(S.add.apply.warning("db-01").replace(/\./g, "\\.")));
-  assert.match(applyText, /Restarting the agent ends the open SSH sessions on db-01\./);
-  assert.match(step.querySelector("code").textContent, /^sudo systemctl restart jaunt-agent$/);
-  assert.doesNotMatch(applyText, /reload/i);
-  assert.equal(S.add.apply.command, "sudo systemctl restart jaunt-agent");
+  assert.match(applyText, new RegExp(S.add.apply.sessions("db-01").replace(/\./g, "\\.")));
+  assert.match(applyText, /Reloading does not end the open SSH sessions on db-01\./);
+  const codes = Array.from(step.querySelectorAll("code")).map((node) => node.textContent);
+  assert.equal(codes[0], "sudo systemctl reload jaunt-agent");
+  assert.equal(codes[1], "journalctl -u jaunt-agent -o cat | grep agent.config");
+  assert.match(applyText, /exits 0 even when the agent refuses the file/);
+  assert.match(applyText, /agent\.config\.reloaded means the new set is in use\. agent\.config\.reload_failed names the reason/);
+  assert.match(applyText, /ExecReload.*section “Adding or changing a service on a node”/);
+  assert.match(applyText, /An empty file is refused/);
+  assert.doesNotMatch(applyText, /restart|Restart/);
+  assert.equal(step.querySelector("a"), null);
+  assert.equal(S.add.apply.command, "sudo systemctl reload jaunt-agent");
+  assert.ok(byText(step, "button", "I reloaded the agent, start watching"));
 });
 
 test("the TCP page validates and writes the agent configuration", async () => {
@@ -263,8 +268,8 @@ test("watching starts on the button, asks for the pending services of that node,
   addLabel("team", "ops");
   const calls = () => ui.server.calls.filter((call) => call.path === "/v1/admin/services");
   assert.equal(calls().length, 0);
-  assert.match(ui.root.querySelector(".wait").textContent, /After you restart the agent, start watching here/);
-  click(byText(ui.root, "button", "I restarted the agent, start watching"));
+  assert.match(ui.root.querySelector(".wait").textContent, /After you reload the agent, start watching here/);
+  click(byText(ui.root, "button", "I reloaded the agent, start watching"));
   await settle();
   assert.equal(calls().length, 1);
   assert.equal(calls()[0].query.get("state"), "pending");
@@ -293,7 +298,7 @@ test("changing the details while watching stops the checks and says so", async (
   await chooseAgent();
   type(labelled("Name people will use").querySelector("input"), "grafana");
   type(labelled("Address the agent connects to").querySelector("input"), "192.0.2.40:3000");
-  click(byText(ui.root, "button", "I restarted the agent, start watching"));
+  click(byText(ui.root, "button", "I reloaded the agent, start watching"));
   await settle();
   const count = () => ui.server.calls.filter((call) => call.path === "/v1/admin/services").length;
   type(labelled("Name people will use").querySelector("input"), "grafana2");
@@ -302,7 +307,7 @@ test("changing the details while watching stops the checks and says so", async (
   mock.timers.tick(30_000);
   await settle();
   assert.equal(count(), before);
-  assert.equal(byText(ui.root, "button", "I restarted the agent, start watching").disabled, false);
+  assert.equal(byText(ui.root, "button", "I reloaded the agent, start watching").disabled, false);
 });
 
 test("the service watch stops after 15 minutes and offers to look again; a tab that hides is not asked", async () => {
@@ -311,7 +316,7 @@ test("the service watch stops after 15 minutes and offers to look again; a tab t
   await chooseAgent();
   type(labelled("Name people will use").querySelector("input"), "grafana");
   type(labelled("Address the agent connects to").querySelector("input"), "192.0.2.40:3000");
-  click(byText(ui.root, "button", "I restarted the agent, start watching"));
+  click(byText(ui.root, "button", "I reloaded the agent, start watching"));
   await settle();
   const count = () => ui.server.calls.filter((call) => call.path === "/v1/admin/services").length;
   setHidden(true);
@@ -356,7 +361,7 @@ async function startTcpWatch(list) {
   await chooseAgent();
   type(labelled("Name people will use").querySelector("input"), "grafana");
   type(labelled("Address the agent connects to").querySelector("input"), "192.0.2.40:3000");
-  click(byText(ui.root, "button", "I restarted the agent, start watching"));
+  click(byText(ui.root, "button", "I reloaded the agent, start watching"));
   await settle();
 }
 
@@ -386,7 +391,7 @@ test("for a database the TLS name must match too", async () => {
   type(labelled(DB_FIELDS.address).querySelector("input"), "192.0.2.15:5432");
   type(labelled(DB_FIELDS.tls).querySelector("input"), "lk-ru-prod-01");
   type(labelled(DB_FIELDS.ca).querySelector("input"), "/etc/jaunt/pg-ca.pem");
-  click(byText(ui.root, "button", "I restarted the agent, start watching"));
+  click(byText(ui.root, "button", "I reloaded the agent, start watching"));
   await settle();
   assert.ok(ui.root.querySelector(".wait.stuck"));
   assert.equal(ui.root.querySelector(".wait.found"), null);
@@ -400,4 +405,54 @@ test("changing the address while watching stops the watch", async () => {
   await startTcpWatch(() => []);
   type(labelled("Address the agent connects to").querySelector("input"), "192.0.2.41:3000");
   assert.match(ui.root.querySelector(".wait").textContent, /The details changed, so watching stopped/);
+});
+
+test("the waiting step says when a rejection exists for this name, address and labels, links the rejection, and finds the request once the rejection is forgotten", async () => {
+  mock.timers.enable({ apis: ["setTimeout", "Date"], now: NOW * 1000 });
+  let rejected = [rejectedRow("tcp", { id: "rj-7", rejection_id: "rj-7", name: "grafana", address_hint: "192.0.2.40:3000", labels: { team: "ops" } })];
+  let list = [];
+  ui = await mount(
+    routes({
+      "GET /v1/admin/services": () => json(200, { services: list, next: null }),
+      "GET /v1/web/resources": (request) => json(200, resourcesAnswer(request.query.get("state") === "rejected" ? rejected : request.query.get("kind") === "server" ? [NODE_ROW] : [])),
+    }),
+    "#/add/tcp",
+  );
+  await chooseAgent();
+  type(labelled("Name people will use").querySelector("input"), "grafana");
+  type(labelled("Address the agent connects to").querySelector("input"), "192.0.2.40:3000");
+  addLabel("team", "ops");
+  click(byText(ui.root, "button", "I reloaded the agent, start watching"));
+  await settle();
+  const query = ui.server.calls.filter((call) => call.path === "/v1/web/resources" && call.query.get("state") === "rejected")[0].query;
+  assert.deepEqual([query.get("kind"), query.get("q")], ["tcp", "grafana"]);
+  const box = ui.root.querySelector(".wait.stuck");
+  assert.match(box.textContent, /A rejection exists for grafana with this address and these labels on this server\./);
+  assert.match(box.textContent, /The settings may differ from what you entered/);
+  assert.match(box.textContent, /Forget the rejection and Jaunt asks again/);
+  assert.doesNotMatch(box.textContent, /exact configuration/);
+  assert.equal(byText(box, "a", "Show the rejection").getAttribute("href"), "#/resources/rejection/rj-7?node=n-db-01");
+  rejected = [];
+  list = [serviceDetail("tcp", { id: "s-mine", name: "grafana", state: "pending", address_hint: "192.0.2.40:3000", node: { id: "n-db-01", name: "db-01", active: true, connected: true } })];
+  mock.timers.tick(5000);
+  await settle();
+  assert.equal(byText(ui.root.querySelector(".wait.found"), "a", "Review and approve grafana").getAttribute("href"), "#/resources/service/s-mine");
+});
+
+test("a rejection of another address, of other labels or on another node is not taken for this configuration", async () => {
+  mock.timers.enable({ apis: ["setTimeout", "Date"], now: NOW * 1000 });
+  const rows = [
+    rejectedRow("tcp", { id: "rj-1", rejection_id: "rj-1", name: "grafana", address_hint: "192.0.2.99:3000", labels: { team: "ops" } }),
+    rejectedRow("tcp", { id: "rj-2", rejection_id: "rj-2", name: "grafana", address_hint: "192.0.2.40:3000", labels: { team: "other" } }),
+    rejectedRow("tcp", { id: "rj-3", rejection_id: "rj-3", name: "grafana", address_hint: "192.0.2.40:3000", labels: { team: "ops" }, host: { id: "n-other", name: "other-01" } }),
+  ];
+  ui = await mount(routes({ "GET /v1/web/resources": (request) => json(200, resourcesAnswer(request.query.get("state") === "rejected" ? rows : request.query.get("kind") === "server" ? [NODE_ROW] : [])) }), "#/add/tcp");
+  await chooseAgent();
+  type(labelled("Name people will use").querySelector("input"), "grafana");
+  type(labelled("Address the agent connects to").querySelector("input"), "192.0.2.40:3000");
+  addLabel("team", "ops");
+  click(byText(ui.root, "button", "I reloaded the agent, start watching"));
+  await settle();
+  assert.equal(ui.root.querySelector(".wait.stuck"), null);
+  assert.match(ui.root.querySelector(".wait").textContent, /Waiting for db-01 to announce grafana/);
 });

@@ -146,11 +146,11 @@ test("the search sends the name prefix and says it matches the start of a name, 
   assert.equal(calls().length, before);
 });
 
-test("the State menu offers the four states to an administrator and the Labels menu offers the labels of the loaded rows", async () => {
+test("the State menu offers the six states to an administrator and the Labels menu offers the labels of the loaded rows", async () => {
   ui = await mount({ ...signedIn(), ...config, ...pending, [LIST]: json(200, resourcesAnswer(FLEET)) }, "#/resources");
   click(trigger("State: Any"));
   const radios = Array.from(ui.root.querySelectorAll('.menu [role="menuitemradio"]'));
-  assert.deepEqual(radios.map((item) => [item.textContent, item.getAttribute("aria-checked")]), [["Any", "true"], ["Connected", "false"], ["Offline", "false"], ["Waiting for approval", "false"], ["Removed", "false"]]);
+  assert.deepEqual(radios.map((item) => [item.textContent, item.getAttribute("aria-checked")]), [["Any", "true"], ["Connected", "false"], ["Offline", "false"], ["Waiting for approval", "false"], ["Removed", "false"], ["Rejected", "false"], ["Change rejected", "false"]]);
   click(radios[3]);
   await settle();
   assert.equal(window.location.hash, "#/resources?state=pending");

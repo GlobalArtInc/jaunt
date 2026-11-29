@@ -22,6 +22,10 @@ function compareRows(left, right) {
   if (kinds !== 0) {
     return kinds;
   }
+  const rejected = Number(left.state === "rejected") - Number(right.state === "rejected");
+  if (rejected !== 0) {
+    return rejected;
+  }
   const first = left.id === null ? "" : left.id;
   const second = right.id === null ? "" : right.id;
   return first < second ? -1 : first > second ? 1 : 0;
@@ -110,7 +114,8 @@ function nameCell(row, admin) {
   const href = admin ? resourceHref(row) : null;
   const name = href === null ? el("span", { class: "name", text: clean(row.name) }) : el("a", { class: "name", href, text: clean(row.name) });
   const line = row.kind === "server" ? row.hostname : row.addressHint;
-  return el("span", { class: "cv" }, name, admin && line ? el("span", { class: "sub-line mono", text: clean(line) }) : null);
+  const note = row.state === "rejected" ? S.resources.rejectedLine : row.state === "change_rejected" ? S.resources.changeRejectedLine : null;
+  return el("span", { class: "cv" }, name, admin && line ? el("span", { class: "sub-line mono", text: clean(line) }) : null, admin && note !== null ? el("span", { class: "sub-line", text: note }) : null);
 }
 
 function hostCell(row) {
@@ -132,7 +137,7 @@ function columnsFor(admin) {
 export async function resourcesView(ctx) {
   const admin = ctx.can("nodes.approve");
   const kind = KINDS.includes(ctx.query.get("kind")) ? ctx.query.get("kind") : "";
-  const stateValues = admin ? ["connected", "offline", "pending", "removed"] : ["connected", "offline"];
+  const stateValues = admin ? ["connected", "offline", "pending", "removed", "rejected", "change_rejected"] : ["connected", "offline"];
   const state = stateValues.includes(ctx.query.get("state")) ? ctx.query.get("state") : "";
   const prefix = ctx.query.get("q") || "";
   const labels = ctx.query.getAll("label");
@@ -180,7 +185,7 @@ export async function resourcesView(ctx) {
     onReset: () => ctx.navigate("/resources", {}),
   });
 
-  const stateNames = { "": S.resources.stateAny, connected: S.resources.states.connected, offline: S.resources.states.offline, pending: S.resources.states.pending, removed: S.resources.states.removed };
+  const stateNames = { "": S.resources.stateAny, connected: S.resources.states.connected, offline: S.resources.states.offline, pending: S.resources.states.pending, removed: S.resources.states.removed, rejected: S.resources.states.rejected, change_rejected: S.resources.states.change_rejected };
   const stateMenu = dropdown({
     label: S.resources.stateButton(stateNames[state]),
     items: () => radioItems([["", stateNames[""]], ...stateValues.map((value) => [value, stateNames[value]])], state, (value) => go({ state: value })),

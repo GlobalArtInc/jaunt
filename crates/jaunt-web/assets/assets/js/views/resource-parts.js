@@ -79,6 +79,8 @@ export function readResource(raw) {
     addressHint: textOrNull(raw.address_hint),
     lastSeenAt: typeof raw.last_seen_at === "number" && Number.isFinite(raw.last_seen_at) ? raw.last_seen_at : null,
     flags: textList(raw.flags),
+    inSync: typeof raw.in_sync === "boolean" ? raw.in_sync : null,
+    rejectionId: isIdentifier(raw.rejection_id) ? raw.rejection_id : null,
     connect: readConnect(raw.kind, raw.connect),
   };
 }
@@ -99,7 +101,14 @@ export function serviceHref(id) {
   return "#/resources/service/" + encodeSegment(id);
 }
 
+export function rejectionHref(rejectionId, nodeId) {
+  return "#/resources/rejection/" + encodeSegment(rejectionId) + "?node=" + encodeSegment(nodeId);
+}
+
 export function resourceHref(row) {
+  if (row.state === "rejected") {
+    return row.rejectionId !== null && row.host !== null && row.host.id !== null ? rejectionHref(row.rejectionId, row.host.id) : null;
+  }
   if (row.id === null) {
     return null;
   }
@@ -143,6 +152,10 @@ export function stateBadges(row, { createsAccounts = false } = {}) {
     badges.push(badge("ok", S.resources.states.connected));
   } else if (row.state === "offline") {
     badges.push(badge("off", S.resources.states.offline));
+  } else if (row.state === "rejected") {
+    badges.push(titled(badge("off", S.resources.states.rejected), S.resources.rejectedTip));
+  } else if (row.state === "change_rejected") {
+    badges.push(titled(badge("warn", S.resources.states.change_rejected), S.resources.changeRejectedTip));
   } else {
     badges.push(badge("plain", clean(row.state)));
   }
@@ -350,7 +363,7 @@ export function connectEntries(ctx, row, filter, holder, withDetails) {
 }
 
 export function canConnect(row) {
-  return row.connect !== null && (row.state === "connected" || row.state === "offline");
+  return row.connect !== null && (row.state === "connected" || row.state === "offline" || row.state === "change_rejected");
 }
 
 export function connectMenu(ctx, row, { withDetails = false } = {}) {

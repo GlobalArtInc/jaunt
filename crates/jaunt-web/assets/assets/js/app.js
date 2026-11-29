@@ -18,6 +18,7 @@ import { approvalsView } from "./views/approvals.js";
 import { approveView } from "./views/approve.js";
 import { joinTokenView, joinTokensView } from "./views/join-tokens.js";
 import { serverView } from "./views/server.js";
+import { rejectionView } from "./views/rejection.js";
 import { resourcesView } from "./views/resources.js";
 import { serviceView } from "./views/service.js";
 import { revocationsView } from "./views/revocations.js";
@@ -51,6 +52,7 @@ const ROUTES = [
   { pattern: /^\/resources$/, view: resourcesView, permission: null, area: "resources", page: () => "resources", title: S.titles.resources },
   { pattern: /^\/resources\/server\/([^/]+)$/, view: serverView, permission: "nodes.approve", area: "resources", page: () => "resources", title: S.titles.resources },
   { pattern: /^\/resources\/service\/([^/]+)$/, view: serviceView, permission: "nodes.approve", area: "resources", page: () => "resources", title: S.titles.resources },
+  { pattern: /^\/resources\/rejection\/([^/]+)$/, view: rejectionView, permission: "nodes.approve", area: "resources", page: () => "resources", title: S.titles.resources },
   { pattern: /^\/nodes$/, redirect: nodesRedirect, area: "resources", page: () => "resources", title: S.titles.resources },
   { pattern: /^\/nodes\/([^/]+)$/, redirect: nodeRedirect, area: "resources", page: () => "resources", title: S.titles.resources },
   { pattern: /^\/approvals$/, view: approvalsView, permission: "nodes.approve", area: "resources", page: () => "approvals", title: S.titles.approvals },

@@ -6,8 +6,8 @@ import { S } from "../strings.js";
 import { badge, banner, button, chips, crumbs, dataTable, facts, linkButton, pageHead, panel } from "../ui.js";
 import { accessSection, rolesTable } from "./access-tables.js";
 import { labelEditor } from "./label-editor.js";
-import { canConnect, connectMenu, isIdentifier, kindMark, labelLink, readResource, serverHref, stateBadges } from "./resource-parts.js";
-import { agoText, changedParts, describeAllow, labelDiff, readRevisions, readService, sameLabels, settingRows } from "./service-data.js";
+import { canConnect, connectMenu, isIdentifier, kindMark, labelLink, readResource, rejectionHref, serverHref, stateBadges } from "./resource-parts.js";
+import { agoText, changedParts, comparisonRows, describeAllow, labelDiff, readRevisions, readService, sameLabels, settingRows } from "./service-data.js";
 import { setFlash, takeFlash } from "./shared.js";
 
 const SERVICES = "/v1/admin/services";
@@ -36,7 +36,7 @@ function dash() {
   return el("span", { class: "muted", "aria-label": S.resources.notApplicable, text: S.none });
 }
 
-function rowLike(service, { changeWaiting }) {
+function rowLike(service, { changeWaiting, changeRejected }) {
   const flags = [];
   if (changeWaiting) {
     flags.push("change_waiting");
@@ -47,7 +47,7 @@ function rowLike(service, { changeWaiting }) {
   if (service.state === "approved" && !service.announced) {
     flags.push("withdrawn");
   }
-  const state = service.state === "approved" ? (service.node.connected && service.announced ? "connected" : "offline") : service.state;
+  const state = changeRejected ? "change_rejected" : service.state === "approved" ? (service.node.connected && service.announced ? "connected" : "offline") : service.state;
   return { kind: service.kind, state, flags, revoked: false };
 }
 
@@ -58,7 +58,7 @@ function hostLink(service) {
   return el("a", { href: serverHref(service.node.id), text: clean(service.node.name) });
 }
 
-function factValue(row) {
+export function factValue(row) {
   if (row.text === null) {
     return S.service.unknownValue;
   }
@@ -102,8 +102,8 @@ function settingDiffCell(before, after) {
 }
 
 function diffTable(kind, approved, requested) {
-  const before = settingRows(kind, approved.settings, approved.addressHint);
-  const after = settingRows(kind, requested.settings, requested.addressHint);
+  const before = comparisonRows(kind, approved.settings, approved.addressHint);
+  const after = comparisonRows(kind, requested.settings, requested.addressHint);
   const rows = [[S.service.labels, labelChips(approved.labels), labelDiffCell(approved.labels, requested.labels)]];
   for (const row of before) {
     const other = after.find((candidate) => candidate.key === row.key);
@@ -155,10 +155,11 @@ function settingsPanel(service, approvedRev) {
     [S.service.livesOn, service.node.id === null ? null : el("span", {}, hostLink(service), " ", badge(service.node.connected ? "ok" : "off", service.node.connected ? S.resources.states.connected : S.resources.states.offline))],
     ...rows.map((row) => [row.label, factValue(row)]),
     [S.service.labels, labelChips(shown.labels)],
-    [S.service.approvedFact, approvedRev && approvedRev.decidedAt !== null ? S.service.approvedBy(approvedRev.revision, time(approvedRev.decidedAt), approvedRev.decidedBy === null ? null : clean(approvedRev.decidedBy)) : service.state === "approved" && service.approvedAt !== null ? S.service.approvedBy(service.revision, time(service.approvedAt), service.approvedBy === null ? null : clean(service.approvedBy)) : null],
+    [S.service.approvedFact, approvedRev && approvedRev.approvedAt !== null ? S.service.approvedBy(approvedRev.revision, time(approvedRev.approvedAt), approvedRev.approvedBy === null ? null : clean(approvedRev.approvedBy)) : service.state === "approved" && service.approvedAt !== null ? S.service.approvedBy(service.revision, time(service.approvedAt), service.approvedBy === null ? null : clean(service.approvedBy)) : null],
     [S.service.lastAnnounced, service.announced ? agoText(service.lastSeenAt) || null : S.service.notAnnounced],
   ];
-  return panel(S.service.settingsTitle, facts(entries));
+  const approved = approvedRev !== null;
+  return panel(approved ? S.service.settingsTitle : S.service.settingsTitleNeutral, el("div", {}, approved ? el("p", { class: "muted small", text: S.service.settingsNote }) : null, facts(entries)));
 }
 
 function sessionStateBadge(state) {
@@ -192,27 +193,38 @@ function historyTable(service, revisions) {
     }
     return mark;
   };
-  const decided = (rev) => {
+  const approvedCell = (rev) => {
     if (rev.state === "pending") {
       return S.service.requestedAt(agoText(rev.createdAt));
     }
-    if (rev.state === "rejected") {
-      return S.service.rejectedOn;
+    if (rev.approvedAt === null && rev.approvedBy === null) {
+      return S.service.neverApproved;
     }
-    return S.service.approvedByOn(rev.decidedBy === null ? null : clean(rev.decidedBy), rev.decidedAt === null ? "" : time(rev.decidedAt));
+    return S.service.approvedByOn(rev.approvedBy === null ? null : clean(rev.approvedBy), rev.approvedAt === null ? "" : time(rev.approvedAt));
+  };
+  const outcomeCell = (rev) => {
+    if (rev.state === "pending") {
+      return S.service.outcomeWaiting;
+    }
+    if (rev.state === "approved") {
+      return S.none;
+    }
+    const who = rev.closedBy === null ? null : clean(rev.closedBy);
+    const when = rev.closedAt === null ? "" : time(rev.closedAt);
+    return rev.outcome === null ? S.service.outcomeClosed(who, when) : S.service.outcomes[rev.outcome](who, when);
   };
   const changed = (rev, index) => {
     const older = revisions[index + 1];
     if (!older) {
       return rev.revision === 1 ? S.service.firstRequest : S.service.earlierNotShown;
     }
-    const parts = changedParts(older, rev);
+    const parts = changedParts(service.kind, older, rev);
     return parts.length > 0 ? parts.join("; ") : S.service.noChange;
   };
   return dataTable({
     caption: S.service.historyCaption(clean(service.name)),
-    columns: [{ label: S.service.colRevision }, { label: S.service.colState }, { label: S.service.colLabels }, { label: S.service.colChanged }, { label: S.service.colDecided }],
-    rows: revisions.map((rev, index) => [el("span", { class: rev.state === "approved" ? "rev-current" : null, text: String(rev.revision) }), stateBadge(rev), labelChips(rev.labels), changed(rev, index), decided(rev)]),
+    columns: [{ label: S.service.colRevision }, { label: S.service.colState }, { label: S.service.colLabels }, { label: S.service.colChanged }, { label: S.service.colApprovedBy }, { label: S.service.colClosed }],
+    rows: revisions.map((rev, index) => [el("span", { class: rev.state === "approved" ? "rev-current" : null, text: String(rev.revision) }), stateBadge(rev), labelChips(rev.labels), changed(rev, index), approvedCell(rev), outcomeCell(rev)]),
   });
 }
 
@@ -250,7 +262,7 @@ async function findApproved(ctx, service) {
 }
 
 function revisionOf(service, state) {
-  return { id: service.id, revision: service.revision, labels: service.labels, settings: service.settings, addressHint: service.addressHint, decidedBy: state === "approved" ? service.approvedBy : null, decidedAt: state === "approved" ? service.approvedAt : null, createdAt: service.createdAt, state };
+  return { id: service.id, revision: service.revision, labels: service.labels, settings: service.settings, addressHint: service.addressHint, approvedBy: state === "approved" ? service.approvedBy : null, approvedAt: state === "approved" ? service.approvedAt : null, closedBy: null, closedAt: null, outcome: null, createdAt: service.createdAt, state };
 }
 
 function holdButton(ctx, control, seconds) {
@@ -343,6 +355,8 @@ export async function serviceView(ctx) {
 
   const actionError = el("div", {});
   const connectRow = connectResult && connectResult.value;
+  const rejectionLink = !review && !change && connectRow && connectRow.state === "change_rejected" && connectRow.rejectionId !== null && isIdentifier(service.node.id) ? rejectionHref(connectRow.rejectionId, service.node.id) : null;
+  const approvedInSync = approvedService !== null ? approvedService.inSync : null;
 
   function showDecisionError(error) {
     if (error.status === 409 && DECIDED_CODES.includes(error.code)) {
@@ -396,7 +410,7 @@ export async function serviceView(ctx) {
     openConfirm({
       title: S.service.rejectTitle(name, hostName),
       extra: { before: [facts(entries)], after: [] },
-      effects: [...(change ? S.service.rejectEffectsChange(approvedRev.revision) : S.service.rejectEffectsNew(name, pendingRev.revision)), ...S.service.rejectEffectsAgain(hostName)],
+      effects: [...(change ? S.service.rejectEffectsChange(approvedRev.revision) : S.service.rejectEffectsNew(name, pendingRev.revision)), ...S.service.rejectEffectsRemembered(hostName)],
       danger: true,
       confirmLabel: change ? S.service.rejectConfirmChange : S.service.rejectConfirmNew,
       cancelLabel: change ? S.service.rejectKeepChange : S.service.rejectKeepNew,
@@ -449,7 +463,7 @@ export async function serviceView(ctx) {
     { class: "kind-line" },
     kindMark(service.kind, { sub: false }),
     service.kind === "postgres" ? el("span", { class: "muted", text: S.resources.kindSub.postgres }) : null,
-    stateBadges(rowLike(service, { changeWaiting: change })),
+    stateBadges(rowLike(service, { changeWaiting: change, changeRejected: rejectionLink !== null })),
     review ? el("span", { class: "muted", text: S.service.reviewKindLine(pendingRev.revision) }) : null,
   );
 
@@ -559,7 +573,13 @@ export async function serviceView(ctx) {
 
   parts.push(pageHead(name, { actions: headActions }), kindLine);
   if (service.state === "removed") {
-    parts.push(banner("warn", S.service.removedBanner(name), S.service.removedBannerBody, linkButton(S.service.backToResources, "#/resources", { small: true })));
+    const closed = revisions.find((rev) => rev.id === service.id);
+    const word = closed && closed.outcome === "rejected" ? S.service.rejectedBanner : S.service.removedBanner;
+    parts.push(banner("warn", word(name), S.service.removedBannerBody, linkButton(S.service.backToResources, "#/resources", { small: true })));
+  }
+
+  if (rejectionLink !== null) {
+    parts.push(banner("warn", S.service.changeRejectedTitle, S.service.changeRejectedBody, linkButton(S.service.showRejection, rejectionLink, { small: true })));
   }
 
   if (change) {
@@ -618,12 +638,22 @@ export async function serviceView(ctx) {
       },
     });
     const headingId = uniqueId("change-title");
+    const changeParts = changedParts(service.kind, approvedRev, pendingRev);
     parts.push(
       el(
         "section",
         { class: "panel panel-accent", "aria-labelledby": headingId },
         el("header", {}, el("h2", { id: headingId, text: S.service.changeTitle }), el("span", { class: "sub", text: S.service.changeSub(pendingRev.revision, agoText(pendingRev.createdAt), hostName) })),
-        el("div", { class: "body" }, diffTable(service.kind, approvedRev, pendingRev), impactSlot, editPanel, actionError),
+        el(
+          "div",
+          { class: "body" },
+          el("p", { text: approvedInSync === true ? S.service.changeWaitingLabels : S.service.changeWaitingSettings }),
+          changeParts.length > 0 ? el("p", { class: "muted", text: S.service.changeLead(changeParts) }) : null,
+          diffTable(service.kind, approvedRev, pendingRev),
+          impactSlot,
+          editPanel,
+          actionError,
+        ),
         el("footer", {}, approveButton, editButton, button(S.service.rejectChange, { kind: "danger-outline", onClick: openReject })),
       ),
     );

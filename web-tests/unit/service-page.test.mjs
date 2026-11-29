@@ -91,7 +91,7 @@ test("a waiting change shows the approved revision against the requested one wit
   assert.equal(labels.querySelectorAll("del.chg").length, 1);
   assert.equal(labels.querySelectorAll("ins.chg").length, 2);
   const same = Array.from(change.querySelectorAll("tbody tr")).filter((row) => row.querySelector(".same"));
-  assert.equal(same.length, 3);
+  assert.equal(same.length, 5);
   const blocks = change.querySelectorAll(".impact > div");
   assert.match(blocks[0].textContent, /Gains access if you approve/);
   assert.match(blocks[0].textContent, /Role platform-dba \(group platform\): database users app, readonly; databases all/);
@@ -128,13 +128,14 @@ test("Edit labels, then approve reveals the label editor and sends the edited la
   assert.deepEqual(posts("/s-4/approve")[0].body, { labels: { env: "prod", team: "data", region: "ru" } });
 });
 
-test("rejecting a change asks first and says the approved revision keeps working and that a rejection is not remembered", async () => {
+test("rejecting a change asks first and says the approved revision keeps working and that the rejection is remembered and can be forgotten", async () => {
   ui = await mount(changeRoutes(), "#/resources/service/s-1");
   click(trigger("Reject change…"));
   assert.match(dialog().querySelector("h2").textContent, /Reject lk-ru-prod from db-01\?/);
   assert.match(dialog().textContent, /Revision 3 keeps working as approved/);
-  assert.match(dialog().textContent, /does not remember a rejection yet/);
-  assert.match(dialog().textContent, /remove the service from the agent configuration on db-01/);
+  assert.match(dialog().textContent, /remembered for this exact announcement: the agent on db-01 is not asked again while it announces the same address, settings and labels/);
+  assert.match(dialog().textContent, /forget the rejection later, on the page of db-01 under Rejected requests/);
+  assert.doesNotMatch(dialog().textContent, /does not remember/);
   assert.equal(posts("/reject").length, 0);
   click(dialogButton("Keep the change"));
   assert.equal(dialog(), null);
@@ -212,7 +213,7 @@ test("rejecting a new request says that nothing changes for anyone, and goes bac
   ui = await mount(reviewRoutes("tcp", {}, { "GET /v1/web/resources": json(200, resourcesAnswer([])) }), "#/resources/service/s-4");
   click(trigger("Reject request…"));
   assert.match(dialog().textContent, /No version of grafana was approved before, so nothing changes for anyone/);
-  assert.match(dialog().textContent, /does not remember a rejection yet/);
+  assert.match(dialog().textContent, /remembered for this exact announcement/);
   click(dialogButton("Reject request"));
   await settle();
   assert.equal(posts("/s-4/reject").length, 1);
@@ -263,7 +264,7 @@ test("Remove needs the exact name, says what it does to open sessions from the p
   assert.match(facts, /192\.0\.2\.15:5432/);
   assert.match(dialog().textContent, /2 open sessions are using it now/);
   assert.match(dialog().textContent, /Clients can no longer connect to lk-ru-prod from now on/);
-  assert.match(dialog().textContent, /announced again at the next connection and waits for approval as a new request/);
+  assert.match(dialog().textContent, /announced again at the next connection or after a reload and waits for approval as a new request/);
   const confirm = dialogButton("Remove lk-ru-prod");
   assert.equal(confirm.disabled, true);
   const input = dialog().querySelector("input");

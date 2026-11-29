@@ -6,6 +6,7 @@ import { banner, button, chips, crumbs, dataTable, facts, fingerprint, linkButto
 import { setFlash, takeFlash } from "./shared.js";
 import { openRevokeDialog } from "./revocations.js";
 import { accessSection } from "./access-tables.js";
+import { rejectionsPanel } from "./rejection-parts.js";
 import { SERVICE_KINDS } from "./service-data.js";
 import { canConnect, connectMenu, isIdentifier, kindMark, labelLink, pinButton, readResource, serviceHref, stateBadges } from "./resource-parts.js";
 
@@ -169,6 +170,7 @@ export async function serverView(ctx) {
     [S.node.enrolled, S.node.enrolledBy(time(node.created_at), clean(node.approved_by))],
     [S.node.removedAt, node.removed_at ? time(node.removed_at) : null],
   ];
+  const rejections = node.state === "active" ? rejectionsPanel(ctx, { id, name: node.name }) : null;
   const sessions = node.sessions || { open: 0, last_24h: 0 };
   const sessionsBody = el(
     "div",
@@ -191,8 +193,12 @@ export async function serverView(ctx) {
       panel(S.node.factsTitle, facts(entries)),
       el("div", {}, panel(S.node.sessionsTitle, sessionsBody), servicesPanel(node, services)),
     ),
+    rejections === null ? null : rejections.element,
     canReadSessions && !noSsh ? panel(S.node.accessTitle, access) : null,
   );
+  if (rejections !== null) {
+    await rejections.load();
+  }
 }
 
 function expiryText(seconds) {

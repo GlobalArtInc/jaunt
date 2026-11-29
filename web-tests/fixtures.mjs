@@ -170,6 +170,8 @@ export function resourceRow(overrides = {}) {
     address_hint: null,
     last_seen_at: NOW,
     flags: [],
+    in_sync: null,
+    rejection_id: null,
     connect: { logins: ["deploy"] },
     ...overrides,
   };
@@ -181,11 +183,32 @@ export function serviceRow(kind, overrides = {}) {
     postgres: { id: "s-pg", name: "lk-ru-prod", hostname: null, address_hint: "192.0.2.15:5432", connect: { db_users: ["app", "readonly"], db_names: ["lk", "lk_archive"] } },
     kubernetes: { id: "s-kube", name: "prod-eu", hostname: null, address_hint: null, connect: { kube_groups: ["view", "deploy"] } },
   }[kind];
-  return resourceRow({ kind, host: { id: "n-db-01", name: "db-01" }, ...defaults, ...overrides });
+  return resourceRow({ kind, host: { id: "n-db-01", name: "db-01" }, in_sync: true, ...defaults, ...overrides });
+}
+
+export function rejectedRow(kind, overrides = {}) {
+  return serviceRow(kind, { id: "rj-1", rejection_id: "rj-1", state: "rejected", in_sync: null, connect: null, flags: [], ...overrides });
+}
+
+export function rejection(kind, overrides = {}) {
+  const detail = serviceDetail(kind);
+  return {
+    id: "rj-1",
+    kind,
+    name: detail.name,
+    labels: { env: "prod", team: "lk" },
+    address_hint: detail.address_hint,
+    settings: detail.settings,
+    rejected_by: "alice@example.com",
+    rejected_at: NOW - 3600,
+    last_announced_at: NOW - 120,
+    current: true,
+    ...overrides,
+  };
 }
 
 export function personRow(row) {
-  const { id: _id, revoked: _revoked, host: _host, hostname: _hostname, address_hint: _address, last_seen_at: _seen, flags: _flags, ...rest } = row;
+  const { id: _id, revoked: _revoked, host: _host, hostname: _hostname, address_hint: _address, last_seen_at: _seen, flags: _flags, in_sync: _sync, rejection_id: _rejection, ...rest } = row;
   return rest;
 }
 
@@ -212,6 +235,7 @@ export function serviceDetail(kind, overrides = {}) {
     state: "approved",
     revision: 3,
     announced: true,
+    in_sync: true,
     labels: { env: "prod", team: "lk" },
     announced_labels: { env: "prod", team: "lk" },
     settings,
@@ -239,6 +263,9 @@ export function revision(kind, overrides = {}) {
     address_hint: detail.address_hint,
     decided_by: "alice@example.com",
     decided_at: NOW - 86400,
+    closed_by: null,
+    closed_at: null,
+    outcome: null,
     created_at: NOW - 90000,
     ...overrides,
   };

@@ -62,6 +62,10 @@ function seedServices() {
     revision,
     state,
     announced: true,
+    in_sync: true,
+    closed_by: null,
+    closed_at: null,
+    outcome: null,
     labels,
     announced_labels: labels,
     settings: kind === "tcp" ? { idle_timeout_secs: 3600 } : kind === "postgres" ? { tls: { ca_file: "/etc/jaunt/pg-ca.pem", server_name: name + "-01" }, audit: { queries: "text", max_query_bytes: 4096 } } : { api: "in-cluster", audit: "mutating" },
@@ -75,20 +79,45 @@ function seedServices() {
   return [
     record("s-wiki", "n-2", "tcp", "internal-wiki", 1, "approved", { team: "docs" }, { address_hint: "192.0.2.41:8080" }),
     record("s-analytics", "n-3", "postgres", "analytics", 1, "approved", { env: "prod", team: "data" }, { address_hint: "192.0.2.17:5432" }),
-    record("s-lk-1", "n-3", "postgres", "lk-ru-prod", 1, "removed", { env: "prod", team: "lk-dev" }, { approved_by: null, approved_at: null, address_hint: "192.0.2.15:5432", created_at: t - 9 * 86400 }),
-    record("s-lk-2", "n-3", "postgres", "lk-ru-prod", 2, "removed", { env: "prod" }, { address_hint: "192.0.2.15:5432", created_at: t - 8 * 86400 }),
-    record("s-lk-3", "n-3", "postgres", "lk-ru-prod", 3, "approved", { env: "prod", team: "lk" }, { address_hint: "192.0.2.15:5432", created_at: t - 7 * 86400 }),
+    record("s-lk-1", "n-3", "postgres", "lk-ru-prod", 1, "removed", { env: "prod", team: "lk-dev" }, { approved_by: null, approved_at: null, address_hint: "192.0.2.15:5432", created_at: t - 9 * 86400, closed_by: "bob@example.com", closed_at: t - 8 * 86400, outcome: "rejected" }),
+    record("s-lk-2", "n-3", "postgres", "lk-ru-prod", 2, "removed", { env: "prod" }, { address_hint: "192.0.2.15:5432", created_at: t - 8 * 86400, closed_by: "alice@example.com", closed_at: t - 7 * 86400, outcome: "replaced" }),
+    record("s-lk-3", "n-3", "postgres", "lk-ru-prod", 3, "approved", { env: "prod", team: "lk" }, { address_hint: "192.0.2.15:5432", created_at: t - 7 * 86400, in_sync: false }),
     record("s-lk-4", "n-3", "postgres", "lk-ru-prod", 4, "pending", { env: "prod", team: "platform", region: "ru" }, { address_hint: "192.0.2.15:5432", created_at: t - 600, settings: { tls: { ca_file: "/etc/jaunt/pg-ca.pem", server_name: "lk-ru-prod-01" }, audit: { queries: "digest", max_query_bytes: 4096 } } }),
     record("s-grafana", "n-1", "tcp", "grafana", 1, "pending", { team: "ops" }, { address_hint: "192.0.2.40:3000", created_at: t - 240 }),
     record("s-metabase-ok", "n-1", "tcp", "metabase", 1, "approved", { team: "data" }, { address_hint: "192.0.2.42:3000" }),
     record("s-metabase", "n-2", "tcp", "metabase", 1, "pending", { team: "data" }, { address_hint: "192.0.2.43:3000", created_at: t - 3600 }),
     record("s-prod-eu", "n-13", "kubernetes", "prod-eu", 1, "approved", { env: "prod", region: "eu" }),
     record("s-staging", "n-4", "kubernetes", "staging", 1, "approved", { env: "staging" }),
+    record("s-billing", "n-3", "postgres", "billing-pg", 1, "approved", { env: "prod", team: "finance" }, { address_hint: "192.0.2.19:5432", in_sync: false }),
     record("s-reports", "n-3", "postgres", "reports", 1, "approved", { env: "prod", team: "finance" }, { address_hint: "192.0.2.18:5432" }),
     record("s-flow-approve", "n-1", "tcp", "flow-approve", 1, "pending", { team: "ops" }, { address_hint: "192.0.2.50:3000", created_at: t - 100 }),
     record("s-flow-reject", "n-1", "tcp", "flow-reject", 1, "pending", { team: "ops" }, { address_hint: "192.0.2.51:3000", created_at: t - 90 }),
     record("s-flow-remove", "n-1", "tcp", "flow-remove", 1, "approved", { team: "ops" }, { address_hint: "192.0.2.52:3000" }),
     record("s-hostile", "n-8", "tcp", '<img src=x onerror="window.__pwned=1">', 1, "approved", { '"><script>1</script>': "‮txt.exe" }, { address_hint: "‮evil.example:1" }),
+  ];
+}
+
+function seedRejections() {
+  const t = now();
+  const make = (id, node_id, kind, name, labels, address_hint, extra = {}) => ({
+    id,
+    node_id,
+    kind,
+    name,
+    labels,
+    address_hint,
+    settings: kind === "tcp" ? { idle_timeout_secs: 3600 } : { tls: { ca_file: "/etc/jaunt/pg-ca.pem", server_name: name + "-02" }, audit: { queries: "digest", max_query_bytes: 8192 } },
+    rejected_by: "alice@example.com",
+    rejected_at: t - 3600,
+    last_announced_at: t - 90,
+    current: true,
+    ...extra,
+  });
+  return [
+    make("rj-billing", "n-3", "postgres", "billing-pg", { env: "prod", team: "finance" }, "192.0.2.99:5432"),
+    make("rj-metrics", "n-1", "tcp", "metrics-ui", { team: "ops" }, "192.0.2.60:3000"),
+    make("rj-old-wiki", "n-3", "tcp", "old-wiki", { team: "docs" }, "192.0.2.61:8080", { rejected_at: t - 9 * 86400, last_announced_at: t - 8 * 86400, current: false, rejected_by: "bob@example.com" }),
+    make("rj-hostile", "n-8", "tcp", '<img src=x onerror="window.__pwned=1">', { '"><script>1</script>': "‮txt.exe" }, "‮evil.example:1", { rejected_by: "<b>mallory</b>" }),
   ];
 }
 
@@ -148,6 +177,7 @@ export async function startStub({ permissions }) {
   const state = {
     nodes: seedNodes(),
     services: seedServices(),
+    rejections: seedRejections(),
     tokens: seedTokens(),
     sessions: seedSessions(),
     revocations: [{ id: "r-1", kind: "user", subject: "u-mallory", reason: "Left the company", created_at: now() - 86400, created_by: "web:u-alice" }],
@@ -243,6 +273,7 @@ export async function startStub({ permissions }) {
       state: record.state,
       revision: record.revision,
       announced: record.announced,
+      in_sync: record.in_sync !== false,
       labels: record.labels,
       announced_labels: record.announced_labels,
       settings: record.settings,
@@ -286,6 +317,8 @@ export async function startStub({ permissions }) {
               address_hint: null,
               last_seen_at: node.connected ? t : t - 3 * 3600,
               flags: [...(node.ssh_enabled === false ? ["no_ssh"] : []), ...(node.creates_accounts && node.connected ? ["creates_accounts"] : [])],
+              in_sync: null,
+              rejection_id: null,
             }
           : {}),
       });
@@ -309,7 +342,9 @@ export async function startStub({ permissions }) {
       const reached = primary.name !== "reports" || !admin ? true : false;
       const usable = host.state === "active" && !host.revoked && primary.state === "approved" && reached;
       const connect = !usable ? null : primary.kind === "postgres" ? { db_users: ["app", "readonly"], db_names: ["lk", "lk_archive"] } : primary.kind === "kubernetes" ? { kube_groups: ["view", "deploy"] } : {};
-      const shown = host.state !== "active" || primary.state === "removed" ? "removed" : primary.state === "pending" ? "pending" : host.connected && primary.announced ? "connected" : "offline";
+      const rejection = state.rejections.find((entry) => entry.current && entry.node_id === primary.node_id && entry.kind === primary.kind && entry.name === primary.name);
+      const changeRejected = admin && primary.state === "approved" && !slot.pending && primary.in_sync === false && Boolean(rejection);
+      const shown = host.state !== "active" || primary.state === "removed" ? "removed" : primary.state === "pending" ? "pending" : changeRejected ? "change_rejected" : host.connected && primary.announced ? "connected" : "offline";
       const flags = [];
       if (primary.state === "approved" && slot.pending) flags.push("change_waiting");
       if (primary.state === "pending" && body.conflict) flags.push("name_taken");
@@ -320,7 +355,27 @@ export async function startStub({ permissions }) {
         labels: primary.labels,
         state: shown,
         connect,
-        ...(admin ? { id: primary.id, revoked: Boolean(host.revoked), host: { id: host.id, name: host.name }, hostname: null, address_hint: primary.address_hint, last_seen_at: shown === "connected" ? t : primary.last_seen_at, flags } : {}),
+        ...(admin ? { id: primary.id, revoked: Boolean(host.revoked), host: { id: host.id, name: host.name }, hostname: null, address_hint: primary.address_hint, last_seen_at: shown === "connected" ? t : primary.last_seen_at, flags, in_sync: primary.in_sync !== false, rejection_id: changeRejected ? rejection.id : null } : {}),
+      });
+    }
+    for (const rejection of admin ? state.rejections : []) {
+      const host = nodeById(rejection.node_id);
+      if (!rejection.current || !host || host.state !== "active") continue;
+      rows.push({
+        kind: rejection.kind,
+        name: rejection.name,
+        labels: rejection.labels,
+        state: "rejected",
+        connect: null,
+        id: rejection.id,
+        revoked: Boolean(host.revoked),
+        host: { id: host.id, name: host.name },
+        hostname: null,
+        address_hint: rejection.address_hint,
+        last_seen_at: rejection.last_announced_at,
+        flags: [],
+        in_sync: null,
+        rejection_id: rejection.id,
       });
     }
     return rows;
@@ -483,7 +538,7 @@ export async function startStub({ permissions }) {
         return send(response, 200, { service: serviceBody(record) });
       }
       if (suffix === "/revisions" && method === "GET") {
-        const revisions = sameSlot(record).slice(0, 8).map((entry) => ({ id: entry.id, revision: entry.revision, state: revisionState(entry), labels: entry.labels, announced_labels: entry.announced_labels, settings: entry.settings, address_hint: entry.address_hint, decided_by: entry.approved_by, decided_at: entry.approved_at, created_at: entry.created_at }));
+        const revisions = sameSlot(record).slice(0, 8).map((entry) => ({ id: entry.id, revision: entry.revision, state: revisionState(entry), labels: entry.labels, announced_labels: entry.announced_labels, settings: entry.settings, address_hint: entry.address_hint, decided_by: entry.approved_by, decided_at: entry.approved_at, closed_by: entry.closed_by, closed_at: entry.closed_at, outcome: entry.outcome, created_at: entry.created_at }));
         return send(response, 200, { service_id: record.id, revisions });
       }
       if (suffix === "/access" && method === "GET") {
@@ -508,6 +563,27 @@ export async function startStub({ permissions }) {
         if (record.state !== "pending") return send(response, 409, { error: record.state === "approved" ? "service_approved" : "service_removed" });
         record.state = "removed";
         return send(response, 200, { service: serviceBody(record) });
+      }
+    }
+    if ((match = /^\/v1\/admin\/service-rejections(?:\/([^/]+))?$/.exec(path))) {
+      if (!need("nodes.approve")) return;
+      if (!match[1] && method === "GET") {
+        const nodeId = url.searchParams.get("node_id");
+        if (!nodeId) return send(response, 422, { error: "invalid_node_id" });
+        const items = state.rejections.filter((entry) => entry.node_id === nodeId).sort((left, right) => left.rejected_at - right.rejected_at || (left.id < right.id ? -1 : 1)).map(({ node_id: _node, ...view }) => view);
+        return send(response, 200, page(items, url, "rejections"));
+      }
+      if (match[1] && method === "DELETE") {
+        const found = state.rejections.find((entry) => entry.id === decodeURIComponent(match[1]));
+        if (!found) return send(response, 404, { error: "not_found" });
+        const host = nodeById(found.node_id);
+        state.rejections = state.rejections.filter((entry) => entry !== found);
+        if (!host || host.state !== "active") return send(response, 409, { error: "node_not_active" });
+        if (!found.current) return send(response, 200, { requested: null });
+        const revision = Math.max(0, ...sameSlot(found).map((entry) => entry.revision)) + 1;
+        const created = { id: "s-asked-" + found.id, node_id: found.node_id, kind: found.kind, name: found.name, revision, state: "pending", announced: true, in_sync: true, closed_by: null, closed_at: null, outcome: null, labels: found.labels, announced_labels: found.labels, settings: found.settings, address_hint: found.address_hint, approved_by: null, approved_at: null, created_at: now(), last_seen_at: now() };
+        state.services.push(created);
+        return send(response, 200, { requested: created.id });
       }
     }
     if (path === "/v1/admin/access/preview" && method === "POST") {
@@ -732,6 +808,7 @@ export async function startStub({ permissions }) {
     },
     resetServices() {
       state.services = seedServices();
+      state.rejections = seedRejections();
     },
     limitLookups(limited) {
       state.lookupLimited = limited;
