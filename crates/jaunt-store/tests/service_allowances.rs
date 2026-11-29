@@ -3,8 +3,9 @@ use std::path::PathBuf;
 use jaunt_proto::{ServiceAllowance, ServiceKind as WireKind};
 use jaunt_store::{
     AnnounceOutcome, Announced, AnnouncedService, Announcement, JoinEnrollment, JoinOutcome,
-    JoinToken, Labels, NameScope, NewJoinToken, Service, ServiceApproval, ServiceApproveOutcome,
-    ServiceChange, ServiceDecisionOutcome, ServiceKind, ServiceQuery, ServiceState, Store,
+    JoinToken, Labels, NameScope, NewJoinToken, RevisionChange, Service, ServiceApproval,
+    ServiceApproveOutcome, ServiceChange, ServiceDecision, ServiceDecisionOutcome, ServiceKind,
+    ServiceQuery, ServiceState, Store,
 };
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{Row, SqlitePool};
@@ -103,7 +104,7 @@ fn requested(announced: &Announced) -> Vec<&Service> {
         .changes
         .iter()
         .filter_map(|change| match change {
-            ServiceChange::Requested(service) => Some(service),
+            ServiceChange::Requested { service, .. } => Some(service),
             _ => None,
         })
         .collect()
@@ -487,7 +488,7 @@ async fn a_name_served_by_another_active_node_waits_until_that_node_is_gone() {
 }
 
 #[tokio::test]
-async fn only_the_first_approval_is_automatic_and_settings_change_in_place() {
+async fn only_the_first_revision_is_approved_by_the_token_and_a_settings_change_waits() {
     let f = fixture().await;
     let token = f
         .token("hash-a", vec![prod("prod-eu"), prod("prod-us")])
@@ -519,15 +520,35 @@ async fn only_the_first_approval_is_automatic_and_settings_change_in_place() {
         .await;
 
     assert!(pre_approved(&later).is_empty(), "{later:?}");
-    assert_eq!(requested(&later).len(), 1);
+    let mut changes: Vec<(&str, RevisionChange)> = later
+        .changes
+        .iter()
+        .filter_map(|change| match change {
+            ServiceChange::Requested { service, change } => Some((service.name.as_str(), *change)),
+            _ => None,
+        })
+        .collect();
+    changes.sort_unstable_by_key(|(name, _)| *name);
+    assert_eq!(
+        changes,
+        [
+            ("prod-eu", RevisionChange::Settings),
+            ("prod-us", RevisionChange::Labels)
+        ]
+    );
     assert_eq!(
         f.state_of(&node, "prod-us").await,
         [(1, ServiceState::Approved), (2, ServiceState::Pending)]
     );
+    assert_eq!(
+        f.state_of(&node, "prod-eu").await,
+        [(1, ServiceState::Approved), (2, ServiceState::Pending)]
+    );
     let kept = f.store.services().get(&eu).await.unwrap().unwrap();
     assert_eq!(kept.state, ServiceState::Approved);
-    assert_eq!(kept.revision, 1);
-    assert!(kept.settings.contains("\"all\""), "{}", kept.settings);
+    assert_eq!(kept.settings, KUBE_SETTINGS);
+    assert!(!kept.in_sync);
+    assert_eq!(f.allowance_names(&node).await, ["prod-eu", "prod-us"]);
 }
 
 #[tokio::test]
@@ -560,8 +581,26 @@ async fn an_administrator_decision_ends_the_allowance_of_that_service_only() {
         .id
         .clone();
 
-    let removed = f.store.services().remove(&eu).await.unwrap();
-    let rejected = f.store.services().reject(&stage).await.unwrap();
+    let removed = f
+        .store
+        .services()
+        .remove(&ServiceDecision {
+            id: &eu,
+            decided_by: "web:admin",
+            now: NOW + 2,
+        })
+        .await
+        .unwrap();
+    let rejected = f
+        .store
+        .services()
+        .reject(&ServiceDecision {
+            id: &stage,
+            decided_by: "web:admin",
+            now: NOW + 2,
+        })
+        .await
+        .unwrap();
 
     assert!(matches!(removed, ServiceDecisionOutcome::Done(_)));
     assert!(matches!(rejected, ServiceDecisionOutcome::Done(_)));

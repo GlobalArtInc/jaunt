@@ -12,8 +12,9 @@ use http_body_util::BodyExt;
 use jaunt_proto::{
     AGENT_CAPABILITIES_PATH, AGENT_EVENTS_MAX_BODY_BYTES, AGENT_EVENTS_PATH,
     AGENT_SERVICE_AUTHORIZE_PATH, AGENT_SERVICE_CERTIFICATE_PATH, AGENT_SERVICE_END_PATH,
-    AGENT_SERVICES_PATH, AGENT_SESSION_ACCOUNT_PATH, AGENT_SESSION_CHILD_PATH, AGENT_TRUST_V3_PATH,
-    CLIENT_CONFIG_V2_PATH, ErrorBody, SERVICES_PATH, X509_CERTIFICATES_PATH,
+    AGENT_SERVICES_PATH, AGENT_SERVICES_V2_PATH, AGENT_SESSION_ACCOUNT_PATH,
+    AGENT_SESSION_CHILD_PATH, AGENT_TRUST_V3_PATH, CLIENT_CONFIG_V2_PATH, ErrorBody, SERVICES_PATH,
+    X509_CERTIFICATES_PATH,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -72,6 +73,7 @@ pub(crate) fn agent_router(control: Control) -> Router {
                 .layer(DefaultBodyLimit::max(services::ANNOUNCEMENT_BODY_BYTES))
                 .get(services::served),
         )
+        .route(AGENT_SERVICES_V2_PATH, get(services::served_v2))
         .route(
             "/v1/agent/recordings/{session_id}/chunks",
             post(recordings::chunk).layer(DefaultBodyLimit::max(recordings::chunk_route_limit(

@@ -440,17 +440,23 @@ async fn changed_labels_wait_while_the_approved_revision_stays_offered() {
     announced(&harness, &node_id, &set(&[moved])).await;
     let events = service_events(take_recording());
     let names_of: Vec<&str> = events.iter().map(|event| event["event"].as_str()).collect();
-    assert_eq!(names_of, ["service.superseded"]);
-    assert!(
-        listed(&harness, &approver, "state=pending")
-            .await
-            .is_empty()
+    assert_eq!(
+        names_of,
+        [
+            "service.out_of_sync",
+            "service.superseded",
+            "service.requested"
+        ]
     );
+    assert_eq!(named(&events, "service.requested")["change"], "settings");
+    let waiting = only_pending(&harness, &approver).await;
+    assert_eq!(waiting["address_hint"], json!("10.0.0.6:3000"));
+    assert_eq!(waiting["settings"], json!({"idle_timeout_secs": 60}));
     let approved = listed(&harness, &approver, "state=approved").await;
     assert_eq!(approved.len(), 1);
     assert_eq!(approved[0]["id"], first["id"]);
-    assert_eq!(approved[0]["address_hint"], json!("10.0.0.6:3000"));
-    assert_eq!(approved[0]["settings"], json!({"idle_timeout_secs": 60}));
+    assert_eq!(approved[0]["address_hint"], json!("10.0.0.5:3000"));
+    assert_eq!(approved[0]["settings"], json!({"idle_timeout_secs": 3600}));
     assert_eq!(approved[0]["labels"], json!({"team": "ops"}));
 
     start_recording();
@@ -1079,4 +1085,251 @@ async fn a_removed_node_is_rate_limited_before_the_store_is_read() {
     let limited = served(&harness, Some(&gone)).await;
     assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
     assert!(limited.headers.get("retry-after").is_some());
+}
+
+const ANNOUNCE_V2: &str = "/v2/agent/services";
+
+async fn served_v2(harness: &Harness, node_id: Option<&str>) -> Reply {
+    crate::issuance_support::get(&harness.agent_router, ANNOUNCE_V2, None, node_id).await
+}
+
+async fn approved_revisions(harness: &Harness, node_id: &str) -> Value {
+    let reply = served_v2(harness, Some(node_id)).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    let parsed: jaunt_proto::NodeServicesV2 = serde_json::from_slice(&reply.body).unwrap();
+    serde_json::to_value(parsed).unwrap()
+}
+
+fn count(events: &[Captured], name: &str) -> usize {
+    events.iter().filter(|event| event["event"] == name).count()
+}
+
+fn moved_grafana() -> Value {
+    let mut moved = tcp("grafana", "ops");
+    moved["address"] = json!("10.0.0.6:3000");
+    moved
+}
+
+async fn approved_grafana(harness: &Harness, approver: &Admin, node_id: &str) -> Value {
+    announced(harness, node_id, &set(&[tcp("grafana", "ops")])).await;
+    let first = only_pending(harness, approver).await;
+    let reply = approve(harness, approver, &first["id"], &json!({})).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    first["id"].clone()
+}
+
+#[tokio::test]
+async fn an_out_of_sync_service_is_hidden_from_v1_and_given_to_v2_as_approved() {
+    let harness = web_harness(&[]).await;
+    let approver = admin(&harness, "approver").await;
+    let node_id = node(&harness, "web-01").await;
+    let other_id = node(&harness, "web-02").await;
+    let id = approved_grafana(&harness, &approver, &node_id).await;
+    announced(&harness, &other_id, &set(&[tcp("loki", "ops")])).await;
+    let loki = only_pending(&harness, &approver).await;
+    let reply = approve(&harness, &approver, &loki["id"], &json!({})).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    let as_approved = json!({"services": [{"id": id, "kind": "tcp", "name": "grafana",
+        "address": "10.0.0.5:3000", "settings": {"idle_timeout_secs": 3600}}]});
+    assert_eq!(approved_revisions(&harness, &node_id).await, as_approved);
+    assert_eq!(
+        approved_revisions(&harness, &other_id).await,
+        json!({"services": [{"id": loki["id"], "kind": "tcp", "name": "loki",
+            "address": "10.0.0.5:3000", "settings": {"idle_timeout_secs": 3600}}]})
+    );
+    assert_eq!(served_names(&harness, &node_id).await, ["tcp/grafana"]);
+
+    start_recording();
+    announced(&harness, &node_id, &set(&[moved_grafana()])).await;
+    announced(&harness, &node_id, &set(&[moved_grafana()])).await;
+    let drifted = service_events(take_recording());
+
+    assert_eq!(count(&drifted, "service.out_of_sync"), 1);
+    assert_eq!(named(&drifted, "service.out_of_sync")["service_id"], id);
+    assert_eq!(named(&drifted, "service.out_of_sync")["node_id"], node_id);
+    assert_eq!(count(&drifted, "service.in_sync"), 0);
+    assert!(served_names(&harness, &node_id).await.is_empty());
+    assert_eq!(approved_revisions(&harness, &node_id).await, as_approved);
+
+    start_recording();
+    announced(&harness, &node_id, &set(&[tcp("grafana", "ops")])).await;
+    announced(&harness, &node_id, &set(&[tcp("grafana", "ops")])).await;
+    let back = service_events(take_recording());
+
+    assert_eq!(count(&back, "service.in_sync"), 1);
+    assert_eq!(named(&back, "service.in_sync")["service_id"], id);
+    assert_eq!(count(&back, "service.out_of_sync"), 0);
+    assert_eq!(served_names(&harness, &node_id).await, ["tcp/grafana"]);
+    assert_eq!(approved_revisions(&harness, &node_id).await, as_approved);
+}
+
+#[tokio::test]
+async fn approving_a_settings_change_serves_the_new_address_and_marks_the_old_revision_replaced() {
+    let harness = web_harness(&[]).await;
+    let approver = admin(&harness, "approver").await;
+    let node_id = node(&harness, "web-01").await;
+    let first = approved_grafana(&harness, &approver, &node_id).await;
+    announced(&harness, &node_id, &set(&[moved_grafana()])).await;
+    let waiting = only_pending(&harness, &approver).await;
+
+    start_recording();
+    let reply = approve(&harness, &approver, &waiting["id"], &json!({})).await;
+    let events = service_events(take_recording());
+
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    let approved = named(&events, "service.approved");
+    assert_eq!(approved["address"], "10.0.0.6:3000");
+    assert_eq!(approved["settings"], "{\"idle_timeout_secs\":3600}");
+    assert_eq!(approved["replaced_id"], first.as_str().unwrap());
+    assert_eq!(count(&events, "service.in_sync"), 0);
+    assert_eq!(
+        approved_revisions(&harness, &node_id).await,
+        json!({"services": [{"id": waiting["id"], "kind": "tcp", "name": "grafana",
+            "address": "10.0.0.6:3000", "settings": {"idle_timeout_secs": 3600}}]})
+    );
+    assert_eq!(served_names(&harness, &node_id).await, ["tcp/grafana"]);
+    let history = get(
+        &harness,
+        &format!(
+            "/v1/admin/services/{}/revisions",
+            waiting["id"].as_str().unwrap()
+        ),
+        &approver,
+    )
+    .await;
+    assert_eq!(history.status, StatusCode::OK, "{}", history.text());
+    let revisions = history.json()["revisions"].clone();
+    assert_eq!(revisions[0]["outcome"], Value::Null);
+    assert_eq!(revisions[1]["id"], first);
+    assert_eq!(revisions[1]["state"], "retired");
+    assert_eq!(revisions[1]["outcome"], "replaced");
+    assert_eq!(revisions[1]["decided_by"], approver.actor());
+    assert_eq!(revisions[1]["address_hint"], "10.0.0.5:3000");
+}
+
+#[tokio::test]
+async fn a_rejected_settings_change_is_audited_with_the_address_and_settings_it_carried() {
+    let harness = web_harness(&[]).await;
+    let approver = admin(&harness, "approver").await;
+    let node_id = node(&harness, "web-01").await;
+    approved_grafana(&harness, &approver, &node_id).await;
+    announced(&harness, &node_id, &set(&[moved_grafana()])).await;
+    let waiting = only_pending(&harness, &approver).await;
+
+    start_recording();
+    let rejected = post(
+        &harness,
+        &format!(
+            "/v1/admin/services/{}/reject",
+            waiting["id"].as_str().unwrap()
+        ),
+        &approver,
+        &json!({}),
+    )
+    .await;
+    let events = service_events(take_recording());
+
+    assert_eq!(rejected.status, StatusCode::OK, "{}", rejected.text());
+    let event = named(&events, "service.rejected");
+    assert_eq!(event["address"], "10.0.0.6:3000");
+    assert_eq!(event["settings"], "{\"idle_timeout_secs\":3600}");
+    assert!(served_names(&harness, &node_id).await.is_empty());
+    assert_eq!(
+        approved_revisions(&harness, &node_id).await["services"][0]["address"],
+        "10.0.0.5:3000"
+    );
+}
+
+#[tokio::test]
+async fn reading_v2_answers_like_v1_for_unknown_and_removed_nodes_and_shares_its_rate_limit() {
+    let harness = web_harness(&[]).await;
+    let first = node(&harness, "web-01").await;
+    let second = node(&harness, "web-02").await;
+    let gone = node(&harness, "web-03").await;
+    harness.admin.remove_node("web-03", APPROVER).await.unwrap();
+
+    assert_eq!(
+        served_v2(&harness, None).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    for refused in [gone.as_str(), "0f3c9a5e-unknown"] {
+        for reply in [
+            served(&harness, Some(refused)).await,
+            served_v2(&harness, Some(refused)).await,
+        ] {
+            assert_eq!(
+                (reply.status, reply.error_code().as_str()),
+                (StatusCode::FORBIDDEN, "node_removed"),
+                "{refused}"
+            );
+        }
+    }
+    for _ in 0..6 {
+        assert_eq!(served(&harness, Some(&first)).await.status, StatusCode::OK);
+        assert_eq!(
+            served_v2(&harness, Some(&first)).await.status,
+            StatusCode::OK
+        );
+    }
+    for limited in [
+        served(&harness, Some(&first)).await,
+        served_v2(&harness, Some(&first)).await,
+    ] {
+        assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(limited.headers.get("retry-after").is_some());
+    }
+    assert_eq!(
+        approved_revisions(&harness, &second).await,
+        json!({"services": []})
+    );
+}
+
+#[tokio::test]
+async fn the_service_body_says_when_the_approved_revision_is_out_of_sync() {
+    let harness = web_harness(&[]).await;
+    let approver = admin(&harness, "approver").await;
+    let node_id = node(&harness, "web-01").await;
+    let id = approved_grafana(&harness, &approver, &node_id).await;
+    let approved = |rows: Vec<Value>| rows[0]["in_sync"].clone();
+    assert_eq!(
+        approved(listed(&harness, &approver, "state=approved").await),
+        json!(true)
+    );
+    announced(&harness, &node_id, &set(&[moved_grafana()])).await;
+    let waiting = only_pending(&harness, &approver).await;
+    let rejected = post(
+        &harness,
+        &format!(
+            "/v1/admin/services/{}/reject",
+            waiting["id"].as_str().unwrap()
+        ),
+        &approver,
+        &json!({}),
+    )
+    .await;
+    assert_eq!(rejected.status, StatusCode::OK, "{}", rejected.text());
+
+    assert!(
+        listed(&harness, &approver, "state=pending")
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        approved(listed(&harness, &approver, "state=approved").await),
+        json!(false)
+    );
+    let detail = get(
+        &harness,
+        &format!("/v1/admin/services/{}", id.as_str().unwrap()),
+        &approver,
+    )
+    .await;
+    assert_eq!(detail.status, StatusCode::OK, "{}", detail.text());
+    assert_eq!(detail.json()["in_sync"], json!(false));
+
+    announced(&harness, &node_id, &set(&[tcp("grafana", "ops")])).await;
+    assert_eq!(
+        approved(listed(&harness, &approver, "state=approved").await),
+        json!(true)
+    );
 }

@@ -7,8 +7,8 @@ use axum::response::Response;
 use jaunt_limits::{Decision, Rate, RateLimiter};
 use jaunt_policy::{Identity, PolicySet, ResourceInfo};
 use jaunt_proto::{
-    MAX_SERVICES_PER_AGENT, NodeService, NodeServices, ServiceAnnouncement,
-    ServiceKind as WireKind, ServiceList, ServiceProblem, ServiceSummary,
+    MAX_SERVICES_PER_AGENT, NodeService, NodeServiceV2, NodeServices, NodeServicesV2,
+    ServiceAnnouncement, ServiceKind as WireKind, ServiceList, ServiceProblem, ServiceSummary,
 };
 use jaunt_store::{AnnounceOutcome, AnnouncedService, Announcement, Service, ServiceKind};
 use jaunt_tunnel::ServiceName;
@@ -172,22 +172,35 @@ pub(crate) async fn announce(
     })
 }
 
+async fn refuse_reader(control: &Control, node: &AuthenticatedNode) -> Option<Response> {
+    if let Decision::Limited { retry_after } = control.service_reads.check(&node.0, control.tick())
+    {
+        return Some(too_many_requests(retry_after));
+    }
+    refuse_unless_active(control, &node.0).await
+}
+
+fn read_limit() -> u32 {
+    u32::try_from(MAX_SERVICES_PER_AGENT).unwrap_or(u32::MAX)
+}
+
 pub(crate) async fn served(
     State(control): State<Control>,
     authenticated: Option<Extension<AuthenticatedNode>>,
 ) -> Response {
-    let Some(Extension(AuthenticatedNode(node_id))) = authenticated else {
+    let Some(Extension(node)) = authenticated else {
         return empty_response(StatusCode::UNAUTHORIZED);
     };
-    if let Decision::Limited { retry_after } = control.service_reads.check(&node_id, control.tick())
-    {
-        return too_many_requests(retry_after);
-    }
-    if let Some(refused) = refuse_unless_active(&control, &node_id).await {
+    if let Some(refused) = refuse_reader(&control, &node).await {
         return refused;
     }
-    let limit = u32::try_from(MAX_SERVICES_PER_AGENT).unwrap_or(u32::MAX);
-    match control.store.services().served_by(&node_id, limit).await {
+    let node_id = node.0;
+    match control
+        .store
+        .services()
+        .served_by(&node_id, read_limit())
+        .await
+    {
         Ok(services) => json_response(
             StatusCode::OK,
             &NodeServices {
@@ -203,6 +216,52 @@ pub(crate) async fn served(
         ),
         Err(err) => {
             tracing::error!(target: "jaunt::control", error = %err, "reading the services of a node failed");
+            server_error()
+        }
+    }
+}
+
+fn approved_revision(service: Service) -> Result<NodeServiceV2, serde_json::Error> {
+    Ok(NodeServiceV2 {
+        settings: serde_json::from_str(&service.settings)?,
+        id: service.id,
+        kind: wire_kind(service.kind),
+        name: service.name,
+        address: service.address_hint,
+    })
+}
+
+pub(crate) async fn served_v2(
+    State(control): State<Control>,
+    authenticated: Option<Extension<AuthenticatedNode>>,
+) -> Response {
+    let Some(Extension(node)) = authenticated else {
+        return empty_response(StatusCode::UNAUTHORIZED);
+    };
+    if let Some(refused) = refuse_reader(&control, &node).await {
+        return refused;
+    }
+    let node_id = node.0;
+    let services = match control
+        .store
+        .services()
+        .approved_on(&node_id, read_limit())
+        .await
+    {
+        Ok(services) => services,
+        Err(err) => {
+            tracing::error!(target: "jaunt::control", error = %err, "reading the services of a node failed");
+            return server_error();
+        }
+    };
+    match services
+        .into_iter()
+        .map(approved_revision)
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(services) => json_response(StatusCode::OK, &NodeServicesV2 { services }),
+        Err(err) => {
+            tracing::error!(target: "jaunt::control", error = %err, "the stored settings of an approved service are not valid JSON");
             server_error()
         }
     }
@@ -299,6 +358,10 @@ mod tests {
             approved_at: Some(1),
             created_at: 1,
             last_seen_at: 1,
+            in_sync: true,
+            outcome: None,
+            decided_by: None,
+            decided_at: None,
         }
     }
 

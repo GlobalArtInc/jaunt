@@ -1,8 +1,8 @@
 use serde_json::{Value, json};
 
 use super::{
-    AnnouncedService, KubernetesAudit, MAX_SERVICES_PER_AGENT, NodeServices, QueryAudit,
-    ServiceAnnouncement, ServiceKind, ServiceList, ServiceProblem, ServiceSettings,
+    AnnouncedService, KubernetesAudit, MAX_SERVICES_PER_AGENT, NodeServices, NodeServicesV2,
+    QueryAudit, ServiceAnnouncement, ServiceKind, ServiceList, ServiceProblem, ServiceSettings,
 };
 
 fn service(value: Value) -> AnnouncedService {
@@ -261,4 +261,42 @@ fn the_node_service_list_carries_only_id_kind_and_name() {
     let mut unknown_kind = wire;
     unknown_kind["services"][0]["kind"] = json!("ssh");
     assert!(serde_json::from_value::<NodeServices>(unknown_kind).is_err());
+}
+
+#[test]
+fn the_v2_node_service_list_carries_the_approved_address_and_settings_and_nothing_else() {
+    let wire = json!({"services": [
+        {"id": "4f0e7a52-6c1b-4b39-9d55-2a8f1f0c7e11", "kind": "postgres", "name": "billing",
+         "address": "10.0.0.5:5432",
+         "settings": {"tls": {"ca_file": "/etc/jaunt/ca.pem"}, "audit": {"queries": "text", "max_query_bytes": 4096}}},
+        {"id": "5a1f8b63-7d2c-4c4a-8e66-3b9f2a1d8f22", "kind": "kubernetes", "name": "prod-eu",
+         "address": null, "settings": {"api": "in-cluster", "audit": "mutating"}}
+    ]});
+    let parsed: NodeServicesV2 = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(parsed.services[0].address.as_deref(), Some("10.0.0.5:5432"));
+    assert_eq!(parsed.services[1].address, None);
+    assert_eq!(parsed.services[1].settings["audit"], json!("mutating"));
+    assert_eq!(serde_json::to_value(&parsed).unwrap(), wire);
+    assert!(serde_json::from_value::<NodeServices>(wire.clone()).is_err());
+    for (path, value) in [
+        ("/services/0/labels", json!({"env": "prod"})),
+        ("/services/0/revision", json!(2)),
+        ("/truncated", json!(false)),
+    ] {
+        let mut extra = wire.clone();
+        let (parent, key) = path.rsplit_once('/').unwrap();
+        extra
+            .pointer_mut(if parent.is_empty() { "" } else { parent })
+            .unwrap()[key] = value;
+        assert!(
+            serde_json::from_value::<NodeServicesV2>(extra).is_err(),
+            "{path}"
+        );
+    }
+    let mut no_settings = wire;
+    no_settings["services"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("settings");
+    assert!(serde_json::from_value::<NodeServicesV2>(no_settings).is_err());
 }

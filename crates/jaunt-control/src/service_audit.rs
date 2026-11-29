@@ -28,7 +28,7 @@ pub(crate) fn announce_refused(node_id: &str, reason: &'static str) {
 
 pub(crate) fn changed(change: &ServiceChange) {
     match change {
-        ServiceChange::Requested(service) => {
+        ServiceChange::Requested { service, change } => {
             let labels = labels_text(&service.announced_labels);
             tracing::info!(
                 target: "jaunt::audit",
@@ -38,7 +38,8 @@ pub(crate) fn changed(change: &ServiceChange) {
                 kind = service.kind.as_str(),
                 name = service.name.as_str(),
                 revision = service.revision,
-                labels = labels.as_str()
+                labels = labels.as_str(),
+                change = change.as_str()
             );
         }
         ServiceChange::PreApproved {
@@ -74,6 +75,24 @@ pub(crate) fn changed(change: &ServiceChange) {
             revision = service.revision,
             state = service.state.as_str()
         ),
+        ServiceChange::OutOfSync(service) => tracing::info!(
+            target: "jaunt::audit",
+            event = "service.out_of_sync",
+            node_id = service.node_id.as_str(),
+            service_id = service.id.as_str(),
+            kind = service.kind.as_str(),
+            name = service.name.as_str(),
+            revision = service.revision
+        ),
+        ServiceChange::InSync(service) => tracing::info!(
+            target: "jaunt::audit",
+            event = "service.in_sync",
+            node_id = service.node_id.as_str(),
+            service_id = service.id.as_str(),
+            kind = service.kind.as_str(),
+            name = service.name.as_str(),
+            revision = service.revision
+        ),
     }
 }
 
@@ -95,7 +114,9 @@ pub(crate) fn approved(
         revision = service.revision,
         labels = labels.as_str(),
         labels_overridden = overridden,
-        replaced_id = replaced.map(|old| old.id.as_str())
+        replaced_id = replaced.map(|old| old.id.as_str()),
+        address = service.address_hint.as_deref(),
+        settings = service.settings.as_str()
     );
 }
 
@@ -108,7 +129,9 @@ pub(crate) fn rejected(service: &Service, rejected_by: &str) {
         service_id = service.id.as_str(),
         kind = service.kind.as_str(),
         name = service.name.as_str(),
-        revision = service.revision
+        revision = service.revision,
+        address = service.address_hint.as_deref(),
+        settings = service.settings.as_str()
     );
 }
 

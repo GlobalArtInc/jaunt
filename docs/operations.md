@@ -301,7 +301,7 @@ The rules:
 | only Kubernetes | a `postgres` or `tcp` service carries an address the node chooses, so it always waits for an administrator. A Kubernetes service has no address: the agent reaches the API server of the cluster it runs in |
 | exact kind, name and labels | `kubernetes:prod-eu@env=prod` approves the Kubernetes service `prod-eu` announced with the labels `env=prod` and nothing else: not `prod-eu2` or `Prod-EU`, not a `tcp` service named `prod-eu`, not `prod-eu` with no labels, with `env=dev` or with `env=prod,team=x`. Policy selects clusters by their labels, so the agent cannot choose them: the token fixes them. Any other service or label set waits as before |
 | only the nodes of the token | the approval belongs to the nodes enrolled with this token. Another node that announces the same name waits, and a node enrolled without such a token is not affected |
-| the first approval only | the token approves a service of the node while the node has no approved revision of it. The service is approved with the labels the token pins; `APPROVED BY` and the audit actor are `join-token:<id>`. Changing `kubernetes.api` or `kubernetes.audit` later needs no approval, as for any service: settings change in place within their values. Changing the labels opens a new revision that waits for an administrator, and the approved one stays in effect meanwhile. Renaming the service makes it another service, approved by the token only if the token names it |
+| the first approval only | the token approves a service of the node while the node has no approved revision of it. The service is approved with the labels the token pins; `APPROVED BY` and the audit actor are `join-token:<id>`. Changing the labels, `kubernetes.api` or `kubernetes.audit` later opens a new revision that waits for an administrator, as for any service (see [Service approval](#service-approval)), and the approved one stays the approved one meanwhile: the token never approves a second revision. Renaming the service makes it another service, approved by the token only if the token names it |
 | the name held elsewhere | if another active node serves an approved service of that kind and name, the revision waits, exactly as an administrator's approval would be refused (`service_name_taken`). Once that node is removed, the next announcement with the pinned labels is approved by the token |
 | the token's life | the approval outlives the token: it holds after the token expires, is used up, is revoked or is deleted, for the nodes already enrolled with it |
 | the administrator's word | removing the service or rejecting a revision of it ends the token's approval for that service on that node: the next announcement waits for an administrator. This holds also when a pending revision is rejected while an earlier revision stays approved. Removing the node ends all of them |
@@ -610,7 +610,7 @@ sudo journalctl -u jauntd -o cat | grep '^{"v":1' | jq -c 'select(.type | starts
 
 The console's Audit log page and `GET /v1/admin/audit` (permission `audit.read`, browser session) read the database. Query parameters, each at most once: `type` (a type or a prefix such as `session.`), `actor`, `node` (node id), `session`, `ref` (a reference shown to a user with a refusal: `D-` or `H-` and 8 upper-case hexadecimal digits; it finds every event written since migration 0018 that carries it, otherwise `invalid_ref`; rows written before 0018 are not found by `ref`: they have no reference column, so `H-` references of older `host_user.*` rows are not searchable, and `D-` references did not exist before it), `from` and `to` (RFC 3339 UTC, `from` before `to`), `limit` (default 50, at most 200) and `cursor` (from `next_cursor`). An unknown parameter is an error `unknown_parameter`. The answer is `{"events": [...], "next_cursor": "..."}`.
 
-The 111 types and their fields (generated from `crates/jaunt-audit/src/spec.rs`; text fields are truncated to a fixed length; `email` is never stored):
+The 113 types and their fields (generated from `crates/jaunt-audit/src/spec.rs`; text fields are truncated to a fixed length; `email` is never stored):
 
 | Type | Actor | Fields |
 |---|---|---|
@@ -676,12 +676,14 @@ The 111 types and their fields (generated from `crates/jaunt-audit/src/spec.rs`;
 | `join_token.revoked` | user | `join_id`, `uses_left` |
 | `node.ssh_changed` | node | `ssh_enabled`; envelope: node |
 | `service.announce_refused` (noisy) | node | `reason`; envelope: node |
-| `service.requested` | node | `service_id`, `kind`, `name`, `revision`, `labels`; envelope: node |
+| `service.requested` | node | `service_id`, `kind`, `name`, `revision`, `labels`, `change`; envelope: node |
 | `service.superseded` | node | `service_id`, `kind`, `name`, `revision`; envelope: node |
 | `service.withdrawn` | node | `service_id`, `kind`, `name`, `revision`, `state`; envelope: node |
 | `service.reannounced` | node | `service_id`, `kind`, `name`, `revision`, `state`; envelope: node |
-| `service.approved` | user (`join-token:<id>` when the join token approved it) | `service_id`, `kind`, `name`, `revision`, `labels`, `labels_overridden`, `replaced_id`; envelope: node |
-| `service.rejected` | user | `service_id`, `kind`, `name`, `revision`; envelope: node |
+| `service.out_of_sync` | node | `service_id`, `kind`, `name`, `revision`; envelope: node |
+| `service.in_sync` | node | `service_id`, `kind`, `name`, `revision`; envelope: node |
+| `service.approved` | user (`join-token:<id>` when the join token approved it) | `service_id`, `kind`, `name`, `revision`, `labels`, `labels_overridden`, `replaced_id`, `address`, `settings`; envelope: node |
+| `service.rejected` | user | `service_id`, `kind`, `name`, `revision`, `address`, `settings`; envelope: node |
 | `service.removed` | user | `service_id`, `kind`, `name`, `revision`; envelope: node |
 | `recording.completed` | node | `chunks`, `raw_bytes`, `incomplete`, `input_recorded`; envelope: node, session_id |
 | `recording.rejected` (noisy) | node | `reason`, `suppressed`; envelope: node, session_id |
@@ -860,6 +862,29 @@ A terminal ends when: the shell exits; the user closes the tab (the server notic
 
 Behind a reverse proxy the WebSocket upgrade and a read timeout of more than a minute must be allowed (the server sends a ping every 20 seconds), and the proxy must pass the `Origin` header and the `Sec-WebSocket-Protocol` header as one line.
 
+## Service approval
+
+An agent announces its Kubernetes, database and TCP services (`POST /v1/agent/services`) when its tunnel connects. A new service waits for an administrator with `nodes.approve`. The approval covers the whole revision: the kind, the name and the labels, and the address and the settings of its kind, every one of them:
+
+| Kind | Approved with the revision |
+|---|---|
+| `kubernetes` | `api`, `audit` (no address) |
+| `postgres` | the address, `tls.ca_file` (the path; the content of the file is not approved), `tls.server_name`, `audit.queries`, `audit.max_query_bytes` |
+| `tcp` | the address, `idle_timeout_secs` |
+
+An approved revision never changes. When the agent announces a service with other labels, another address or other settings, a new revision waits for an administrator and the approved one stays the approved one; `service.requested` says what differs from the approved revision in `change` (`new` when there is no approved revision, `labels`, `settings` or `labels_settings`; `settings` covers the address). When the agent announces the approved configuration again, the waiting revision is dropped (`service.superseded`). Settings are compared by value with their defaults filled in, so the order of keys does not matter and a field that a newer version adds with its default does not make every service wait.
+
+A different address or different settings, not different labels alone, put the approved revision out of sync: `service.out_of_sync` is written once when it happens and `service.in_sync` once when the agent announces the approved address and settings again. Approving the waiting revision ends it as well; `service.approved` with `replaced_id` records that, and no `service.in_sync` is written, so a `service.out_of_sync` is not always followed by a `service.in_sync` and alert rules must not expect them in pairs. Rejecting the waiting revision leaves the approved revision out of sync. Revisions approved before migration 0024 start in sync: until then each announcement overwrote the stored settings, so they are the ones the agent announces.
+
+The agent reads what it may serve over its node certificate:
+
+| Route | Answer |
+|---|---|
+| `GET /v1/agent/services` | `{"services": [{"id", "kind", "name"}]}`: the approved services of the calling node that its agent announces and that are in sync. An agent that reads only this route serves what its configuration declares, so control leaves out a service whose announced address or settings differ from the approved ones: such an agent stops serving it until the change is approved or its configuration is back to the approved one. The filter takes effect once control has accepted the new announcement: an agent that reads the route before that still gets the approved row, for as long as the announcement takes to be accepted (longer while it is retried after a 429 or a 5xx, and indefinitely when control refuses it with 422). Holding back unapproved settings is the agent's job (it reads `GET /v2/agent/services`); this filter only covers agents that do not |
+| `GET /v2/agent/services` | `{"services": [{"id", "kind", "name", "address", "settings"}]}`: the approved services of the calling node that its agent announces, in sync or not, with the address and the settings of the approved revision (`address` is `null` for Kubernetes). An agent that reads it falls back to `GET /v1/agent/services` when control answers 404 |
+
+Both answer at most 64 services, 403 `node_removed` for a node that is removed or unknown, and share one allowance of 12 reads per node with a refill of 12 a minute (429 with `Retry-After`).
+
 ## Resources in the console
 
 The Resources page lists servers, Kubernetes clusters, databases and TCP applications in one table. It reads these routes:
@@ -871,8 +896,9 @@ The Resources page lists servers, Kubernetes clusters, databases and TCP applica
 | `GET /v1/admin/resources` | `nodes.approve` | the administrator view of `GET /v1/web/resources`, always: the same filters, limits, pages and answer that someone with `nodes.approve` gets there, for a browser session, a signed request or an automation token. A browser session or a signed request gets `connect` and `not_reached` from the caller's own roles; an automation token gets `connect: null` in every row and no `not_reached` flag, because a token with `nodes.approve` does not receive its creator's access map; who may reach what is what `policy.read` answers. Whoever calls it without `nodes.approve` gets 403 and no list, never the view of a person; no parameter selects the view. For admin clients, which cannot use the console routes |
 | `GET /v1/admin/add-config` | `nodes.approve` | the answer of `GET /v1/web/add-config`, for a browser session, a signed request or an automation token |
 | `GET /v1/admin/pending` | `nodes.approve` | `{"enrolments", "services"}`: enrolments waiting for a code and pending service revisions on active nodes |
+| `GET /v1/admin/services` | `nodes.approve` | each service in the list, and the service in the answers of `GET /v1/admin/services/{id}`, approve, reject and remove, carries `in_sync`: for an approved revision, `false` while its agent announces an address or settings that differ from it (see [Service approval](#service-approval)), which stays so after the waiting change is rejected, until the agent announces the approved configuration again or a new revision is approved. Agents that read only `GET /v1/agent/services` do not serve a service in that state |
 | `GET /v1/admin/services/{id}` | `nodes.approve` | the service as in the service list, with `sessions` (`open`, `last_24h`) of this revision |
-| `GET /v1/admin/services/{id}/revisions` | `nodes.approve` | the last 8 revisions of that service on its node, newest first, with `state` (`pending`, `approved`, `rejected`, `retired`: approved once and then replaced or removed), `labels`, `announced_labels`, `settings`, `address_hint`, `decided_by` and `decided_at` (who approved it and when; a rejection records no person) |
+| `GET /v1/admin/services/{id}/revisions` | `nodes.approve` | the last 8 revisions of that service on its node, newest first, with `state` (`pending`, `approved`, `rejected`, `retired`: approved once and then replaced or removed), `labels`, `announced_labels`, `settings`, `address_hint`, `decided_by` and `decided_at` (who approved it and when, or who rejected it and when), and `outcome` (`replaced` for a revision that a later approval replaced, otherwise `null`) |
 | `GET /v1/admin/services/{id}/access` | `sessions.read` | `allows` (role, users, groups, admin rights and what it gives: `db_users`/`db_names`, `kube_users`/`kube_groups`/`record_exec`/`record_input`, or nothing for TCP) and `denies` (`["*"]` for every value, `null` for a list the deny does not name) under the policy loaded now |
 | `GET /v1/admin/nodes/{id}/access` | `sessions.read` | as before, plus `denies` with the `logins` each deny removes |
 | `POST /v1/admin/access/preview` with `{"kind", "name", "labels"}` | `policy.read` | the same `allows` and `denies` for a resource that does not exist yet, for example to compare two revisions before approving |
@@ -885,7 +911,7 @@ Details the console has to follow:
 - `connect.db_users` and `connect.db_names` are two independent lists: a user and a database taken one from each are not necessarily a permitted pair, because a deny can name a pair and two roles can grant different pairs. The pair is decided when the client connects.
 - `q` matches a name prefix, not a substring: `q=web` finds `web-01` and `webhooks`, not `prod-web`.
 - A server that the person's roles reach only through logins that cannot be used (a `{username}` that does not make a portable login; the terminal lists these as hidden logins) is not in the person's resource list, while `GET /v1/web/terminal/targets` still shows it with its hidden logins.
-- `decided_by` and `decided_at` of a revision are `null` for a rejected revision and for one still waiting: only approvals record who decided.
+- `decided_by` and `decided_at` of a revision are `null` for one still waiting and for a revision rejected before migration 0024, which recorded no person for a rejection. `outcome` is `null` for revisions closed before migration 0024.
 - The remove dialog of a service takes the number of open sessions from `sessions.open` of `GET /v1/admin/services/{id}`; `DELETE /v1/admin/services/{id}` does not return it.
 - `GET /v1/admin/pending` is limited to 30 calls a minute per caller, shared by every tab of that caller: poll it at most every 10 seconds.
 

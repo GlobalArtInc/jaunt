@@ -1505,7 +1505,16 @@ async fn removing_the_node_or_the_approved_service_cuts_its_sessions() {
         .await
         .unwrap()
         .remove(0);
-    harness.store.services().remove(&service.id).await.unwrap();
+    harness
+        .store
+        .services()
+        .remove(&jaunt_store::ServiceDecision {
+            id: &service.id,
+            decided_by: crate::support::APPROVER,
+            now: harness.clock.now_secs(),
+        })
+        .await
+        .unwrap();
     let swept = harness.control.review_access().await.unwrap();
     assert_eq!((swept.service_removed, swept.withdrawn), (1, 0));
     assert_eq!(

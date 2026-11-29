@@ -71,9 +71,9 @@ pub use service_sessions::{
 pub use services::{
     AnnounceOutcome, Announced, AnnouncedService, Announcement, ApprovedHolder, ApprovedService,
     MAX_LIVE_SERVICES_PER_NODE, MAX_PENDING_SERVICES_PER_NODE, MAX_SERVICE_HISTORY,
-    MAX_SERVICE_PAGE, Service, ServiceApproval, ServiceApproveOutcome, ServiceChange,
-    ServiceCursor, ServiceDecisionOutcome, ServiceKind, ServicePage, ServiceQuery, ServiceState,
-    Services,
+    MAX_SERVICE_PAGE, RevisionChange, RevisionOutcome, Service, ServiceApproval,
+    ServiceApproveOutcome, ServiceChange, ServiceCursor, ServiceDecision, ServiceDecisionOutcome,
+    ServiceKind, ServicePage, ServiceQuery, ServiceState, Services, same_settings,
 };
 pub use sessions::{
     ActivateSession, EndOutcome, EndRejection, EndSession, MAX_RECENT_PAIRS, MAX_SESSION_PAGE,

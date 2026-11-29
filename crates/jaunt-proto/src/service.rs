@@ -5,6 +5,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use serde::{Deserialize, Serialize};
 
 pub const AGENT_SERVICES_PATH: &str = "/v1/agent/services";
+pub const AGENT_SERVICES_V2_PATH: &str = "/v2/agent/services";
 pub const SERVICES_PATH: &str = "/v1/services";
 pub const MAX_SERVICES_PER_AGENT: usize = 64;
 pub const MAX_SERVICE_PATH_BYTES: usize = 1024;
@@ -360,6 +361,22 @@ pub struct NodeService {
 #[serde(deny_unknown_fields)]
 pub struct NodeServices {
     pub services: Vec<NodeService>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeServiceV2 {
+    pub id: String,
+    pub kind: ServiceKind,
+    pub name: String,
+    pub address: Option<String>,
+    pub settings: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeServicesV2 {
+    pub services: Vec<NodeServiceV2>,
 }
 
 #[cfg(test)]

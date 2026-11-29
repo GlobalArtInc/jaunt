@@ -255,6 +255,10 @@ async fn a_service_page_shows_its_revisions_its_sessions_and_the_pending_counts(
             .map(|revision| revision["state"].as_str().unwrap())
             .collect();
         assert_eq!(states, ["rejected", "approved"]);
+        assert_eq!(after["revisions"][0]["decided_by"], approver.actor());
+        assert_eq!(after["revisions"][0]["outcome"], Value::Null);
+        assert_eq!(after["revisions"][1]["decided_by"], "cli:tester");
+        assert_eq!(after["revisions"][1]["outcome"], Value::Null);
 
         let lk = served(harness, StoredKind::Postgres, "lk").await;
         let holder = person(harness, "dora", &["ops"]).await;

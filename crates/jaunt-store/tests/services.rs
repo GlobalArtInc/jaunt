@@ -1,7 +1,8 @@
 use jaunt_store::{
     AnnounceOutcome, Announced, AnnouncedService, Announcement, Labels, MAX_SERVICE_HISTORY,
-    Service, ServiceApproval, ServiceApproveOutcome, ServiceChange, ServiceDecisionOutcome,
-    ServiceKind, ServiceQuery, ServiceState, Store,
+    RevisionChange, RevisionOutcome, Service, ServiceApproval, ServiceApproveOutcome,
+    ServiceChange, ServiceDecision, ServiceDecisionOutcome, ServiceKind, ServiceQuery,
+    ServiceState, Store, same_settings,
 };
 use sqlx::SqlitePool;
 use sqlx::sqlite::SqliteConnectOptions;
@@ -101,6 +102,18 @@ impl Fixture {
             .unwrap()
     }
 
+    async fn reject(&self, id: &str) -> ServiceDecisionOutcome {
+        self.store.services().reject(&decision(id)).await.unwrap()
+    }
+
+    async fn remove(&self, id: &str) -> ServiceDecisionOutcome {
+        self.store.services().remove(&decision(id)).await.unwrap()
+    }
+
+    async fn row(&self, id: &str) -> Service {
+        self.store.services().get(id).await.unwrap().unwrap()
+    }
+
     async fn all(&self) -> Vec<Service> {
         let mut services = Vec::new();
         for state in [
@@ -126,12 +139,20 @@ impl Fixture {
     }
 }
 
+fn decision(id: &str) -> ServiceDecision<'_> {
+    ServiceDecision {
+        id,
+        decided_by: "web:other",
+        now: 60,
+    }
+}
+
 fn requested(announced: &Announced) -> Vec<&Service> {
     announced
         .changes
         .iter()
         .filter_map(|change| match change {
-            ServiceChange::Requested(service) => Some(service),
+            ServiceChange::Requested { service, .. } => Some(service),
             _ => None,
         })
         .collect()
@@ -198,26 +219,341 @@ async fn changed_labels_open_a_new_revision_while_the_approved_one_stays_in_effe
     );
 }
 
+const TCP_SETTINGS: &str = "{\"idle_timeout_secs\":3600}";
+
+fn sync_events(announced: &Announced) -> Vec<(&'static str, &str)> {
+    announced
+        .changes
+        .iter()
+        .filter_map(|change| match change {
+            ServiceChange::OutOfSync(service) => Some(("out_of_sync", service.id.as_str())),
+            ServiceChange::InSync(service) => Some(("in_sync", service.id.as_str())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn changes_of(announced: &Announced) -> Vec<RevisionChange> {
+    announced
+        .changes
+        .iter()
+        .filter_map(|change| match change {
+            ServiceChange::Requested { change, .. } => Some(*change),
+            _ => None,
+        })
+        .collect()
+}
+
+impl Fixture {
+    async fn approved_grafana(&self) -> String {
+        let first = self
+            .announce_as("n1", &[item("grafana", "prod", TCP_SETTINGS)], 10)
+            .await;
+        assert_eq!(changes_of(&first), [RevisionChange::New]);
+        let id = requested(&first)[0].id.clone();
+        assert!(matches!(
+            self.approve(&id, None).await,
+            ServiceApproveOutcome::Approved(_)
+        ));
+        id
+    }
+}
+
 #[tokio::test]
-async fn settings_and_address_are_recorded_without_a_new_approval() {
+async fn a_changed_address_waits_while_the_approved_row_stays_as_approved_and_out_of_sync() {
+    let f = fixture().await;
+    let id = f.approved_grafana().await;
+    let mut moved = item("grafana", "prod", TCP_SETTINGS);
+    moved.address_hint = Some("10.0.0.6:3000".to_owned());
+
+    let announced = f.announce_as("n1", std::slice::from_ref(&moved), 20).await;
+
+    assert_eq!(changes_of(&announced), [RevisionChange::Settings]);
+    let waiting = requested(&announced)[0].clone();
+    assert_eq!(waiting.address_hint.as_deref(), Some("10.0.0.6:3000"));
+    assert_eq!(waiting.revision, 2);
+    assert_eq!(sync_events(&announced), [("out_of_sync", id.as_str())]);
+    let approved = f.row(&id).await;
+    assert_eq!(approved.state, ServiceState::Approved);
+    assert_eq!(approved.address_hint.as_deref(), Some("10.0.0.5:3000"));
+    assert_eq!(approved.settings, TCP_SETTINGS);
+    assert_eq!(approved.last_seen_at, 20);
+    assert!(!approved.in_sync);
+    let services = f.store.services();
+    assert!(services.served_by("n1", 64).await.unwrap().is_empty());
+    let on = services.approved_on("n1", 64).await.unwrap();
+    assert_eq!(on.len(), 1);
+    assert_eq!(on[0].id, id);
+    assert_eq!(on[0].address_hint.as_deref(), Some("10.0.0.5:3000"));
+
+    let again = f.announce_as("n1", &[moved], 30).await;
+
+    assert_eq!(again, Announced::default());
+    assert_eq!(f.row(&waiting.id).await.last_seen_at, 30);
+    assert!(!f.row(&id).await.in_sync);
+}
+
+#[tokio::test]
+async fn a_labels_only_change_waits_and_keeps_the_approved_row_in_sync() {
+    let f = fixture().await;
+    let id = f.approved_grafana().await;
+
+    let announced = f
+        .announce_as("n1", &[item("grafana", "dev", TCP_SETTINGS)], 20)
+        .await;
+
+    assert_eq!(changes_of(&announced), [RevisionChange::Labels]);
+    assert!(sync_events(&announced).is_empty());
+    assert!(f.row(&id).await.in_sync);
+    let served = f.store.services().served_by("n1", 64).await.unwrap();
+    assert_eq!(served.len(), 1);
+    assert_eq!(served[0].id, id);
+
+    let mut both = item("grafana", "stage", "{\"idle_timeout_secs\":60}");
+    both.address_hint = Some("10.0.0.5:3000".to_owned());
+    let changed = f.announce_as("n1", &[both], 30).await;
+    assert_eq!(changes_of(&changed), [RevisionChange::LabelsSettings]);
+    assert_eq!(sync_events(&changed), [("out_of_sync", id.as_str())]);
+}
+
+#[tokio::test]
+async fn returning_to_the_approved_config_drops_the_waiting_revision_and_restores_sync() {
+    let f = fixture().await;
+    let id = f.approved_grafana().await;
+    let changed = f
+        .announce_as(
+            "n1",
+            &[item("grafana", "prod", "{\"idle_timeout_secs\":60}")],
+            20,
+        )
+        .await;
+    let waiting = requested(&changed)[0].id.clone();
+
+    let back = f
+        .announce_as("n1", &[item("grafana", "prod", TCP_SETTINGS)], 30)
+        .await;
+
+    assert!(requested(&back).is_empty());
+    assert!(
+        back.changes
+            .iter()
+            .any(|change| matches!(change, ServiceChange::Superseded(old) if old.id == waiting))
+    );
+    assert_eq!(sync_events(&back), [("in_sync", id.as_str())]);
+    assert_eq!(f.store.services().get(&waiting).await.unwrap(), None);
+    assert!(f.row(&id).await.in_sync);
+    assert_eq!(
+        f.store.services().served_by("n1", 64).await.unwrap()[0].id,
+        id
+    );
+    let quiet = f
+        .announce_as("n1", &[item("grafana", "prod", TCP_SETTINGS)], 40)
+        .await;
+    assert_eq!(quiet, Announced::default());
+}
+
+#[tokio::test]
+async fn a_row_written_before_the_settings_approval_stays_approved_for_the_same_config() {
+    let f = fixture().await;
+    let stored = "{\"audit\":{\"max_query_bytes\":4096,\"queries\":\"text\"},\
+                  \"tls\":{\"server_name\":\"db-01\",\"ca_file\":\"/etc/jaunt/pg-ca.pem\"}}";
+    sqlx::query(
+        "INSERT INTO services (id, node_id, kind, name, labels, announced_labels, settings, \
+         address_hint, state, revision, announced, approved_by, approved_at, created_at, \
+         last_seen_at) VALUES ('old', 'n1', 'postgres', 'lk', '{\"env\":\"prod\"}', \
+         '{\"env\":\"prod\"}', ?, '127.0.0.1:5432', 'approved', 1, 1, 'cli:root', 1, 1, 1)",
+    )
+    .bind(stored)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let announced_settings = serde_json::to_string(&jaunt_proto::PostgresSettings {
+        tls: jaunt_proto::PostgresTls {
+            ca_file: Some("/etc/jaunt/pg-ca.pem".to_owned()),
+            server_name: Some("db-01".to_owned()),
+        },
+        audit: jaunt_proto::PostgresAudit::default(),
+    })
+    .unwrap();
+    assert_ne!(announced_settings, stored);
+    let same = AnnouncedService {
+        kind: ServiceKind::Postgres,
+        name: "lk".to_owned(),
+        labels: labels(&[("env", "prod")]),
+        settings: announced_settings,
+        address_hint: Some("127.0.0.1:5432".to_owned()),
+    };
+
+    let announced = f.announce_as("n1", &[same], 20).await;
+
+    assert_eq!(announced, Announced::default());
+    let rows = f.all().await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].state, ServiceState::Approved);
+    assert!(rows[0].in_sync);
+    assert_eq!(rows[0].settings, stored);
+    assert_eq!(rows[0].outcome, None);
+    assert_eq!(
+        f.store.services().served_by("n1", 64).await.unwrap().len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn stored_settings_without_a_defaulted_field_equal_an_announcement_that_fills_it() {
     let f = fixture().await;
     let first = f
-        .announce_as("n1", &[item("grafana", "prod", "{\"a\":1}")], 10)
+        .announce_as("n1", &[item("grafana", "prod", "{}")], 10)
         .await;
     let id = requested(&first)[0].id.clone();
     f.approve(&id, None).await;
-    let mut moved = item("grafana", "prod", "{\"a\":2}");
-    moved.address_hint = Some("10.0.0.6:3000".to_owned());
 
-    let announced = f.announce_as("n1", &[moved], 20).await;
+    let filled = f
+        .announce_as("n1", &[item("grafana", "prod", TCP_SETTINGS)], 20)
+        .await;
 
-    assert_eq!(announced, Announced::default());
-    let offered = f.store.services().offered().await.unwrap();
-    assert_eq!(offered.len(), 1);
-    assert_eq!(offered[0].id, id);
-    assert_eq!(offered[0].settings, "{\"a\":2}");
-    assert_eq!(offered[0].address_hint.as_deref(), Some("10.0.0.6:3000"));
-    assert_eq!(offered[0].state, ServiceState::Approved);
+    assert_eq!(filled, Announced::default());
+    assert!(f.row(&id).await.in_sync);
+}
+
+#[test]
+fn every_announced_setting_counts_and_defaults_and_key_order_do_not() {
+    let pg = |ca: &str, server: &str, queries: &str, max: u32| {
+        format!(
+            "{{\"tls\":{{\"ca_file\":\"{ca}\",\"server_name\":\"{server}\"}},\
+             \"audit\":{{\"queries\":\"{queries}\",\"max_query_bytes\":{max}}}}}"
+        )
+    };
+    let base = pg("/ca.pem", "db-01", "text", 4096);
+    let kube = "{\"api\":\"in-cluster\",\"audit\":\"mutating\"}";
+    for (kind, a, b, same) in [
+        (ServiceKind::Kubernetes, "{}", kube, true),
+        (
+            ServiceKind::Kubernetes,
+            "{\"audit\":\"mutating\",\"api\":\"in-cluster\"}",
+            kube,
+            true,
+        ),
+        (ServiceKind::Kubernetes, "{\"audit\":\"all\"}", kube, false),
+        (ServiceKind::Tcp, "{}", TCP_SETTINGS, true),
+        (
+            ServiceKind::Tcp,
+            "{\"idle_timeout_secs\":60}",
+            TCP_SETTINGS,
+            false,
+        ),
+        (
+            ServiceKind::Postgres,
+            "{\"tls\":{\"ca_file\":\"/ca.pem\",\"server_name\":\"db-01\"}}",
+            base.as_str(),
+            true,
+        ),
+        (
+            ServiceKind::Postgres,
+            &pg("/other.pem", "db-01", "text", 4096),
+            &base,
+            false,
+        ),
+        (
+            ServiceKind::Postgres,
+            &pg("/ca.pem", "db-02", "text", 4096),
+            &base,
+            false,
+        ),
+        (
+            ServiceKind::Postgres,
+            &pg("/ca.pem", "db-01", "digest", 4096),
+            &base,
+            false,
+        ),
+        (
+            ServiceKind::Postgres,
+            &pg("/ca.pem", "db-01", "text", 1024),
+            &base,
+            false,
+        ),
+        (
+            ServiceKind::Postgres,
+            "{\"tls\":{\"ca_file\":\"/ca.pem\"}}",
+            "{\"tls\":{\"ca_file\":\"/ca.pem\",\"server_name\":\"db-01\"}}",
+            false,
+        ),
+        (ServiceKind::Tcp, "{\"a\":1}", "{\"a\":1}", true),
+        (ServiceKind::Tcp, "{\"a\":1}", "{\"a\": 1}", false),
+        (ServiceKind::Tcp, "{\"a\":1}", "{}", false),
+    ] {
+        assert_eq!(same_settings(kind, a, b), same, "{kind:?} {a} {b}");
+        assert_eq!(same_settings(kind, b, a), same, "{kind:?} {b} {a}");
+    }
+}
+
+#[tokio::test]
+async fn decisions_record_who_closed_a_revision_and_an_approval_marks_the_one_it_replaces() {
+    let f = fixture().await;
+    let first = f.approved_grafana().await;
+    let changed = f
+        .announce_as("n1", &[item("grafana", "dev", TCP_SETTINGS)], 20)
+        .await;
+    let second = requested(&changed)[0].id.clone();
+
+    let ServiceApproveOutcome::Approved(approved) = f.approve(&second, None).await else {
+        panic!("approval refused");
+    };
+
+    let replaced = approved.replaced.unwrap();
+    assert_eq!(replaced.id, first);
+    assert_eq!(replaced.outcome, Some(RevisionOutcome::Replaced));
+    let old = f.row(&first).await;
+    assert_eq!(old.state, ServiceState::Removed);
+    assert_eq!(old.outcome, Some(RevisionOutcome::Replaced));
+    assert_eq!(
+        (old.decided_by.as_deref(), old.decided_at),
+        (Some("web:admin"), Some(50))
+    );
+    assert_eq!(old.approved_by.as_deref(), Some("web:admin"));
+    let new = f.row(&second).await;
+    assert_eq!(
+        (
+            new.state,
+            new.outcome,
+            new.decided_by.as_deref(),
+            new.in_sync
+        ),
+        (ServiceState::Approved, None, None, true)
+    );
+
+    let waiting = requested(
+        &f.announce_as("n1", &[item("grafana", "stage", TCP_SETTINGS)], 30)
+            .await,
+    )[0]
+    .id
+    .clone();
+    assert!(matches!(
+        f.reject(&waiting).await,
+        ServiceDecisionOutcome::Done(_)
+    ));
+    let rejected = f.row(&waiting).await;
+    assert_eq!(
+        (
+            rejected.outcome,
+            rejected.decided_by.as_deref(),
+            rejected.decided_at
+        ),
+        (None, Some("web:other"), Some(60))
+    );
+    assert!(matches!(
+        f.remove(&second).await,
+        ServiceDecisionOutcome::Done(_)
+    ));
+    let removed = f.row(&second).await;
+    assert_eq!(
+        (
+            removed.state,
+            removed.decided_by.as_deref(),
+            removed.decided_at
+        ),
+        (ServiceState::Removed, Some("web:other"), Some(60))
+    );
 }
 
 #[tokio::test]
@@ -347,21 +683,18 @@ async fn reject_takes_only_pending_and_remove_only_approved() {
     f.approve(&ids[1], None).await;
 
     assert_eq!(
-        services.remove(&ids[0]).await.unwrap(),
+        f.remove(&ids[0]).await,
         ServiceDecisionOutcome::WrongState(ServiceState::Pending)
     );
-    assert!(matches!(services.reject(&ids[0]).await.unwrap(),
+    assert!(matches!(f.reject(&ids[0]).await,
         ServiceDecisionOutcome::Done(service) if service.state == ServiceState::Removed));
     assert_eq!(
-        services.reject(&ids[1]).await.unwrap(),
+        f.reject(&ids[1]).await,
         ServiceDecisionOutcome::WrongState(ServiceState::Approved)
     );
-    assert!(matches!(services.remove(&ids[1]).await.unwrap(),
+    assert!(matches!(f.remove(&ids[1]).await,
         ServiceDecisionOutcome::Done(service) if service.state == ServiceState::Removed));
-    assert_eq!(
-        services.remove("missing").await.unwrap(),
-        ServiceDecisionOutcome::NotFound
-    );
+    assert_eq!(f.remove("missing").await, ServiceDecisionOutcome::NotFound);
     assert!(services.offered().await.unwrap().is_empty());
     assert_eq!(
         f.approve(&ids[0], None).await,
@@ -441,7 +774,7 @@ async fn rows_grow_only_by_an_admin_decision_while_the_content_stays_the_same() 
 
     let mut rejected = requested(&first)[0].id.clone();
     for (round, now) in (20..23).enumerate() {
-        f.store.services().reject(&rejected).await.unwrap();
+        f.reject(&rejected).await;
         let again = f.announce_as("n1", &same, now).await;
         rejected = requested(&again)[0].id.clone();
         for repeat in 1..4 {
@@ -514,7 +847,7 @@ async fn at_most_eight_history_rows_are_kept_per_service_and_the_oldest_go_first
         .id
         .clone();
     for round in 0..12_i64 {
-        f.store.services().reject(&pending).await.unwrap();
+        f.reject(&pending).await;
         pending = requested(&f.announce_as("n1", &same, 20 + round).await)[0]
             .id
             .clone();
@@ -784,4 +1117,99 @@ async fn revisions_come_newest_first_and_pending_services_are_counted_on_active_
         1
     );
     assert!(services.of_states(&[], 10).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn approved_on_reads_only_the_own_announced_rows_of_an_active_node() {
+    let f = fixture().await;
+    let first = f
+        .announce_as(
+            "n1",
+            &[item("a", "prod", "{}"), item("b", "prod", "{}")],
+            10,
+        )
+        .await;
+    for service in requested(&first) {
+        f.approve(&service.id, None).await;
+    }
+    let other = f.announce_as("n2", &[item("z", "prod", "{}")], 10).await;
+    f.approve(&requested(&other)[0].id, None).await;
+    let names = |rows: Vec<Service>| -> Vec<String> {
+        rows.into_iter().map(|service| service.name).collect()
+    };
+    let services = f.store.services();
+    assert_eq!(
+        names(services.approved_on("n1", 64).await.unwrap()),
+        ["a", "b"]
+    );
+    assert_eq!(names(services.approved_on("n2", 64).await.unwrap()), ["z"]);
+    f.announce_as("n1", &[item("a", "prod", "{}")], 20).await;
+    assert_eq!(names(services.approved_on("n1", 64).await.unwrap()), ["a"]);
+    sqlx::query("UPDATE nodes SET state = 'removed' WHERE id = 'n1'")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert!(services.approved_on("n1", 64).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_second_settings_change_replaces_the_waiting_revision() {
+    let f = fixture().await;
+    let id = f.approved_grafana().await;
+    let mut moved = item("grafana", "prod", TCP_SETTINGS);
+    moved.address_hint = Some("10.0.0.6:3000".to_owned());
+    let first = f.announce_as("n1", std::slice::from_ref(&moved), 20).await;
+    let stale = requested(&first)[0].id.clone();
+    let mut again = item("grafana", "prod", "{\"idle_timeout_secs\":60}");
+    again.address_hint = Some("10.0.0.7:3000".to_owned());
+
+    let second = f.announce_as("n1", std::slice::from_ref(&again), 30).await;
+
+    let waiting = requested(&second);
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].address_hint.as_deref(), Some("10.0.0.7:3000"));
+    assert_eq!(waiting[0].settings, "{\"idle_timeout_secs\":60}");
+    assert_eq!(f.store.services().get(&stale).await.unwrap(), None);
+    let pending: Vec<String> = f
+        .all()
+        .await
+        .into_iter()
+        .filter(|row| row.state == ServiceState::Pending)
+        .map(|row| row.id)
+        .collect();
+    assert_eq!(pending, [waiting[0].id.clone()]);
+    assert_eq!(
+        f.approve(&stale, None).await,
+        ServiceApproveOutcome::NotFound
+    );
+    assert!(sync_events(&second).is_empty());
+    assert!(!f.row(&id).await.in_sync);
+}
+
+#[tokio::test]
+async fn the_replaced_revision_records_the_approver_and_time_of_the_replacement() {
+    let f = fixture().await;
+    let first = f.approved_grafana().await;
+    let changed = f
+        .announce_as("n1", &[item("grafana", "dev", TCP_SETTINGS)], 20)
+        .await;
+    let second = requested(&changed)[0].id.clone();
+
+    f.store
+        .services()
+        .approve(&ServiceApproval {
+            id: &second,
+            approver: "web:second",
+            labels_override: None,
+            now: 90,
+        })
+        .await
+        .unwrap();
+
+    let old = f.row(&first).await;
+    assert_eq!(
+        (old.decided_by.as_deref(), old.decided_at),
+        (Some("web:second"), Some(90))
+    );
+    assert_eq!(old.approved_by.as_deref(), Some("web:admin"));
 }

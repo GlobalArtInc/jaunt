@@ -89,11 +89,12 @@ pub use recording::{
     RecordingRefusal, RecordingState, recording_chunks_path, recording_complete_path,
 };
 pub use service::{
-    AGENT_SERVICES_PATH, AnnouncedService, DEFAULT_MAX_QUERY_BYTES, DEFAULT_TCP_IDLE_TIMEOUT_SECS,
-    KubernetesApi, KubernetesAudit, KubernetesSettings, MAX_QUERY_BYTES, MAX_SERVICE_PATH_BYTES,
-    MAX_SERVICES_PER_AGENT, MAX_TCP_IDLE_TIMEOUT_SECS, NodeService, NodeServices, PostgresAudit,
-    PostgresSettings, PostgresTls, QueryAudit, SERVICES_PATH, ServiceAnnouncement, ServiceKind,
-    ServiceList, ServiceProblem, ServiceSettings, ServiceSummary, TcpSettings,
+    AGENT_SERVICES_PATH, AGENT_SERVICES_V2_PATH, AnnouncedService, DEFAULT_MAX_QUERY_BYTES,
+    DEFAULT_TCP_IDLE_TIMEOUT_SECS, KubernetesApi, KubernetesAudit, KubernetesSettings,
+    MAX_QUERY_BYTES, MAX_SERVICE_PATH_BYTES, MAX_SERVICES_PER_AGENT, MAX_TCP_IDLE_TIMEOUT_SECS,
+    NodeService, NodeServiceV2, NodeServices, NodeServicesV2, PostgresAudit, PostgresSettings,
+    PostgresTls, QueryAudit, SERVICES_PATH, ServiceAnnouncement, ServiceKind, ServiceList,
+    ServiceProblem, ServiceSettings, ServiceSummary, TcpSettings,
 };
 pub use service_allowance::{
     MAX_JOIN_TOKEN_SERVICES, MAX_JOIN_TOKEN_SERVICES_TEXT, ServiceAllowance,

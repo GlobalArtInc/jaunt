@@ -7,8 +7,8 @@ use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::Response;
 use jaunt_store::{
     ApprovedHolder, ApprovedService, Node, NodeState, Service, ServiceApproval,
-    ServiceApproveOutcome, ServiceCursor, ServiceDecisionOutcome, ServiceQuery, ServiceState,
-    StoreError,
+    ServiceApproveOutcome, ServiceCursor, ServiceDecision, ServiceDecisionOutcome, ServiceQuery,
+    ServiceState, StoreError,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -60,6 +60,7 @@ pub(super) struct ServiceBody {
     state: &'static str,
     revision: i64,
     announced: bool,
+    in_sync: bool,
     labels: BTreeMap<String, String>,
     announced_labels: BTreeMap<String, String>,
     settings: Value,
@@ -185,6 +186,7 @@ pub(super) fn service_body(
         state: service.state.as_str(),
         revision: service.revision,
         announced: service.announced,
+        in_sync: service.in_sync,
         settings,
         replaces,
         conflict,
@@ -370,10 +372,19 @@ async fn decide(
     };
     let actor = admin.principal.actor();
     let finished = tokio::spawn(async move {
+        let Some(now) = control.now() else {
+            tracing::error!(target: "jaunt::control", "the clock is before the unix epoch");
+            return server_error();
+        };
         let services = control.store.services();
+        let closing = ServiceDecision {
+            id: &id,
+            decided_by: &actor,
+            now: now.secs,
+        };
         let outcome = match decision {
-            Decision::Reject => services.reject(&id).await,
-            Decision::Remove => services.remove(&id).await,
+            Decision::Reject => services.reject(&closing).await,
+            Decision::Remove => services.remove(&closing).await,
         };
         let decided = outcome.map(|outcome| match outcome {
             ServiceDecisionOutcome::Done(service) => {

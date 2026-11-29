@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::Response;
-use jaunt_store::{Service, ServiceState, StoreError};
+use jaunt_store::{RevisionOutcome, Service, ServiceState, StoreError};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -41,6 +41,7 @@ struct RevisionBody {
     address_hint: Option<String>,
     decided_by: Option<String>,
     decided_at: Option<i64>,
+    outcome: Option<&'static str>,
     created_at: i64,
 }
 
@@ -70,8 +71,9 @@ fn revision_body(service: Service) -> Result<RevisionBody, StoreError> {
         announced_labels: service.announced_labels,
         settings,
         address_hint: service.address_hint,
-        decided_by: service.approved_by,
-        decided_at: service.approved_at,
+        outcome: service.outcome.map(RevisionOutcome::as_str),
+        decided_by: service.approved_by.or(service.decided_by),
+        decided_at: service.approved_at.or(service.decided_at),
         created_at: service.created_at,
     })
 }
@@ -187,6 +189,10 @@ mod tests {
             approved_at,
             created_at: 0,
             last_seen_at: 0,
+            in_sync: true,
+            outcome: None,
+            decided_by: None,
+            decided_at: None,
         }
     }
 

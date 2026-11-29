@@ -50,6 +50,8 @@ const LIST: FieldKind = FieldKind::Text(512);
 const ACCOUNT_GROUPS: FieldKind = FieldKind::Text(1100);
 const NETWORKS: FieldKind = FieldKind::Text(720);
 const ALLOWANCES: FieldKind = FieldKind::Text(jaunt_proto::MAX_JOIN_TOKEN_SERVICES_TEXT);
+const SERVICE_ADDRESS: FieldKind = FieldKind::Text(272);
+const SERVICE_SETTINGS: FieldKind = FieldKind::Text(4096);
 const ERROR: FieldKind = FieldKind::Text(256);
 const QUERY: FieldKind = FieldKind::Text(jaunt_proto::MAX_QUERY_BYTES as usize);
 const DIGEST: FieldKind = FieldKind::Text(64);
@@ -254,18 +256,25 @@ events! {
     ServiceAnnounceRefused => ("service.announce_refused", "service.announce_refused", ActorRule::Node("node_id"), NODE, None, None,
         [("reason", SHORT)], Class::Noisy),
     ServiceRequested => ("service.requested", "service.requested", ActorRule::Node("node_id"), NODE, None, None,
-        [("service_id", ID), ("kind", SHORT), ("name", NAME), ("revision", INT), ("labels", LIST)]),
+        [("service_id", ID), ("kind", SHORT), ("name", NAME), ("revision", INT), ("labels", LIST),
+         ("change", SHORT)]),
     ServiceSuperseded => ("service.superseded", "service.superseded", ActorRule::Node("node_id"), NODE, None, None,
         [("service_id", ID), ("kind", SHORT), ("name", NAME), ("revision", INT)]),
     ServiceWithdrawn => ("service.withdrawn", "service.withdrawn", ActorRule::Node("node_id"), NODE, None, None,
         [("service_id", ID), ("kind", SHORT), ("name", NAME), ("revision", INT), ("state", SHORT)]),
     ServiceReannounced => ("service.reannounced", "service.reannounced", ActorRule::Node("node_id"), NODE, None, None,
         [("service_id", ID), ("kind", SHORT), ("name", NAME), ("revision", INT), ("state", SHORT)]),
+    ServiceOutOfSync => ("service.out_of_sync", "service.out_of_sync", ActorRule::Node("node_id"), NODE, None, None,
+        [("service_id", ID), ("kind", SHORT), ("name", NAME), ("revision", INT)]),
+    ServiceInSync => ("service.in_sync", "service.in_sync", ActorRule::Node("node_id"), NODE, None, None,
+        [("service_id", ID), ("kind", SHORT), ("name", NAME), ("revision", INT)]),
     ServiceApproved => ("service.approved", "service.approved", ActorRule::User("approved_by"), NODE, None, None,
         [("service_id", ID), ("kind", SHORT), ("name", NAME), ("revision", INT), ("labels", LIST),
-         ("labels_overridden", BOOL), ("replaced_id", ID)]),
+         ("labels_overridden", BOOL), ("replaced_id", ID), ("address", SERVICE_ADDRESS),
+         ("settings", SERVICE_SETTINGS)]),
     ServiceRejected => ("service.rejected", "service.rejected", ActorRule::User("rejected_by"), NODE, None, None,
-        [("service_id", ID), ("kind", SHORT), ("name", NAME), ("revision", INT)]),
+        [("service_id", ID), ("kind", SHORT), ("name", NAME), ("revision", INT),
+         ("address", SERVICE_ADDRESS), ("settings", SERVICE_SETTINGS)]),
     ServiceRemoved => ("service.removed", "service.removed", ActorRule::User("removed_by"), NODE, None, None,
         [("service_id", ID), ("kind", SHORT), ("name", NAME), ("revision", INT)]),
     RecordingCompleted => ("recording.completed", "recording.completed", ActorRule::Node("node_id"), NODE, SESSION, None,
@@ -661,5 +670,43 @@ mod tests {
         );
         assert_eq!(report.fields_dropped, 0);
         assert_eq!(event.fields().get("cidrs"), Some(&FieldValue::Text(joined)));
+    }
+
+    #[test]
+    fn the_largest_announced_service_address_and_settings_fit_whole() {
+        let host = vec!["a".repeat(63); 4].join(".");
+        let host = &host[..253];
+        let address = format!("{host}:65535");
+        let ca_file = format!("/{}", "\\".repeat(jaunt_proto::MAX_SERVICE_PATH_BYTES - 1));
+        let settings = jaunt_proto::PostgresSettings {
+            tls: jaunt_proto::PostgresTls {
+                ca_file: Some(ca_file),
+                server_name: Some(host.to_owned()),
+            },
+            audit: jaunt_proto::PostgresAudit {
+                queries: jaunt_proto::QueryAudit::Digest,
+                max_query_bytes: jaunt_proto::MAX_QUERY_BYTES,
+            },
+        };
+        let settings = serde_json::to_string(&settings).unwrap();
+        for (kind, field, value) in [
+            (EventType::ServiceApproved, "address", address.clone()),
+            (EventType::ServiceApproved, "settings", settings.clone()),
+            (EventType::ServiceRejected, "address", address),
+            (EventType::ServiceRejected, "settings", settings),
+        ] {
+            let (event, report) = AuditEvent::from_raw(
+                kind,
+                &[(field, RawValue::Text(value.clone()))],
+                "id-1".to_owned(),
+                Timestamp::from_millis(0).unwrap(),
+            );
+            assert_eq!(report.fields_dropped, 0, "{field}");
+            assert_eq!(
+                event.fields().get(field),
+                Some(&FieldValue::Text(value)),
+                "{field}"
+            );
+        }
     }
 }

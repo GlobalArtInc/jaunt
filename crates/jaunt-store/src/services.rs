@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use jaunt_proto::{KubernetesSettings, PostgresSettings, TcpSettings};
 use sqlx::sqlite::SqliteRow;
 use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool, Transaction};
 use uuid::Uuid;
@@ -68,6 +69,51 @@ impl ServiceState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevisionOutcome {
+    Rejected,
+    Removed,
+    Replaced,
+}
+
+impl RevisionOutcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            RevisionOutcome::Rejected => "rejected",
+            RevisionOutcome::Removed => "removed",
+            RevisionOutcome::Replaced => "replaced",
+        }
+    }
+
+    fn parse(value: &str) -> Result<RevisionOutcome, StoreError> {
+        match value {
+            "rejected" => Ok(RevisionOutcome::Rejected),
+            "removed" => Ok(RevisionOutcome::Removed),
+            "replaced" => Ok(RevisionOutcome::Replaced),
+            other => Err(StoreError::Corrupt(format!("services.outcome: {other}"))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevisionChange {
+    New,
+    Labels,
+    Settings,
+    LabelsSettings,
+}
+
+impl RevisionChange {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            RevisionChange::New => "new",
+            RevisionChange::Labels => "labels",
+            RevisionChange::Settings => "settings",
+            RevisionChange::LabelsSettings => "labels_settings",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Service {
     pub id: String,
@@ -85,6 +131,10 @@ pub struct Service {
     pub approved_at: Option<i64>,
     pub created_at: i64,
     pub last_seen_at: i64,
+    pub in_sync: bool,
+    pub outcome: Option<RevisionOutcome>,
+    pub decided_by: Option<String>,
+    pub decided_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,7 +156,10 @@ pub struct Announcement<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServiceChange {
-    Requested(Service),
+    Requested {
+        service: Service,
+        change: RevisionChange,
+    },
     PreApproved {
         service: Service,
         approved_by: String,
@@ -114,6 +167,8 @@ pub enum ServiceChange {
     Superseded(Service),
     Withdrawn(Service),
     Reannounced(Service),
+    OutOfSync(Service),
+    InSync(Service),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -134,6 +189,13 @@ pub struct ServiceApproval<'a> {
     pub id: &'a str,
     pub approver: &'a str,
     pub labels_override: Option<&'a Labels>,
+    pub now: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceDecision<'a> {
+    pub id: &'a str,
+    pub decided_by: &'a str,
     pub now: i64,
 }
 
@@ -193,7 +255,8 @@ pub struct ApprovedHolder {
 macro_rules! service_columns {
     () => {
         "id, node_id, kind, name, labels, announced_labels, settings, address_hint, state, \
-         revision, announced, approved_by, approved_at, created_at, last_seen_at"
+         revision, announced, approved_by, approved_at, created_at, last_seen_at, in_sync, \
+         outcome, decided_by, decided_at"
     };
 }
 
@@ -211,8 +274,7 @@ const LIVE_FOR_NODE: &str = concat!(
 );
 
 const REFRESH: &str = concat!(
-    "UPDATE services SET settings = ?, address_hint = ?, last_seen_at = ?, announced = 1 \
-     WHERE id = ? RETURNING ",
+    "UPDATE services SET last_seen_at = ?, announced = 1, in_sync = ? WHERE id = ? RETURNING ",
     service_columns!()
 );
 
@@ -245,7 +307,8 @@ const LAST_REVISION: &str = "SELECT COALESCE(MAX(revision), 0) AS revision FROM 
 const INSERT_PENDING: &str = concat!(
     "INSERT INTO services (",
     service_columns!(),
-    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, 1, NULL, NULL, ?, ?) RETURNING ",
+    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, 1, NULL, NULL, ?, ?, 1, NULL, NULL, NULL) \
+     RETURNING ",
     service_columns!()
 );
 
@@ -263,24 +326,26 @@ const HOLDER_ELSEWHERE: &str = "SELECT n.id AS node_id, n.name AS node_name FROM
     AND s.node_id <> ? ORDER BY s.approved_at, s.id LIMIT 1";
 
 const RETIRE_APPROVED: &str = concat!(
-    "UPDATE services SET state = 'removed' \
+    "UPDATE services SET state = 'removed', outcome = 'replaced', decided_by = ?, decided_at = ? \
      WHERE node_id = ? AND kind = ? AND name = ? AND state = 'approved' RETURNING ",
     service_columns!()
 );
 
 const APPROVE: &str = concat!(
-    "UPDATE services SET state = 'approved', labels = ?, approved_by = ?, approved_at = ? \
-     WHERE id = ? AND state = 'pending' RETURNING ",
+    "UPDATE services SET state = 'approved', labels = ?, approved_by = ?, approved_at = ?, \
+     in_sync = 1 WHERE id = ? AND state = 'pending' RETURNING ",
     service_columns!()
 );
 
 const REJECT: &str = concat!(
-    "UPDATE services SET state = 'removed' WHERE id = ? AND state = 'pending' RETURNING ",
+    "UPDATE services SET state = 'removed', decided_by = ?, decided_at = ? \
+     WHERE id = ? AND state = 'pending' RETURNING ",
     service_columns!()
 );
 
 const REMOVE: &str = concat!(
-    "UPDATE services SET state = 'removed' WHERE id = ? AND state = 'approved' RETURNING ",
+    "UPDATE services SET state = 'removed', decided_by = ?, decided_at = ? \
+     WHERE id = ? AND state = 'approved' RETURNING ",
     service_columns!()
 );
 
@@ -307,6 +372,14 @@ const SERVING_ON: &str = concat!(
 );
 
 const SERVED_BY: &str = concat!(
+    "SELECT ",
+    service_columns!(),
+    " FROM services WHERE node_id = ? AND state = 'approved' AND announced = 1 AND in_sync = 1 \
+     AND EXISTS (SELECT 1 FROM nodes WHERE id = ? AND state = 'active') \
+     ORDER BY kind, name, id LIMIT ?"
+);
+
+const APPROVED_ON: &str = concat!(
     "SELECT ",
     service_columns!(),
     " FROM services WHERE node_id = ? AND state = 'approved' AND announced = 1 \
@@ -500,6 +573,8 @@ impl Services {
             });
         }
         let replaced = sqlx::query(RETIRE_APPROVED)
+            .bind(approval.approver)
+            .bind(approval.now)
             .bind(&pending.node_id)
             .bind(pending.kind.as_str())
             .bind(&pending.name)
@@ -531,21 +606,30 @@ impl Services {
         })))
     }
 
-    pub async fn reject(&self, id: &str) -> Result<ServiceDecisionOutcome, StoreError> {
-        self.decide(REJECT, id).await
+    pub async fn reject(
+        &self,
+        decision: &ServiceDecision<'_>,
+    ) -> Result<ServiceDecisionOutcome, StoreError> {
+        self.decide(REJECT, decision).await
     }
 
-    pub async fn remove(&self, id: &str) -> Result<ServiceDecisionOutcome, StoreError> {
-        self.decide(REMOVE, id).await
+    pub async fn remove(
+        &self,
+        decision: &ServiceDecision<'_>,
+    ) -> Result<ServiceDecisionOutcome, StoreError> {
+        self.decide(REMOVE, decision).await
     }
 
     async fn decide(
         &self,
         statement: &'static str,
-        id: &str,
+        decision: &ServiceDecision<'_>,
     ) -> Result<ServiceDecisionOutcome, StoreError> {
+        let id = decision.id;
         let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
         let changed = sqlx::query(statement)
+            .bind(decision.decided_by)
+            .bind(decision.now)
             .bind(id)
             .fetch_optional(&mut *tx)
             .await?;
@@ -602,7 +686,20 @@ impl Services {
     }
 
     pub async fn served_by(&self, node_id: &str, limit: u32) -> Result<Vec<Service>, StoreError> {
-        let rows = sqlx::query(SERVED_BY)
+        self.of_node(SERVED_BY, node_id, limit).await
+    }
+
+    pub async fn approved_on(&self, node_id: &str, limit: u32) -> Result<Vec<Service>, StoreError> {
+        self.of_node(APPROVED_ON, node_id, limit).await
+    }
+
+    async fn of_node(
+        &self,
+        statement: &'static str,
+        node_id: &str,
+        limit: u32,
+    ) -> Result<Vec<Service>, StoreError> {
+        let rows = sqlx::query(statement)
             .bind(node_id)
             .bind(node_id)
             .bind(i64::from(limit))
@@ -729,38 +826,78 @@ async fn apply_item(
     granted_by: Option<&str>,
     changes: &mut Vec<ServiceChange>,
 ) -> Result<(), StoreError> {
-    let approved_matches = slot
+    let in_sync = slot
         .approved
         .as_ref()
-        .is_some_and(|approved| approved.announced_labels == item.labels);
+        .map(|approved| same_config(approved, item));
+    let change = match (&slot.approved, in_sync) {
+        (Some(approved), Some(in_sync)) => {
+            match (approved.announced_labels == item.labels, in_sync) {
+                (true, true) => None,
+                (false, true) => Some(RevisionChange::Labels),
+                (true, false) => Some(RevisionChange::Settings),
+                (false, false) => Some(RevisionChange::LabelsSettings),
+            }
+        }
+        _ => Some(RevisionChange::New),
+    };
     let pre_approver = granted_by.filter(|_| slot.approved.is_none());
-    if let Some(approved) = &slot.approved {
-        refresh(tx, approved, item, now, changes).await?;
+    if let (Some(approved), Some(in_sync)) = (&slot.approved, in_sync) {
+        refresh(tx, approved, in_sync, now, changes).await?;
     }
-    let candidate = match slot.pending {
-        Some(pending) if !approved_matches && pending.announced_labels == item.labels => {
-            refresh(tx, &pending, item, now, changes).await?;
+    let candidate = match (slot.pending, change) {
+        (Some(pending), Some(_)) if same_revision(&pending, item) => {
+            refresh(tx, &pending, pending.in_sync, now, changes).await?;
             Some(pending)
         }
-        Some(pending) => {
+        (Some(pending), change) => {
             let row = sqlx::query(SUPERSEDE)
                 .bind(&pending.id)
                 .fetch_one(&mut **tx)
                 .await?;
             changes.push(ServiceChange::Superseded(service_from_row(&row)?));
-            if approved_matches {
-                None
-            } else {
-                Some(request(tx, node_id, now, item, changes).await?)
+            match change {
+                Some(change) => Some(request(tx, node_id, now, item, change, changes).await?),
+                None => None,
             }
         }
-        None if !approved_matches => Some(request(tx, node_id, now, item, changes).await?),
-        None => None,
+        (None, Some(change)) => Some(request(tx, node_id, now, item, change, changes).await?),
+        (None, None) => None,
     };
     if let (Some(candidate), Some(approver)) = (candidate, pre_approver) {
         pre_approve(tx, &candidate, approver, now, changes).await?;
     }
     Ok(())
+}
+
+pub fn same_settings(kind: ServiceKind, a: &str, b: &str) -> bool {
+    match kind {
+        ServiceKind::Kubernetes => typed_equal(
+            |text| serde_json::from_str::<KubernetesSettings>(text),
+            a,
+            b,
+        ),
+        ServiceKind::Postgres => {
+            typed_equal(|text| serde_json::from_str::<PostgresSettings>(text), a, b)
+        }
+        ServiceKind::Tcp => typed_equal(|text| serde_json::from_str::<TcpSettings>(text), a, b),
+    }
+}
+
+fn typed_equal<T: PartialEq, E>(parse: impl Fn(&str) -> Result<T, E>, a: &str, b: &str) -> bool {
+    match (parse(a), parse(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+fn same_config(service: &Service, item: &AnnouncedService) -> bool {
+    service.address_hint == item.address_hint
+        && same_settings(service.kind, &service.settings, &item.settings)
+}
+
+fn same_revision(service: &Service, item: &AnnouncedService) -> bool {
+    service.announced_labels == item.labels && same_config(service, item)
 }
 
 async fn allowances_for(
@@ -836,20 +973,24 @@ async fn prune_history(
 async fn refresh(
     tx: &mut Transaction<'_, Sqlite>,
     service: &Service,
-    item: &AnnouncedService,
+    in_sync: bool,
     now: i64,
     changes: &mut Vec<ServiceChange>,
 ) -> Result<(), StoreError> {
     let row = sqlx::query(REFRESH)
-        .bind(&item.settings)
-        .bind(&item.address_hint)
         .bind(now)
+        .bind(in_sync)
         .bind(&service.id)
         .fetch_one(&mut **tx)
         .await?;
     let refreshed = service_from_row(&row)?;
     if !service.announced {
-        changes.push(ServiceChange::Reannounced(refreshed));
+        changes.push(ServiceChange::Reannounced(refreshed.clone()));
+    }
+    match (service.in_sync, in_sync) {
+        (true, false) => changes.push(ServiceChange::OutOfSync(refreshed)),
+        (false, true) => changes.push(ServiceChange::InSync(refreshed)),
+        _ => {}
     }
     Ok(())
 }
@@ -859,6 +1000,7 @@ async fn request(
     node_id: &str,
     now: i64,
     item: &AnnouncedService,
+    change: RevisionChange,
     changes: &mut Vec<ServiceChange>,
 ) -> Result<Service, StoreError> {
     let last: i64 = sqlx::query(LAST_REVISION)
@@ -884,7 +1026,10 @@ async fn request(
         .fetch_one(&mut **tx)
         .await?;
     let service = service_from_row(&row)?;
-    changes.push(ServiceChange::Requested(service.clone()));
+    changes.push(ServiceChange::Requested {
+        service: service.clone(),
+        change,
+    });
     Ok(service)
 }
 
@@ -897,6 +1042,7 @@ fn labels_from(row: &SqliteRow, column: &'static str) -> Result<Labels, StoreErr
 fn service_from_row(row: &SqliteRow) -> Result<Service, StoreError> {
     let kind: String = row.try_get("kind")?;
     let state: String = row.try_get("state")?;
+    let outcome: Option<String> = row.try_get("outcome")?;
     Ok(Service {
         id: row.try_get("id")?,
         node_id: row.try_get("node_id")?,
@@ -913,5 +1059,9 @@ fn service_from_row(row: &SqliteRow) -> Result<Service, StoreError> {
         approved_at: row.try_get("approved_at")?,
         created_at: row.try_get("created_at")?,
         last_seen_at: row.try_get("last_seen_at")?,
+        in_sync: row.try_get("in_sync")?,
+        outcome: outcome.as_deref().map(RevisionOutcome::parse).transpose()?,
+        decided_by: row.try_get("decided_by")?,
+        decided_at: row.try_get("decided_at")?,
     })
 }

@@ -374,7 +374,15 @@ async fn the_cluster_service_of_a_node_joined_with_the_token_is_approved_by_the_
         .unwrap();
     assert_eq!(kept.state, ServiceState::Approved);
     assert_eq!(kept.revision, 1);
-    assert!(kept.settings.contains("\"all\""), "{}", kept.settings);
+    assert!(kept.settings.contains("\"mutating\""), "{}", kept.settings);
+    assert!(!kept.in_sync);
+    let waiting = settings
+        .iter()
+        .find(|service| service.state == ServiceState::Pending)
+        .unwrap();
+    assert_eq!((waiting.name.as_str(), waiting.revision), ("prod-eu", 2));
+    assert!(waiting.settings.contains("\"all\""), "{}", waiting.settings);
+    assert_eq!(named(&later, "service.out_of_sync").len(), 1, "{later:?}");
     assert_eq!(
         shown(&renamed),
         [
@@ -384,7 +392,7 @@ async fn the_cluster_service_of_a_node_joined_with_the_token_is_approved_by_the_
     );
     assert!(named(&later, "service.approved").is_empty(), "{later:?}");
     let withdrawn = named(&later, "service.withdrawn");
-    assert_eq!(withdrawn.len(), 3, "{withdrawn:?}");
+    assert_eq!(withdrawn.len(), 4, "{withdrawn:?}");
     assert!(
         withdrawn
             .iter()
