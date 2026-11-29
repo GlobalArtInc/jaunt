@@ -2,7 +2,7 @@ use serde_json::Value;
 
 use super::{NONE_SHOWN, Table, array, cell, pairs, scalar, when, with_cut_note, yes_no};
 use crate::admin_api::Cut;
-use crate::display::printable;
+use crate::display::{format_span, printable};
 
 const AUDIT_DETAIL_CHARS: usize = 60;
 const CA_SLOTS: [(&str, &str); 4] = [
@@ -288,11 +288,132 @@ pub fn forgotten_text(id: &str, requested: Option<&str>) -> String {
     }
 }
 
+pub fn render_recordings(rows: &[Value], more: Option<Cut>) -> String {
+    if rows.is_empty() {
+        return "No recorded sessions.".to_owned();
+    }
+    let mut table = Table::new(&[
+        "ID",
+        "KIND",
+        "RECORDING",
+        "USER",
+        "NODE",
+        "STARTED",
+        "ENDED",
+    ]);
+    for row in rows {
+        table.push(vec![
+            cell(row, "id"),
+            cell(row, "kind"),
+            cell(row, "recording"),
+            cell(row, "user_email"),
+            cell(row, "node_name"),
+            when(row, "created_at"),
+            when(row, "ended_at"),
+        ]);
+    }
+    with_cut_note(table.render(), more)
+}
+
+pub fn incomplete_reason(manifest: &Value) -> Option<String> {
+    let flag = |key: &str| manifest.get(key).and_then(Value::as_bool) == Some(true);
+    if !flag("incomplete") && !flag("salvaged") {
+        return None;
+    }
+    let mut reasons = Vec::new();
+    if flag("salvaged") {
+        reasons.push("the upload stopped and the server kept the part that had arrived".to_owned());
+    }
+    match manifest.get("dropped_chunks").and_then(Value::as_u64) {
+        Some(dropped) if dropped > 0 => {
+            reasons.push(format!("{dropped} chunks were dropped on the node"));
+        }
+        _ => {}
+    }
+    if reasons.is_empty() {
+        reasons.push("the node could not record all of the session".to_owned());
+    }
+    Some(reasons.join("; "))
+}
+
+fn byte_count(value: &Value, key: &str) -> String {
+    value
+        .get(key)
+        .and_then(Value::as_u64)
+        .map_or_else(|| NONE_SHOWN.to_owned(), |bytes| format!("{bytes} bytes"))
+}
+
+fn duration_of(manifest: &Value) -> String {
+    let at = |key: &str| manifest.get(key).and_then(Value::as_u64);
+    match (at("started_at"), at("ended_at")) {
+        (Some(started), Some(ended)) if ended >= started => format_span(ended - started),
+        _ => NONE_SHOWN.to_owned(),
+    }
+}
+
+pub fn render_manifest(session: &str, manifest: &Value) -> String {
+    let incomplete = incomplete_reason(manifest)
+        .map_or_else(|| "no".to_owned(), |reason| format!("yes: {reason}"));
+    pairs(&[
+        ("Session", printable(session)),
+        ("Kind", cell(manifest, "kind")),
+        ("State", cell(manifest, "state")),
+        ("Size", byte_count(manifest, "raw_bytes")),
+        ("Chunks", cell(manifest, "chunks")),
+        ("Started", when(manifest, "started_at")),
+        ("Ended", when(manifest, "ended_at")),
+        ("Duration", duration_of(manifest)),
+        ("Terminal output", yes_no(manifest, "has_cast")),
+        ("Input recorded", yes_no(manifest, "input_recorded")),
+        ("Command", cell(manifest, "command")),
+        ("Incomplete", incomplete),
+        (
+            "Playback limit",
+            byte_count(manifest, "playback_limit_bytes"),
+        ),
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
-    use super::{render_audit, render_ca, render_preview, render_revoked};
+    use super::{
+        incomplete_reason, render_audit, render_ca, render_manifest, render_preview, render_revoked,
+    };
+
+    #[test]
+    fn a_manifest_says_whether_and_why_a_recording_is_incomplete() {
+        let base = json!({"state": "complete", "kind": "shell", "chunks": 3, "raw_bytes": 222, "incomplete": false, "salvaged": false, "input_recorded": true, "dropped_chunks": 0, "has_cast": true, "started_at": 1_700_000_000, "ended_at": 1_700_000_090, "command": "top\u{1b}]0;x\u{7}", "playback_limit_bytes": 67_108_864});
+        let text = render_manifest("s-1", &base);
+        for shown in [
+            "Size:            222 bytes",
+            "Duration:        1m",
+            "Input recorded:  yes",
+            "Incomplete:      no",
+            "Command:         top?]0;x?",
+        ] {
+            assert!(text.contains(shown), "{shown}: {text}");
+        }
+        assert!(!text.contains('\u{1b}'));
+        let mut cut = base.clone();
+        cut["incomplete"] = json!(true);
+        assert_eq!(
+            incomplete_reason(&cut).as_deref(),
+            Some("the node could not record all of the session")
+        );
+        cut["dropped_chunks"] = json!(4);
+        cut["salvaged"] = json!(true);
+        assert_eq!(
+            incomplete_reason(&cut).as_deref(),
+            Some(
+                "the upload stopped and the server kept the part that had arrived; 4 chunks were dropped on the node"
+            )
+        );
+        let mut salvaged = base;
+        salvaged["salvaged"] = json!(true);
+        assert!(incomplete_reason(&salvaged).is_some());
+    }
 
     #[test]
     fn a_ca_slot_shows_its_keys_counters_and_next_steps() {

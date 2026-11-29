@@ -25,7 +25,7 @@ pub fn format_span(total_secs: u64) -> String {
     }
 }
 
-fn is_invisible_format(ch: char) -> bool {
+pub(crate) fn is_invisible_format(ch: char) -> bool {
     matches!(
         u32::from(ch),
         0x00AD

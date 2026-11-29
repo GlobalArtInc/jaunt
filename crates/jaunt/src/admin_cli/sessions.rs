@@ -28,7 +28,7 @@ pub enum SessionKindArg {
 }
 
 impl SessionKindArg {
-    const fn as_str(self) -> &'static str {
+    pub(super) const fn as_str(self) -> &'static str {
         match self {
             SessionKindArg::Ssh => "ssh",
             SessionKindArg::Kube => "kube",

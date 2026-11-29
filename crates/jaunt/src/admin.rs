@@ -24,7 +24,7 @@ use crate::admin_signature::{
     certificate_header, new_nonce, sign_request,
 };
 use crate::agent_protocol::{AgentClient, AgentProtocolError};
-use crate::client::{ApiClient, ApiError};
+use crate::client::{ApiClient, ApiError, Delivery};
 use crate::display::{format_local, printable};
 use crate::secret::Secret;
 use crate::server_url::ServerUrl;
@@ -422,6 +422,23 @@ pub(crate) fn signed_exchange(
     let (target, signed) = sign_for(context, &client, method.as_str(), path, &body)?;
     client
         .exchange_signed(method, target, &signed, body)
+        .map_err(AdminError::Api)
+}
+
+pub(crate) fn signed_delivery(
+    context: &AdminContext<'_>,
+    path: &str,
+    accept: &'static str,
+    deadline: Duration,
+    deliver: impl FnMut(Delivery) -> bool + Send + 'static,
+) -> Result<(), AdminError> {
+    let session = Session::load(context.store)?.ok_or(AdminError::NotSignedIn)?;
+    let client = ApiClient::new(&session.server)
+        .map_err(AdminError::Api)?
+        .with_deadline(deadline);
+    let (target, signed) = sign_for(context, &client, Method::GET.as_str(), path, b"")?;
+    client
+        .deliver_signed(target, &signed, accept, deliver)
         .map_err(AdminError::Api)
 }
 

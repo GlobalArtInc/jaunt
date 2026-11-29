@@ -194,6 +194,8 @@ pub struct AdminReply {
     pub query_has: Option<String>,
     pub status: u16,
     pub body: String,
+    pub cast: Option<Vec<u8>>,
+    pub declared_length: Option<usize>,
 }
 
 impl AdminReply {
@@ -204,7 +206,20 @@ impl AdminReply {
             query_has: None,
             status,
             body: body.to_owned(),
+            cast: None,
+            declared_length: None,
         }
+    }
+
+    pub fn cast(path: &str, bytes: &[u8]) -> AdminReply {
+        let mut reply = AdminReply::new("GET", path, 200, "");
+        reply.cast = Some(bytes.to_vec());
+        reply
+    }
+
+    pub fn declaring_length(mut self, length: usize) -> AdminReply {
+        self.declared_length = Some(length);
+        self
     }
 
     pub fn when_query_has(mut self, text: &str) -> AdminReply {
@@ -501,6 +516,18 @@ async fn scripted_admin_handler(
         return error_response(StatusCode::NOT_FOUND, "not_found");
     };
     let status = StatusCode::from_u16(reply.status).unwrap();
+    if let Some(cast) = &reply.cast {
+        let length = reply.declared_length.unwrap_or(cast.len());
+        return (
+            status,
+            [
+                (header::CONTENT_TYPE, "application/x-asciicast".to_owned()),
+                (header::CONTENT_LENGTH, length.to_string()),
+            ],
+            cast.clone(),
+        )
+            .into_response();
+    }
     if reply.body.is_empty() {
         return status.into_response();
     }

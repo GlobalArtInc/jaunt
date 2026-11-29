@@ -32,6 +32,8 @@ const WHOAMI_PATH: &str = "/v1/whoami";
 const CLIENT_CONFIG_PATH: &str = "/v1/client-config";
 const NODES_PATH: &str = "/v1/nodes";
 const READ_CHUNK_BYTES: usize = 8192;
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+const MAX_ERROR_STREAM_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ServerCode {
@@ -67,6 +69,14 @@ pub enum ApiError {
     BodyTooLarge,
     #[error("the server sent a response that cannot be understood")]
     BadResponse,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Delivery {
+    Head { status: u16, length: Option<u64> },
+    Data(Vec<u8>),
+    End,
+    Failed(ApiError),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,6 +174,30 @@ impl ApiClient {
             request = request.header(CONTENT_TYPE, JSON).body(body);
         }
         self.exchange(request)
+    }
+
+    pub fn deliver_signed(
+        &self,
+        url: Url,
+        signed: &SignedHeaders,
+        accept: &'static str,
+        mut deliver: impl FnMut(Delivery) -> bool + Send + 'static,
+    ) -> Result<(), ApiError> {
+        let header = |value: &str| HeaderValue::from_str(value).map_err(|_| ApiError::Transport);
+        let request = self
+            .http
+            .get(url)
+            .header(ACCEPT, accept)
+            .header(ADMIN_CERTIFICATE_HEADER, header(&signed.certificate)?)
+            .header(CONTENT_DIGEST_HEADER, header(&signed.content_digest)?)
+            .header(SIGNATURE_INPUT_HEADER, header(&signed.signature_input)?)
+            .header(SIGNATURE_HEADER, header(&signed.signature)?)
+            .timeout(self.deadline);
+        thread::Builder::new()
+            .name("jaunt-http".to_owned())
+            .spawn(move || stream(request, &mut deliver))
+            .map(drop)
+            .map_err(|_| ApiError::Transport)
     }
 
     pub fn exchange_with_token(
@@ -280,16 +314,70 @@ fn bearer(token: &Secret) -> Result<HeaderValue, ApiError> {
     Ok(value)
 }
 
-fn fetch(request: RequestBuilder, deadline: Instant) -> Result<(u16, Vec<u8>), ApiError> {
-    let mut response = request.send().map_err(|err| {
-        if err.is_timeout() {
-            ApiError::TimedOut
-        } else if err.is_connect() {
-            ApiError::Connect
-        } else {
-            ApiError::Transport
+fn send_failure(err: &reqwest::Error) -> ApiError {
+    if err.is_timeout() {
+        ApiError::TimedOut
+    } else if err.is_connect() {
+        ApiError::Connect
+    } else {
+        ApiError::Transport
+    }
+}
+
+fn stream(request: RequestBuilder, deliver: &mut dyn FnMut(Delivery) -> bool) {
+    let mut response = match request.send() {
+        Ok(response) => response,
+        Err(err) => {
+            deliver(Delivery::Failed(send_failure(&err)));
+            return;
         }
-    })?;
+    };
+    let status = response.status().as_u16();
+    let head = Delivery::Head {
+        status,
+        length: response.content_length(),
+    };
+    if !deliver(head) {
+        return;
+    }
+    let mut budget = if (200..300).contains(&status) {
+        u64::MAX
+    } else {
+        MAX_ERROR_STREAM_BYTES
+    };
+    let mut chunk = vec![0_u8; STREAM_CHUNK_BYTES];
+    loop {
+        if budget == 0 {
+            deliver(Delivery::End);
+            return;
+        }
+        let next = match response.read(&mut chunk) {
+            Ok(0) => {
+                deliver(Delivery::End);
+                return;
+            }
+            Ok(count) => {
+                budget = budget.saturating_sub(u64::try_from(count).unwrap_or(u64::MAX));
+                Delivery::Data(chunk[..count].to_vec())
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == io::ErrorKind::TimedOut => {
+                deliver(Delivery::Failed(ApiError::TimedOut));
+                return;
+            }
+            Err(_) => {
+                deliver(Delivery::Failed(ApiError::Transport));
+                return;
+            }
+        };
+        if !deliver(next) {
+            return;
+        }
+    }
+}
+
+fn fetch(request: RequestBuilder, deadline: Instant) -> Result<(u16, Vec<u8>), ApiError> {
+    let mut response = request.send().map_err(|err| send_failure(&err))?;
     let status = response.status().as_u16();
     if response
         .content_length()

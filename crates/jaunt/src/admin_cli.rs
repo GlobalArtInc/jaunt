@@ -1,4 +1,4 @@
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 use std::time::SystemTime;
 
@@ -34,12 +34,16 @@ use crate::store::ProfileStore;
 
 mod audit;
 mod inspect;
+mod recordings;
 mod rejections;
 mod revocations;
 mod sessions;
 
 pub use audit::{AuditCommand, AuditExportArgs, AuditFilterArgs, AuditQueryArgs};
 pub use inspect::{AccessCheckArgs, AccessCommand, CaCommand, CaStatusArgs};
+pub use recordings::{
+    RecordingDownloadArgs, RecordingPlayArgs, RecordingsCommand, RecordingsLsArgs,
+};
 pub use rejections::{RejectionForgetArgs, RejectionsCommand, RejectionsLsArgs};
 pub use revocations::{RevocationsCommand, RevocationsLsArgs, RevokeArgs, UnrevokeArgs};
 pub use sessions::{
@@ -533,6 +537,11 @@ pub enum AdminOperation {
         #[command(subcommand)]
         command: SessionsCommand,
     },
+    #[command(about = "List, show, download and play session recordings")]
+    Recordings {
+        #[command(subcommand)]
+        command: RecordingsCommand,
+    },
     #[command(about = "Read and export the audit trail")]
     Audit {
         #[command(subcommand)]
@@ -596,6 +605,12 @@ impl AdminOperation {
                 SessionsCommand::Ls(args) => &args.common.profile,
                 SessionsCommand::Show(args) => &args.common.profile,
                 SessionsCommand::Terminate(args) => &args.common.profile,
+            },
+            AdminOperation::Recordings { command } => match command {
+                RecordingsCommand::Ls(args) => &args.common.profile,
+                RecordingsCommand::Show(args) => &args.common.profile,
+                RecordingsCommand::Download(args) => &args.common.profile,
+                RecordingsCommand::Play(args) => &args.common.profile,
             },
             AdminOperation::Audit { command } => match command {
                 AuditCommand::Query(args) => &args.common.profile,
@@ -758,6 +773,15 @@ pub fn run_with(
     environment: &Environment,
     prompt: &dyn ConsentPrompt,
 ) -> ExitCode {
+    run_on(operation, environment, prompt, io::stdout().is_terminal())
+}
+
+pub fn run_on(
+    operation: &AdminOperation,
+    environment: &Environment,
+    prompt: &dyn ConsentPrompt,
+    stdout_is_terminal: bool,
+) -> ExitCode {
     let home = match home_for(environment) {
         Ok(home) => home,
         Err(code) => return code,
@@ -769,7 +793,7 @@ pub fn run_with(
         clock: &SystemTime::now,
         agent_timeout: AGENT_TIMEOUT,
     };
-    match dispatch(&context, operation, prompt) {
+    match dispatch(&context, operation, prompt, stdout_is_terminal) {
         Ok(()) => ExitCode::SUCCESS,
         Err(stop) => stop.exit(),
     }
@@ -779,6 +803,7 @@ fn dispatch(
     context: &AdminContext<'_>,
     operation: &AdminOperation,
     prompt: &dyn ConsentPrompt,
+    stdout_is_terminal: bool,
 ) -> Outcome {
     match operation {
         AdminOperation::Pending(args) => run_pending(context, args),
@@ -849,6 +874,16 @@ fn dispatch(
             SessionsCommand::Ls(args) => sessions::run_ls(context, args),
             SessionsCommand::Show(args) => sessions::run_show(context, args),
             SessionsCommand::Terminate(args) => sessions::run_terminate(context, args, prompt),
+        },
+        AdminOperation::Recordings { command } => match command {
+            RecordingsCommand::Ls(args) => recordings::run_ls(context, args),
+            RecordingsCommand::Show(args) => recordings::run_show(context, args),
+            RecordingsCommand::Download(args) => {
+                recordings::run_download(context, args, stdout_is_terminal)
+            }
+            RecordingsCommand::Play(args) => {
+                recordings::run_play(context, args, stdout_is_terminal)
+            }
         },
         AdminOperation::Audit { command } => match command {
             AuditCommand::Query(args) => audit::run_query(context, args),

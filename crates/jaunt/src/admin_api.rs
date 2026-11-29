@@ -92,6 +92,18 @@ pub fn list_paged(
     page_max: usize,
     limit: usize,
 ) -> Result<Listing, AdminError> {
+    list_kept(context, path, query, paging, page_max, limit, None)
+}
+
+pub fn list_kept(
+    context: &AdminContext<'_>,
+    path: &str,
+    query: &Query,
+    paging: Paging<'_>,
+    page_max: usize,
+    limit: usize,
+    keep: Option<&dyn Fn(&Value) -> bool>,
+) -> Result<Listing, AdminError> {
     let key = paging.rows_key;
     let bad = || AdminError::Api(ApiError::BadResponse);
     let mut rows: Vec<Value> = Vec::new();
@@ -102,9 +114,13 @@ pub fn list_paged(
     let mut pages = 0;
     let mut trimmed = false;
     let mut page_cap = false;
+    let mut left_out = false;
     loop {
         let remaining = limit - rows.len();
-        let size = remaining.min(page_max);
+        let size = match keep {
+            Some(_) => page_max,
+            None => remaining.min(page_max),
+        };
         let page_query = query
             .clone()
             .with("limit", size.to_string())
@@ -117,6 +133,12 @@ pub fn list_paged(
             .and_then(Value::as_array)
             .ok_or_else(bad)?
             .clone();
+        let fetched = page_rows.len();
+        let page_rows: Vec<Value> = match keep {
+            Some(keep) => page_rows.into_iter().filter(|row| keep(row)).collect(),
+            None => page_rows,
+        };
+        left_out |= page_rows.len() < fetched;
         let next = match value.get(paging.next_key) {
             None | Some(Value::Null) => None,
             Some(Value::String(text)) if is_cursor(text) => {
@@ -156,7 +178,7 @@ pub fn list_paged(
     } else {
         None
     };
-    if pages == 1 && !trimmed {
+    if pages == 1 && !trimmed && !left_out {
         return Ok(Listing {
             value,
             raw: Some(body),
@@ -165,10 +187,12 @@ pub fn list_paged(
     }
     if let Some(object) = value.as_object_mut() {
         object.insert(key.to_owned(), Value::Array(rows));
-        object.insert(
-            paging.next_key.to_owned(),
-            last_next.map_or(Value::Null, Value::String),
-        );
+        let next = if trimmed {
+            Value::Null
+        } else {
+            last_next.map_or(Value::Null, Value::String)
+        };
+        object.insert(paging.next_key.to_owned(), next);
     }
     Ok(Listing {
         value,

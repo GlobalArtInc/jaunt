@@ -9,8 +9,9 @@ use crate::display::{format_local, printable};
 mod records;
 
 pub use records::{
-    forgotten_text, render_audit, render_ca, render_preview, render_rejections, render_revocations,
-    render_revoked, render_session_detail, render_sessions,
+    forgotten_text, incomplete_reason, render_audit, render_ca, render_manifest, render_preview,
+    render_recordings, render_rejections, render_revocations, render_revoked,
+    render_session_detail, render_sessions,
 };
 
 const NONE_SHOWN: &str = "-";

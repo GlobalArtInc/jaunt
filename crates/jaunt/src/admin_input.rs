@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use crate::display::printable;
 use chrono::{DateTime, SecondsFormat, Timelike, Utc};
@@ -33,6 +34,10 @@ const MAX_SERIAL_DIGITS: usize = 19;
 const LAST_AUDIT_SECOND: i64 = 253_402_300_799;
 const LAST_AUDIT_NANOS: u32 = 999_000_000;
 pub const MAX_EXPORT_EVENTS: usize = 10_000;
+pub const MIN_PLAY_SPEED: f64 = 0.1;
+pub const MAX_PLAY_SPEED: f64 = 20.0;
+pub const MAX_IDLE_LIMIT_SECS: f64 = 3600.0;
+const MAX_NUMBER_TEXT_LEN: usize = 16;
 const TTL_USAGE: &str = "use a whole number followed by s, m, h or d, for example 30m or 2d";
 
 pub fn is_id(text: &str) -> bool {
@@ -430,6 +435,34 @@ pub fn parse_audit_time(text: &str) -> Result<AuditTime, String> {
     })
 }
 
+fn decimal(text: &str) -> Option<f64> {
+    let well_formed = !text.is_empty()
+        && text.len() <= MAX_NUMBER_TEXT_LEN
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
+        && text.bytes().filter(|byte| *byte == b'.').count() <= 1
+        && text.bytes().any(|byte| byte.is_ascii_digit());
+    text.parse::<f64>()
+        .ok()
+        .filter(|number| well_formed && number.is_finite())
+}
+
+pub fn parse_speed(text: &str) -> Result<f64, String> {
+    decimal(text)
+        .filter(|speed| (MIN_PLAY_SPEED..=MAX_PLAY_SPEED).contains(speed))
+        .ok_or_else(|| format!("the speed is a number from {MIN_PLAY_SPEED} to {MAX_PLAY_SPEED}"))
+}
+
+pub fn parse_idle_limit(text: &str) -> Result<Duration, String> {
+    decimal(text)
+        .filter(|secs| (0.0..=MAX_IDLE_LIMIT_SECS).contains(secs))
+        .and_then(|secs| Duration::try_from_secs_f64(secs).ok())
+        .ok_or_else(|| {
+            format!("the idle limit is a number of seconds from 0 to {MAX_IDLE_LIMIT_SECS}")
+        })
+}
+
 pub fn percent_encode(text: &str) -> String {
     let mut encoded = String::with_capacity(text.len());
     for byte in text.bytes() {
@@ -587,10 +620,39 @@ mod tests {
     use super::{
         Query, collect_labels, collect_services, is_cursor, is_id, is_join_secret,
         parse_audit_text, parse_audit_time, parse_audit_type, parse_code, parse_created_by,
-        parse_join_ttl, parse_join_uses, parse_label, parse_label_filter, parse_limit,
-        parse_node_name, parse_node_prefix, parse_resource_name, parse_revoke_reason, parse_serial,
-        parse_service, parse_session_filter, parse_terminate_reason, percent_encode,
+        parse_idle_limit, parse_join_ttl, parse_join_uses, parse_label, parse_label_filter,
+        parse_limit, parse_node_name, parse_node_prefix, parse_resource_name, parse_revoke_reason,
+        parse_serial, parse_service, parse_session_filter, parse_speed, parse_terminate_reason,
+        percent_encode,
     };
+
+    #[test]
+    fn playback_speed_and_idle_limit_stay_in_their_ranges() {
+        for (text, speed) in [
+            ("0.1", 0.1),
+            ("1", 1.0),
+            ("2.5", 2.5),
+            ("20", 20.0),
+            ("20.0", 20.0),
+        ] {
+            assert_eq!(parse_speed(text), Ok(speed), "{text}");
+        }
+        for bad in [
+            "0", "0.09", "20.01", "-1", "", ".", "1e1", "NaN", "inf", "1.2.3", " 1", "+2",
+        ] {
+            assert!(parse_speed(bad).is_err(), "{bad}");
+        }
+        for (text, millis) in [("0", 0), ("2", 2000), ("0.5", 500), ("3600", 3_600_000)] {
+            assert_eq!(
+                parse_idle_limit(text),
+                Ok(std::time::Duration::from_millis(millis)),
+                "{text}"
+            );
+        }
+        for bad in ["3600.1", "-0.5", "", "1e3", "infinity", "1s"] {
+            assert!(parse_idle_limit(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn ids_and_codes_have_a_fixed_shape() {

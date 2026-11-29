@@ -2,6 +2,7 @@ mod admin;
 mod admin_changes;
 mod admin_commands;
 mod admin_fixtures;
+mod admin_recordings;
 mod admin_records;
 mod admin_records_changes;
 mod admin_tokens;
