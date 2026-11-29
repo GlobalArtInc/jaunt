@@ -677,6 +677,7 @@ pub struct SeenRenewal {
 #[derive(Clone, Debug)]
 pub enum ApiStep {
     Json(u16, serde_json::Value),
+    Raw(u16, Vec<u8>),
     Oversized,
     RefuseStream,
     Held(Arc<tokio::sync::Notify>, Box<ApiStep>),
@@ -849,6 +850,7 @@ async fn serve_api(api: Arc<ApiInner>, connection: AgentApiConnection, stop: Can
                     Some(ApiStep::Json(status, value)) => {
                         (status, serde_json::to_vec(&value).unwrap())
                     }
+                    Some(ApiStep::Raw(status, body)) => (status, body),
                     Some(ApiStep::Oversized) => (200, vec![b' '; OVERSIZED_BODY]),
                     Some(ApiStep::RefuseStream) => {
                         respond.send_reset(h2::Reason::REFUSED_STREAM);

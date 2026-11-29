@@ -24,13 +24,13 @@ use crate::db::{DB_LIMITS, DbHandler};
 use crate::run::api::{ApiError, EventsAnswer};
 use crate::runtime::certs::{SERVICE_CERTIFICATE_BACKOFF, ServiceCertificates};
 use crate::runtime::control::ServiceControl;
-use crate::runtime::directory::ServiceDirectory;
+use crate::runtime::directory::{ApprovedService, ServiceDirectory};
 use crate::runtime::events::{EventSink, EventTransport, SINK_LIMITS, SinkLimits};
 use crate::runtime::handler::HandlerRegistry;
 use crate::runtime::limits::SERVICE_LIMITS;
 use crate::runtime::tests::support::{
     Opened, UserCa, UserCert, UserSpec, approved, client_config, dns_name, fixed, handshake,
-    user_uri,
+    served, user_uri,
 };
 use crate::runtime::x509::UserX509Trust;
 use crate::runtime::{RuntimeParts, ServiceRuntime};
@@ -220,9 +220,11 @@ pub struct DbHarness {
     pub handler: Arc<DbHandler>,
     pub events: EventSink,
     pub now: i64,
+    pub local: ServiceAnnouncement,
+    service: ApprovedService,
     stop: CancellationToken,
     _ca_dir: tempfile::TempDir,
-    _directory: watch::Sender<Arc<ServiceDirectory>>,
+    directory: watch::Sender<Arc<ServiceDirectory>>,
 }
 
 impl Drop for DbHarness {
@@ -299,13 +301,11 @@ impl DbHarness {
         });
         let user_x509 = Arc::new(UserX509Trust::default());
         user_x509.install(UserCa::roots(&[(&users, TrustRole::Active)]));
-        let handler = Arc::new(DbHandler::with_limits(&local, clock.clone(), DB_LIMITS));
+        let handler = Arc::new(DbHandler::with_limits(clock.clone(), DB_LIMITS));
         let mut handlers = HandlerRegistry::default();
         handlers.register(StreamKind::Db, handler.clone()).unwrap();
-        let (directory, directory_changes) = watch::channel(Arc::new(ServiceDirectory::new(
-            &local,
-            std::slice::from_ref(&service),
-        )));
+        let (directory, directory_changes) =
+            watch::channel(served(&local, std::slice::from_ref(&service)));
         let certificates = Arc::new(ServiceCertificates::new(
             control.clone(),
             clock.clone(),
@@ -335,10 +335,17 @@ impl DbHarness {
             handler,
             events,
             now,
+            local,
+            service,
             stop,
             _ca_dir: ca_dir,
-            _directory: directory,
+            directory,
         }
+    }
+
+    pub fn serve_as(&self, local: &ServiceAnnouncement) {
+        self.directory
+            .send_replace(served(local, std::slice::from_ref(&self.service)));
     }
 
     pub fn user(&self) -> UserCert {

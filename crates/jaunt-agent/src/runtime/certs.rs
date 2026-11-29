@@ -132,6 +132,10 @@ impl Slot {
     }
 }
 
+fn same_certificate_subject(held: &ApprovedService, asked: &ApprovedService) -> bool {
+    held.id == asked.id && held.kind == asked.kind && held.name == asked.name
+}
+
 pub struct ServiceCertificates {
     control: Arc<dyn ServiceControl>,
     clock: Arc<dyn Clock>,
@@ -169,7 +173,7 @@ impl ServiceCertificates {
     fn slot(&self, service: &ApprovedService) -> Arc<Slot> {
         let mut slots = self.slots();
         if let Some(slot) = slots.get(&service.id)
-            && slot.service == *service
+            && same_certificate_subject(&slot.service, service)
         {
             return Arc::clone(slot);
         }

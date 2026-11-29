@@ -13,8 +13,8 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use jaunt_host_users::{HostUsersSection, Name};
 use jaunt_proto::{
-    AGENT_CAPABILITIES_PATH, AGENT_SERVICES_PATH, AGENT_TRUST_V3_PATH, RenewRequest,
-    ServiceAnnouncement,
+    AGENT_CAPABILITIES_PATH, AGENT_SERVICES_PATH, AGENT_SERVICES_V2_PATH, AGENT_TRUST_V3_PATH,
+    RenewRequest, ServiceAnnouncement,
 };
 use jaunt_ssh::SshError;
 use jaunt_tunnel::{
@@ -220,7 +220,11 @@ fn service_reads(gate: &FakeGate) -> usize {
 
 fn paths_besides_announcements(gate: &FakeGate) -> Vec<String> {
     let mut paths = gate.paths();
-    paths.retain(|path| path != AGENT_CAPABILITIES_PATH && path != AGENT_SERVICES_PATH);
+    paths.retain(|path| {
+        path != AGENT_CAPABILITIES_PATH
+            && path != AGENT_SERVICES_PATH
+            && path != AGENT_SERVICES_V2_PATH
+    });
     paths
 }
 

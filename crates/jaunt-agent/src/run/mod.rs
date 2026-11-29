@@ -264,19 +264,16 @@ fn ssh_service(
     .with_account_keeper(Arc::new(AccountService::new(accounts)))
 }
 
-pub(crate) fn service_handlers(
-    local: &ServiceAnnouncement,
-    clock: Arc<dyn Clock>,
-) -> Result<HandlerRegistry, RunError> {
+pub(crate) fn service_handlers(clock: Arc<dyn Clock>) -> Result<HandlerRegistry, RunError> {
     let mut handlers = HandlerRegistry::default();
     handlers
         .register(
             StreamKind::Tcp,
-            Arc::new(TcpHandler::new(local, clock.clone(), TCP_LIMITS)),
+            Arc::new(TcpHandler::new(clock.clone(), TCP_LIMITS)),
         )
         .map_err(RunError::Handlers)?;
     handlers
-        .register(StreamKind::Db, Arc::new(DbHandler::new(local, clock)))
+        .register(StreamKind::Db, Arc::new(DbHandler::new(clock)))
         .map_err(RunError::Handlers)?;
     Ok(handlers)
 }
@@ -414,7 +411,7 @@ pub async fn run(
         random_sampler(),
         SINK_LIMITS,
     );
-    let mut handlers = service_handlers(&local_services, env.clock.clone())?;
+    let mut handlers = service_handlers(env.clock.clone())?;
     let kube_wiring = KubeWiring {
         clock: env.clock.clone(),
         children: api.clone(),
@@ -430,13 +427,13 @@ pub async fn run(
     let (directory, directory_changes) = watch::channel(Arc::new(ServiceDirectory::default()));
     let (served, served_changes) = watch::channel(None);
     tunnel_config.follow_served_kinds(served_changes);
-    let approvals = Approvals {
-        local: local_services,
-        handlers: handlers.clone(),
+    let mut approvals = Approvals::new(
+        local_services,
+        handlers.clone(),
         directory,
         served,
-        certificates: certificates.clone(),
-    };
+        certificates.clone(),
+    );
     let (approved, mut approved_changes) = watch::channel(Vec::new());
     approvals.publish(&approved_changes.borrow_and_update());
     let poller = ApprovalPoller {
@@ -588,7 +585,6 @@ fn kube_handler(settings: &RunSettings, wiring: KubeWiring) -> Option<Arc<dyn Se
     }
     let parts = KubeParts {
         upstream: &settings.kube_upstream,
-        services: &settings.services,
         clock: wiring.clock,
         limits: KUBE_LIMITS,
         children: wiring.children,

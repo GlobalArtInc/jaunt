@@ -1,10 +1,12 @@
+use std::sync::Arc;
+
 use http::{HeaderValue, Method, StatusCode};
 use http_body_util::BodyExt;
 use jaunt_proto::{AGENT_EVENT_CONTROL_FIELDS, KubernetesAudit};
 
 use super::support::{
-    Alpn, CLIENT_ADDR, CONFIGMAPS, H2, Kube, Options, PODS, TestBody, alice, body_text, h2,
-    h2_request, int, kube, text,
+    Alpn, CLIENT_ADDR, CONFIGMAPS, H2, Kube, Options, PODS, TestBody, USER_A, alice, body_text,
+    declared_cluster, h2, h2_request, int, kube, text,
 };
 use crate::kube::audit::{REQUEST, SESSION_END, SESSION_START};
 use crate::runtime::events::{SINK_LIMITS, SinkLimits};
@@ -204,6 +206,39 @@ async fn audit_all_writes_every_request_and_a_hostile_decision_still_starts_and_
     assert_eq!(text(last, "client_addr").as_deref(), Some(CLIENT_ADDR));
     kube_api.events_settled(SESSION_END, 2).await;
     assert_eq!(kube_api.api.seen().len(), 4);
+}
+
+#[tokio::test]
+async fn the_audit_mode_of_a_session_is_the_one_of_its_entry() {
+    let kube_api = Kube::new().await;
+    let mut all = kube_api
+        .open_declared(
+            USER_A,
+            alice(),
+            Alpn::H2,
+            Arc::new(declared_cluster(KubernetesAudit::All)),
+        )
+        .await;
+    let mut client = h2(all.take()).await;
+    assert_eq!(
+        send(&mut client, Method::GET, PODS, TestBody::empty()).await,
+        StatusCode::OK
+    );
+    all.cancel.cancel();
+    all.finished().await;
+    kube_api.events_settled(REQUEST, 1).await;
+    kube_api.events_settled(SESSION_END, 1).await;
+
+    let mut mutating = kube_api.open(alice(), Alpn::H2).await;
+    let mut client = h2(mutating.take()).await;
+    assert_eq!(
+        send(&mut client, Method::GET, PODS, TestBody::empty()).await,
+        StatusCode::OK
+    );
+    mutating.cancel.cancel();
+    mutating.finished().await;
+    kube_api.events_settled(SESSION_END, 2).await;
+    assert_eq!(kube_api.captured.named(REQUEST).len(), 1);
 }
 
 #[tokio::test]

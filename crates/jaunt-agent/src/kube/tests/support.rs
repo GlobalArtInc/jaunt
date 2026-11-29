@@ -815,6 +815,21 @@ impl Default for Options {
     }
 }
 
+pub fn declared_cluster(audit: KubernetesAudit) -> jaunt_proto::AnnouncedService {
+    jaunt_proto::AnnouncedService {
+        kind: jaunt_proto::ServiceKind::Kubernetes,
+        name: CLUSTER.to_owned(),
+        labels: Default::default(),
+        address: None,
+        kubernetes: Some(jaunt_proto::KubernetesSettings {
+            api: jaunt_proto::KubernetesApi::InCluster,
+            audit,
+        }),
+        postgres: None,
+        tcp: None,
+    }
+}
+
 pub struct Kube {
     pub handler: Arc<KubeHandler>,
     pub clock: Arc<ManualClock>,
@@ -824,6 +839,7 @@ pub struct Kube {
     pub children: Arc<FakeChildren>,
     pub recorded: Arc<FakeRecordings>,
     pub recordings: Recordings,
+    declared: Arc<jaunt_proto::AnnouncedService>,
     agent_pki: TestPki,
     client_buffer: usize,
     _stop: tokio_util::sync::DropGuard,
@@ -872,28 +888,13 @@ impl Kube {
         );
         let stop = CancellationToken::new();
         tokio::spawn(sink.clone().run(stop.clone()));
-        let services = jaunt_proto::ServiceAnnouncement {
-            ssh_enabled: false,
-            services: vec![jaunt_proto::AnnouncedService {
-                kind: jaunt_proto::ServiceKind::Kubernetes,
-                name: CLUSTER.to_owned(),
-                labels: Default::default(),
-                address: None,
-                kubernetes: Some(jaunt_proto::KubernetesSettings {
-                    api: jaunt_proto::KubernetesApi::InCluster,
-                    audit: options.mode,
-                }),
-                postgres: None,
-                tcp: None,
-            }],
-        };
+        let declared = Arc::new(declared_cluster(options.mode));
         let upstream = options.upstream.unwrap_or_else(|| api.upstream());
         let children = Arc::new(FakeChildren::default());
         let recorded = Arc::new(FakeRecordings::default());
         let recordings = recordings(recorded.clone(), clock.clone(), options.recording);
         let handler = KubeHandler::new(KubeParts {
             upstream: &upstream,
-            services: &services,
             clock: clock.clone(),
             limits: options.limits,
             children: children.clone(),
@@ -910,6 +911,7 @@ impl Kube {
             children,
             recorded,
             recordings,
+            declared,
             agent_pki: TestPki::new(),
             client_buffer: options.client_buffer,
             _stop: stop.drop_guard(),
@@ -921,6 +923,17 @@ impl Kube {
     }
 
     pub async fn open_as(&self, user_id: &str, access: ServiceAccess, alpn: Alpn) -> Session {
+        self.open_declared(user_id, access, alpn, self.declared.clone())
+            .await
+    }
+
+    pub async fn open_declared(
+        &self,
+        user_id: &str,
+        access: ServiceAccess,
+        alpn: Alpn,
+        declared: Arc<jaunt_proto::AnnouncedService>,
+    ) -> Session {
         let (client_io, agent_io) = tokio::io::duplex(self.client_buffer);
         let (chain, key) = self.agent_pki.server_leaf(DNS_NAME);
         let mut server =
@@ -968,6 +981,7 @@ impl Kube {
         let session = ServiceSession {
             session_id: SESSION.to_owned(),
             service: ServiceName::new(CLUSTER).unwrap(),
+            declared,
             dns_name: DNS_NAME.to_owned(),
             cancel: cancel.clone(),
             reason: reason.clone(),

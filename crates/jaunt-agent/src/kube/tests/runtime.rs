@@ -30,7 +30,7 @@ use crate::runtime::handler::HandlerRegistry;
 use crate::runtime::limits::SERVICE_LIMITS;
 use crate::runtime::tests::support::{
     AuthorizeStep, CLIENT, FakeServiceControl, UserCa, UserSpec, approved, client_config, dns_name,
-    fixed, handshake, local_services,
+    fixed, handshake, local_services, served,
 };
 use crate::runtime::x509::UserX509Trust;
 use crate::runtime::{RuntimeParts, ServiceRuntime};
@@ -108,7 +108,6 @@ impl Stand {
         let children = Arc::new(FakeChildren::default());
         let handler = KubeHandler::new(KubeParts {
             upstream: &api.upstream(),
-            services: &local,
             clock: handler_clock,
             limits,
             children: children.clone(),
@@ -124,8 +123,7 @@ impl Stand {
         handlers
             .register(StreamKind::Kube, Arc::new(handler))
             .unwrap();
-        let (directory_sender, directory) =
-            watch::channel(Arc::new(ServiceDirectory::new(&local, &services)));
+        let (directory_sender, directory) = watch::channel(served(&local, &services));
         let stop = CancellationToken::new();
         tokio::spawn(events.clone().run(stop.clone()));
         let runtime = Arc::new(ServiceRuntime::new(RuntimeParts {

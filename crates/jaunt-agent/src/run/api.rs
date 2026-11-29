@@ -11,10 +11,11 @@ use http::{HeaderMap, Method, Request, StatusCode};
 use jaunt_proto::{
     AGENT_CAPABILITIES_PATH, AGENT_EVENTS_INVALID_SESSION, AGENT_EVENTS_PATH,
     AGENT_SERVICE_AUTHORIZE_PATH, AGENT_SERVICE_CERTIFICATE_PATH, AGENT_SERVICE_END_PATH,
-    AGENT_SERVICES_PATH, AGENT_SESSION_ACCOUNT_PATH, AGENT_SESSION_CHILD_PATH, AGENT_TRUST_V3_PATH,
-    AccountReport, AgentCapabilities, AgentEventBatch, AgentEventsAccepted, AgentEventsRefusal,
-    AgentTrust, AgentTrustV2, AgentTrustV3, AuthorizeRequest, AuthorizeResponse, ChildSessionGrant,
-    ChildSessionRequest, ErrorBody, NodeServices, RecordingAck, RecordingChunk, RecordingComplete,
+    AGENT_SERVICES_PATH, AGENT_SERVICES_V2_PATH, AGENT_SESSION_ACCOUNT_PATH,
+    AGENT_SESSION_CHILD_PATH, AGENT_TRUST_V3_PATH, AccountReport, AgentCapabilities,
+    AgentEventBatch, AgentEventsAccepted, AgentEventsRefusal, AgentTrust, AgentTrustV2,
+    AgentTrustV3, AuthorizeRequest, AuthorizeResponse, ChildSessionGrant, ChildSessionRequest,
+    ErrorBody, NodeServices, NodeServicesV2, RecordingAck, RecordingChunk, RecordingComplete,
     RecordingReceipt, RenewRequest, RenewResponse, ServiceAnnouncement, ServiceAuthorizeRequest,
     ServiceAuthorizeResponse, ServiceCertificateRequest, ServiceCertificateResponse, ServiceEnd,
     SessionEnd, SessionEndOutcome, TrustedX509Root, recording_chunks_path, recording_complete_path,
@@ -41,6 +42,7 @@ const JSON: &str = "application/json";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_BODY_BYTES: usize = 64 * 1024;
+pub const MAX_SERVICES_V2_BODY_BYTES: usize = 256 * 1024;
 const MAX_ERROR_CODE_LEN: usize = 64;
 
 pub const API_KEEPALIVE: Keepalive = Keepalive {
@@ -257,6 +259,18 @@ impl AgentApi {
             .map(|dated| dated.value)
     }
 
+    pub async fn node_services_v2(&self) -> Result<NodeServicesV2, ApiError> {
+        self.call_within(
+            Method::GET,
+            AGENT_SERVICES_V2_PATH,
+            None,
+            Retry::Idempotent,
+            MAX_SERVICES_V2_BODY_BYTES,
+        )
+        .await
+        .map(|dated| dated.value)
+    }
+
     pub async fn authorize_service(
         &self,
         request: &ServiceAuthorizeRequest,
@@ -429,7 +443,21 @@ impl AgentApi {
         payload: Option<Bytes>,
         retry: Retry,
     ) -> Result<Dated<T>, ApiError> {
-        let answer = self.answer(method, path, payload, retry).await?;
+        self.call_within(method, path, payload, retry, MAX_BODY_BYTES)
+            .await
+    }
+
+    async fn call_within<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        payload: Option<Bytes>,
+        retry: Retry,
+        limit: usize,
+    ) -> Result<Dated<T>, ApiError> {
+        let answer = self
+            .answer_within(method, path, payload, retry, limit)
+            .await?;
         interpret(answer.status, &answer.body)
             .map(|value| Dated {
                 value,
@@ -445,6 +473,18 @@ impl AgentApi {
         payload: Option<Bytes>,
         retry: Retry,
     ) -> Result<Answer, ApiError> {
+        self.answer_within(method, path, payload, retry, MAX_BODY_BYTES)
+            .await
+    }
+
+    async fn answer_within(
+        &self,
+        method: Method,
+        path: &str,
+        payload: Option<Bytes>,
+        retry: Retry,
+        limit: usize,
+    ) -> Result<Answer, ApiError> {
         let uri = format!("https://{}{path}", self.authority);
         let mut retried = false;
         loop {
@@ -459,7 +499,7 @@ impl AgentApi {
             let request = builder.body(()).map_err(|_| ApiError::Request)?;
             let outcome = tokio::select! {
                 () = self.shutdown.cancelled() => return Err(ApiError::Shutdown),
-                outcome = timeout(CALL_TIMEOUT, exchange(sender, request, payload.clone())) => outcome,
+                outcome = timeout(CALL_TIMEOUT, exchange(sender, request, payload.clone(), limit)) => outcome,
             };
             let error = match outcome {
                 Ok(Ok(answer)) => return Ok(answer),
@@ -603,6 +643,7 @@ async fn exchange(
     sender: SendRequest<Bytes>,
     request: Request<()>,
     payload: Option<Bytes>,
+    limit: usize,
 ) -> Result<Answer, Exchange> {
     let mut sender = sender.ready().await.map_err(Exchange::NotSent)?;
     let (response, mut stream) = sender
@@ -625,7 +666,7 @@ async fn exchange(
         body.flow_control()
             .release_capacity(chunk.len())
             .map_err(failed)?;
-        if reply.len() + chunk.len() > MAX_BODY_BYTES {
+        if reply.len() + chunk.len() > limit {
             return Err(Exchange::Failed(ApiError::BodyTooLarge));
         }
         reply.extend_from_slice(&chunk);
@@ -724,19 +765,20 @@ mod tests {
     use http::StatusCode;
     use jaunt_proto::{
         AGENT_SERVICE_AUTHORIZE_PATH, AGENT_SERVICE_CERTIFICATE_PATH, AGENT_SERVICE_END_PATH,
-        AGENT_SERVICES_PATH, AGENT_SESSION_ACCOUNT_PATH, AGENT_TRUST_V3_PATH, AccountEvent,
-        AccountReference, AccountReport, AgentEventsAccepted, AgentTrust, AgentTrustV2,
-        AuthorizeRequest, AuthorizeResponse, RenewRequest, RenewResponse, ServiceAuthorizeRequest,
-        ServiceAuthorizeResponse, ServiceCertificateRequest, ServiceEnd, ServiceIdentity,
-        ServiceKind, ServiceOutcome, SessionEnd, SessionEndOutcome, SessionPermissions,
+        AGENT_SERVICES_PATH, AGENT_SERVICES_V2_PATH, AGENT_SESSION_ACCOUNT_PATH,
+        AGENT_TRUST_V3_PATH, AccountEvent, AccountReference, AccountReport, AgentEventsAccepted,
+        AgentTrust, AgentTrustV2, AuthorizeRequest, AuthorizeResponse, RenewRequest, RenewResponse,
+        ServiceAuthorizeRequest, ServiceAuthorizeResponse, ServiceCertificateRequest, ServiceEnd,
+        ServiceIdentity, ServiceKind, ServiceOutcome, SessionEnd, SessionEndOutcome,
+        SessionPermissions,
     };
     use jaunt_tunnel::{ALPN_AGENT_API, Keepalive};
     use serde_json::json;
     use tokio::net::TcpListener;
 
     use super::{
-        API_KEEPALIVE, AgentApi, ApiError, EventsAnswer, ServedTrust, events_answer, forget,
-        interpret, retry_after, with_retry_after,
+        API_KEEPALIVE, AgentApi, ApiError, EventsAnswer, MAX_SERVICES_V2_BODY_BYTES, ServedTrust,
+        events_answer, forget, interpret, retry_after, with_retry_after,
     };
     use crate::keys::HostKey;
     use crate::testkit::{
@@ -923,6 +965,98 @@ mod tests {
             seen.iter()
                 .all(|request| request.method == "GET" && request.body.is_empty())
         );
+        gate.stop().await;
+    }
+
+    #[tokio::test]
+    async fn the_approved_revisions_are_read_with_a_get_on_their_own_route_and_parsed_strictly() {
+        let (_pki, gate, api) = gate_with(&[]).await;
+        gate.script(
+            AGENT_SERVICES_V2_PATH,
+            vec![
+                ApiStep::Json(
+                    200,
+                    json!({"services": [{"id": "id-1", "kind": "tcp", "name": "grafana",
+                                         "address": "10.0.0.5:3000",
+                                         "settings": {"idle_timeout_secs": 60}}]}),
+                ),
+                ApiStep::Json(
+                    200,
+                    json!({"services": [{"id": "id-1", "kind": "tcp", "name": "grafana",
+                                         "address": "10.0.0.5:3000", "settings": {},
+                                         "labels": {}}]}),
+                ),
+                ApiStep::Json(404, json!({"error": "not_found"})),
+            ],
+        );
+        let read = api.node_services_v2().await.unwrap();
+        assert_eq!(read.services[0].address.as_deref(), Some("10.0.0.5:3000"));
+        assert_eq!(read.services[0].settings, json!({"idle_timeout_secs": 60}));
+        assert!(matches!(
+            api.node_services_v2().await,
+            Err(ApiError::BadResponse)
+        ));
+        assert!(matches!(
+            api.node_services_v2().await,
+            Err(ApiError::Status { status: 404, .. })
+        ));
+        let seen = gate.requests(AGENT_SERVICES_V2_PATH);
+        assert_eq!(seen.len(), 3);
+        assert!(
+            seen.iter()
+                .all(|request| request.method == "GET" && request.body.is_empty())
+        );
+        assert!(gate.requests(AGENT_SERVICES_PATH).is_empty());
+        gate.stop().await;
+    }
+
+    #[tokio::test]
+    async fn the_approved_revisions_may_fill_their_own_larger_limit() {
+        let (_pki, gate, api) = gate_with(&[]).await;
+        let host = format!(
+            "{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(61)
+        );
+        assert_eq!(host.len(), 253);
+        let services: Vec<serde_json::Value> = (0..jaunt_proto::MAX_SERVICES_PER_AGENT)
+            .map(|index| {
+                json!({
+                    "id": format!("{index:0>128}"),
+                    "kind": "postgres",
+                    "name": format!("s{index:0>62}"),
+                    "address": format!("{host}:65535"),
+                    "settings": {
+                        "tls": {
+                            "ca_file": format!("/{}", "a".repeat(1023)),
+                            "server_name": host,
+                        },
+                        "audit": {"queries": "digest", "max_query_bytes": 8192},
+                    },
+                })
+            })
+            .collect();
+        let mut body = serde_json::to_vec(&json!({ "services": services })).unwrap();
+        assert!(body.len() > 64 * 1024, "{}", body.len());
+        body.resize(200 * 1024, b' ');
+        gate.script(
+            AGENT_SERVICES_V2_PATH,
+            vec![
+                ApiStep::Raw(200, body),
+                ApiStep::Raw(200, vec![b' '; MAX_SERVICES_V2_BODY_BYTES + 1]),
+            ],
+        );
+        let read = api.node_services_v2().await.unwrap();
+        let approved =
+            crate::runtime::approvals::approved_of(crate::runtime::approvals::Listed::V2(read))
+                .unwrap();
+        assert_eq!(approved.len(), jaunt_proto::MAX_SERVICES_PER_AGENT);
+        assert!(matches!(
+            api.node_services_v2().await,
+            Err(ApiError::BodyTooLarge)
+        ));
         gate.stop().await;
     }
 

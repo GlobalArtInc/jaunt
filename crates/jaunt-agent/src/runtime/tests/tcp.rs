@@ -6,8 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use jaunt_proto::{
-    AGENT_EVENT_CONTROL_FIELDS, AgentEvent, AgentEventValue, AnnouncedService, ServiceAccess,
-    ServiceAnnouncement, ServiceEnd, ServiceKind, ServiceOutcome, TcpSettings,
+    AGENT_EVENT_CONTROL_FIELDS, AgentEvent, AgentEventValue, AnnouncedService,
+    MAX_SERVICES_PER_AGENT, ServiceAccess, ServiceAnnouncement, ServiceEnd, ServiceKind,
+    ServiceOutcome, TcpSettings,
 };
 use jaunt_tunnel::{BoxFuture, ServiceName, StreamKind};
 use rustix::net::sockopt;
@@ -18,7 +19,8 @@ use tokio_rustls::client::TlsStream;
 use tokio_util::sync::CancellationToken;
 
 use super::support::{
-    CLIENT, Harness, HarnessOptions, Opened, approved, dns_name, handshake, service_id, wait_until,
+    CLIENT, Harness, HarnessOptions, Opened, approved, dns_name, handshake, served, service_id,
+    wait_until,
 };
 use crate::clock::Clock;
 use crate::runtime::directory::ApprovedService;
@@ -107,13 +109,9 @@ fn scripted(
     services: Vec<ApprovedService>,
 ) -> Setup {
     let clock = ManualClock::new(SystemTime::now());
-    let tcp = Arc::new(TcpHandler::with_connect(
-        local,
-        clock.clone(),
-        limits,
-        script,
-    ));
+    let tcp = Arc::new(TcpHandler::with_connect(clock.clone(), limits, script));
     let harness = Harness::with(HarnessOptions {
+        local: Some(local.clone()),
         services,
         handled: Vec::new(),
         clock: Some(clock),
@@ -462,21 +460,8 @@ async fn a_silent_peer_after_the_first_close_gets_only_the_grace_and_every_slot_
 
 #[tokio::test]
 async fn a_session_without_bytes_for_the_idle_timeout_is_closed_and_traffic_restarts_the_wait() {
-    let defaults = TcpHandler::new(
-        &announcement(Some("127.0.0.1:1"), None),
-        ManualClock::new(SystemTime::now()),
-        TCP_LIMITS,
-    );
-    assert_eq!(
-        defaults.idle_timeout(SERVICE),
-        Some(Duration::from_secs(3600))
-    );
     let (address, _) = echo_server().await;
     let setup = setup(&announcement(Some(&address), Some(60)), TCP_LIMITS);
-    assert_eq!(
-        setup.tcp.idle_timeout(SERVICE),
-        Some(Duration::from_secs(60))
-    );
     let (mut client, opened) = setup.connect("s-idle").await;
     echo_once(&mut client, b"ping").await;
 
@@ -830,6 +815,10 @@ async fn each_service_reaches_only_its_own_address_and_an_unconfigured_name_reac
         services: vec![
             declared("grafana", &grafana, Some(60)),
             declared("loki", &loki, Some(120)),
+            AnnouncedService {
+                address: None,
+                ..declared("orphan", "127.0.0.1:1", None)
+            },
         ],
     };
     let script = Arc::new(Script::default());
@@ -876,10 +865,7 @@ async fn each_service_reaches_only_its_own_address_and_an_unconfigured_name_reac
         (2, 1)
     );
     let log = logs.text();
-    assert!(
-        log.contains("has no address in the agent configuration"),
-        "{log}"
-    );
+    assert!(log.contains("whose entry has no usable address"), "{log}");
     assert!(!log.contains(&grafana) && !log.contains(&loki), "{log}");
 }
 
@@ -978,6 +964,7 @@ fn ledger_session(harness: &Harness, session_id: &str) -> ServiceSession {
     ServiceSession {
         session_id: session_id.to_owned(),
         service: ServiceName::new(SERVICE).unwrap(),
+        declared: Arc::new(declared(SERVICE, "127.0.0.1:1", None)),
         dns_name: format!("{SERVICE}.tcp.example.test"),
         cancel: CancellationToken::new(),
         reason: SessionEnd::default(),
@@ -1108,11 +1095,7 @@ async fn the_end_reason_follows_the_decision_of_the_runtime_when_it_came_first()
 
 #[test]
 fn the_agent_registers_the_tcp_handler() {
-    let handlers = crate::run::service_handlers(
-        &announcement(Some("127.0.0.1:1"), None),
-        ManualClock::new(SystemTime::now()),
-    )
-    .unwrap();
+    let handlers = crate::run::service_handlers(ManualClock::new(SystemTime::now())).unwrap();
     assert!(handlers.get(TCP).is_some());
 }
 
@@ -1127,4 +1110,165 @@ async fn an_ipv6_address_is_dialed_as_configured() {
     let setup = setup(&announcement(Some(&address), None), TCP_LIMITS);
     let (mut client, _opened) = setup.connect("s-ipv6").await;
     echo_once(&mut client, b"over ipv6").await;
+}
+
+#[tokio::test]
+async fn a_session_takes_the_entry_of_its_accept_and_a_later_session_the_new_one() {
+    let (old, old_accepted) = echo_server().await;
+    let (new, new_accepted) = echo_server().await;
+    let script = Arc::new(Script::default());
+    let services = vec![approved(TCP, SERVICE)];
+    let setup = scripted(
+        &announcement(Some(&old), None),
+        TCP_LIMITS,
+        script.clone(),
+        services.clone(),
+    );
+    let gate = setup.harness.control.hold_certificates();
+    let mut before = setup.harness.open(TCP, SERVICE, "s-before");
+    let config = setup
+        .harness
+        .client_config(Some(&setup.harness.user()), &[]);
+    let io = before.take();
+    let sni = dns_name(TCP, SERVICE);
+    let connecting = tokio::spawn(async move { handshake(io, &sni, config).await });
+    wait_until("the first accept to ask for a certificate", || {
+        setup.harness.control.certificate_calls() == 1
+    })
+    .await;
+    setup
+        .harness
+        .directory
+        .send_replace(served(&announcement(Some(&new), None), &services));
+    gate.notify_one();
+    let mut first = soon("the first handshake", connecting)
+        .await
+        .unwrap()
+        .unwrap();
+    echo_once(&mut first, b"old").await;
+    let (mut second, _second) = setup.connect("s-after").await;
+    echo_once(&mut second, b"new").await;
+    echo_once(&mut first, b"still old").await;
+    assert_eq!(script.dialed(), [old, new]);
+    assert_eq!(
+        (
+            old_accepted.load(Ordering::SeqCst),
+            new_accepted.load(Ordering::SeqCst)
+        ),
+        (1, 1)
+    );
+}
+
+#[tokio::test]
+async fn the_session_cap_of_a_name_holds_across_a_change_of_its_entry() {
+    let (old, _) = echo_server().await;
+    let (new, new_accepted) = echo_server().await;
+    let limits = TcpLimits {
+        sessions_per_service: 1,
+        ..TCP_LIMITS
+    };
+    let services = vec![approved(TCP, SERVICE)];
+    let setup = scripted(
+        &announcement(Some(&old), None),
+        limits,
+        Arc::new(Script::default()),
+        services.clone(),
+    );
+    let (mut first, _first) = setup.connect("s-cap-old").await;
+    echo_once(&mut first, b"one").await;
+    setup
+        .harness
+        .directory
+        .send_replace(served(&announcement(Some(&new), Some(60)), &services));
+    let (mut refused, opened) = setup.connect("s-cap-new").await;
+    closed(&mut refused).await;
+    opened.finished().await;
+    assert_eq!(
+        setup.reason("s-cap-new"),
+        ("service_limit".to_owned(), ServiceOutcome::UpstreamError)
+    );
+    assert_eq!(new_accepted.load(Ordering::SeqCst), 0);
+    assert_eq!(setup.tcp.sessions_held(SERVICE), 1);
+}
+
+#[tokio::test]
+async fn the_dial_failure_budget_follows_the_name_across_a_change_of_its_entry() {
+    let (old, _) = echo_server().await;
+    let (new, new_accepted) = echo_server().await;
+    let script = Arc::new(Script::default());
+    script.push(&[Step::Fail; 5]);
+    let services = vec![approved(TCP, SERVICE)];
+    let setup = scripted(
+        &announcement(Some(&old), None),
+        TCP_LIMITS,
+        script.clone(),
+        services.clone(),
+    );
+    for attempt in 0..TCP_LIMITS.failures_before_pause {
+        assert_eq!(
+            setup.refused(&format!("s-budget-{attempt}")).await,
+            "upstream_error"
+        );
+    }
+    setup
+        .harness
+        .directory
+        .send_replace(served(&announcement(Some(&new), None), &services));
+    assert_eq!(setup.refused("s-budget-new").await, "upstream_unavailable");
+    assert_eq!(script.dialed(), vec![old.clone(); 5]);
+    setup.harness.clock.advance(TCP_LIMITS.failure_pause);
+    let (mut client, _opened) = setup.connect("s-budget-after").await;
+    echo_once(&mut client, b"new").await;
+    assert_eq!(script.dialed().last(), Some(&new));
+    assert_eq!(new_accepted.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn the_refusal_throttles_hold_one_per_name_for_at_most_the_service_cap_and_share_one_beyond() {
+    let tcp = TcpHandler::new(ManualClock::new(SystemTime::now()), TCP_LIMITS);
+    let names: Vec<String> = (0..=MAX_SERVICES_PER_AGENT)
+        .map(|index| format!("s{index}"))
+        .collect();
+    for pair in names[..MAX_SERVICES_PER_AGENT].windows(2) {
+        assert!(!tcp.share_throttles(&pair[0], &pair[1]), "{pair:?}");
+    }
+    assert!(tcp.share_throttles("s0", "s0"));
+    let overflow = &names[MAX_SERVICES_PER_AGENT];
+    assert!(!tcp.share_throttles(&names[MAX_SERVICES_PER_AGENT - 1], overflow));
+    assert!(tcp.share_throttles(overflow, "s-another"));
+}
+
+#[tokio::test]
+async fn refusals_of_one_name_are_logged_once_per_window_across_a_change_of_its_entry() {
+    const REFUSED: &str = "a TCP session was refused before the agent connected to the service";
+    let logs = LogCapture::default();
+    let _guard = logs.install();
+    let (old, _) = echo_server().await;
+    let (new, _) = echo_server().await;
+    let limits = TcpLimits {
+        sessions_per_service: 1,
+        ..TCP_LIMITS
+    };
+    let services = vec![approved(TCP, SERVICE)];
+    let setup = scripted(
+        &announcement(Some(&old), None),
+        limits,
+        Arc::new(Script::default()),
+        services.clone(),
+    );
+    let (mut held, _held) = setup.connect("s-held").await;
+    echo_once(&mut held, b"held").await;
+    assert_eq!(setup.refused("s-refused-1").await, "service_limit");
+    setup
+        .harness
+        .directory
+        .send_replace(served(&announcement(Some(&new), None), &services));
+    assert_eq!(setup.refused("s-refused-2").await, "service_limit");
+    setup.harness.clock.advance(limits.refusal_log_every);
+    assert_eq!(setup.refused("s-refused-3").await, "service_limit");
+    let text = logs.text();
+    let lines: Vec<&str> = text.lines().filter(|line| line.contains(REFUSED)).collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    assert!(lines[0].contains("\"suppressed\":0"), "{}", lines[0]);
+    assert!(lines[1].contains("\"suppressed\":1"), "{}", lines[1]);
 }

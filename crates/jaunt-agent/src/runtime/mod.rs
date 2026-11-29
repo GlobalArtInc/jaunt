@@ -326,7 +326,7 @@ impl ServiceRuntime {
             access,
             max_duration,
             target: matches!(kind, StreamKind::Tcp)
-                .then(|| entry.address.clone())
+                .then(|| entry.declared.address.clone())
                 .flatten(),
         };
         let reason = EndReason::default();
@@ -334,6 +334,7 @@ impl ServiceRuntime {
         let session = ServiceSession {
             session_id: session_id.clone(),
             service: name.clone(),
+            declared: Arc::clone(&entry.declared),
             dns_name,
             cancel: stop.clone(),
             reason: reason.clone(),

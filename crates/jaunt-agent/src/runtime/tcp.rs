@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use jaunt_limits::{ConcurrencyLimiter, LogThrottle};
 use jaunt_proto::{
-    AgentEventValue, MAX_SERVICES_PER_AGENT, ServiceAnnouncement, ServiceKind, ServiceOutcome,
+    AgentEventValue, AnnouncedService, MAX_SERVICES_PER_AGENT, ServiceKind, ServiceOutcome,
     ServiceSettings,
 };
 use jaunt_tunnel::BoxFuture;
@@ -122,7 +122,7 @@ impl DialFailure {
 struct Upstream {
     address: String,
     idle_timeout: Duration,
-    throttles: Throttles,
+    throttles: Arc<Throttles>,
 }
 
 #[derive(Debug, Default)]
@@ -160,12 +160,13 @@ impl Connect for SystemConnect {
 }
 
 struct Inner {
-    upstreams: HashMap<String, Upstream>,
     clock: Arc<dyn Clock>,
     limits: TcpLimits,
     connect: Arc<dyn Connect>,
     sessions: ConcurrencyLimiter<String>,
     health: Mutex<HashMap<String, DialHealth>>,
+    throttles: Mutex<HashMap<String, Arc<Throttles>>>,
+    overflow: Arc<Throttles>,
     unconfigured: LogThrottle,
 }
 
@@ -173,30 +174,15 @@ pub struct TcpHandler {
     inner: Arc<Inner>,
 }
 
-fn configured_upstreams(
-    local: &ServiceAnnouncement,
-    limits: &TcpLimits,
-) -> HashMap<String, Upstream> {
-    let mut upstreams = HashMap::new();
-    for declared in &local.services {
-        if declared.kind != ServiceKind::Tcp {
-            continue;
-        }
-        let Ok(ServiceSettings::Tcp(settings)) = declared.settings() else {
-            continue;
-        };
-        let Some(address) = declared.address.clone() else {
-            continue;
-        };
-        upstreams
-            .entry(declared.name.clone())
-            .or_insert_with(|| Upstream {
-                address,
-                idle_timeout: Duration::from_secs(settings.idle_timeout_secs),
-                throttles: Throttles::new(limits.refusal_log_every),
-            });
+fn declared_upstream(declared: &AnnouncedService, service: &str) -> Option<(String, Duration)> {
+    if declared.kind != ServiceKind::Tcp || declared.name != service {
+        return None;
     }
-    upstreams
+    let Ok(ServiceSettings::Tcp(settings)) = declared.settings() else {
+        return None;
+    };
+    let address = declared.address.clone()?;
+    Some((address, Duration::from_secs(settings.idle_timeout_secs)))
 }
 
 fn later(time: SystemTime, by: Duration) -> SystemTime {
@@ -218,19 +204,17 @@ pub fn bounded(text: &str, limit: usize) -> String {
 }
 
 impl TcpHandler {
-    pub fn new(local: &ServiceAnnouncement, clock: Arc<dyn Clock>, limits: TcpLimits) -> Self {
-        Self::with_connect(local, clock, limits, Arc::new(SystemConnect))
+    pub fn new(clock: Arc<dyn Clock>, limits: TcpLimits) -> Self {
+        Self::with_connect(clock, limits, Arc::new(SystemConnect))
     }
 
     pub fn with_connect(
-        local: &ServiceAnnouncement,
         clock: Arc<dyn Clock>,
         limits: TcpLimits,
         connect: Arc<dyn Connect>,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
-                upstreams: configured_upstreams(local, &limits),
                 clock,
                 limits,
                 connect,
@@ -239,6 +223,8 @@ impl TcpHandler {
                     MAX_SERVICES_PER_AGENT,
                 ),
                 health: Mutex::new(HashMap::new()),
+                throttles: Mutex::new(HashMap::new()),
+                overflow: Arc::new(Throttles::new(limits.refusal_log_every)),
                 unconfigured: LogThrottle::new(limits.refusal_log_every),
             }),
         }
@@ -250,11 +236,8 @@ impl TcpHandler {
     }
 
     #[cfg(test)]
-    pub fn idle_timeout(&self, service: &str) -> Option<Duration> {
-        self.inner
-            .upstreams
-            .get(service)
-            .map(|upstream| upstream.idle_timeout)
+    pub fn share_throttles(&self, first: &str, second: &str) -> bool {
+        Arc::ptr_eq(&self.inner.throttles(first), &self.inner.throttles(second))
     }
 }
 
@@ -283,25 +266,30 @@ impl Inner {
         } = connection;
         let service = session.service.as_str();
         let mut ledger = Ledger::open(Arc::clone(&self.clock), &session, &client_addr);
-        let Some(upstream) = self.upstreams.get(service) else {
+        let Some((address, idle_timeout)) = declared_upstream(&session.declared, service) else {
             if let Some(suppressed) = self.unconfigured.admit(since_epoch(self.clock.now())) {
                 tracing::error!(
                     target: "jaunt::agent",
                     session_id = session.session_id.as_str(),
                     service,
                     suppressed,
-                    "a TCP session names a service that has no address in the agent configuration; the session is closed"
+                    "a TCP session names a service whose entry has no usable address; the session is closed"
                 );
             }
             ledger.finish(EndReason::UpstreamError);
             return Err(HandlerError);
         };
+        let upstream = Upstream {
+            address,
+            idle_timeout,
+            throttles: self.throttles(service),
+        };
         let Ok(_slot) = self.sessions.try_acquire(service.to_owned()) else {
-            self.refused(&session, upstream, EndReason::ServiceLimit);
+            self.refused(&session, &upstream, EndReason::ServiceLimit);
             return Ok(ledger.finish(EndReason::ServiceLimit));
         };
         if self.paused(service) {
-            self.refused(&session, upstream, EndReason::UpstreamUnavailable);
+            self.refused(&session, &upstream, EndReason::UpstreamUnavailable);
             return Ok(ledger.finish(EndReason::UpstreamUnavailable));
         }
         let dialed = tokio::select! {
@@ -320,7 +308,7 @@ impl Inner {
             }
             Err(failure) => {
                 let failures = self.dial_failed(service);
-                self.dial_logged(&session, upstream, failure, failures);
+                self.dial_logged(&session, &upstream, failure, failures);
                 return Ok(ledger.finish(EndReason::UpstreamError));
             }
         };
@@ -341,6 +329,22 @@ impl Inner {
 
     fn health(&self) -> std::sync::MutexGuard<'_, HashMap<String, DialHealth>> {
         self.health.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn throttles(&self, service: &str) -> Arc<Throttles> {
+        let mut throttles = self
+            .throttles
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(found) = throttles.get(service) {
+            return Arc::clone(found);
+        }
+        if throttles.len() >= MAX_SERVICES_PER_AGENT {
+            return Arc::clone(&self.overflow);
+        }
+        let made = Arc::new(Throttles::new(self.limits.refusal_log_every));
+        throttles.insert(service.to_owned(), Arc::clone(&made));
+        made
     }
 
     fn paused(&self, service: &str) -> bool {

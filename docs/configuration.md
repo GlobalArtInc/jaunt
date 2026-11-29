@@ -204,6 +204,13 @@ The file is optional: without it every value has its default. `jaunt-agent insta
 | `services[].postgres.audit.max_query_bytes` | integer | 4096 | 1 to 8192: the longest query text written to `db.query` |
 | `services[].tcp.idle_timeout_secs` | integer | 3600 | 1 to 86400 |
 
+The agent serves a service only with an address and settings that an administrator approved. It reads the approved revision of each service from `GET /v2/agent/services` and compares it with the configuration, field by field with the defaults filled in (labels do not count: a change of labels alone keeps the service running while it waits). When they differ:
+
+- if the agent has been serving the service with the approved address and settings since before the change, it keeps serving it with those until the change is approved, and then switches to the configuration at its next read of the approved list (within about a minute). The agent reads its configuration only when it starts, so today every change of the configuration comes with a restart and the next case applies; this one matters once the agent can read its configuration again without a restart;
+- otherwise, and always after a restart, the service is not served until an administrator approves the change or the configuration is set back to the approved one. The agent logs `event=agent.service.unapproved_settings` once each time a service enters this state, with `differs` naming the fields that differ (`address`, `api`, `audit`, `tls.ca_file`, `tls.server_name`, `audit.queries`, `audit.max_query_bytes`, `idle_timeout_secs`, or `settings` when the approved settings cannot be read); the approved and the configured address are logged only at the `debug` level.
+
+A session keeps the address and settings it was accepted with until it ends; a change never cuts it. With a control plane that answers `GET /v2/agent/services` with 404 or 405, the agent reads `GET /v1/agent/services` instead, logs a warning once, and serves each approved service as its configuration declares it: in that mode the agent enforces nothing itself, and only a control plane that leaves out of `GET /v1/agent/services` the services whose announced address or settings differ from the approved ones holds such changes back. The agent asks for `GET /v2/agent/services` again at each connection and at every tenth periodic read, and enforces the approved settings again as soon as it gets an answer.
+
 Command-line flags:
 
 | Command | Flags |

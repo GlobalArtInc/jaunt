@@ -13,7 +13,6 @@ mod token;
 mod upgrade;
 mod upstream;
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -119,7 +118,6 @@ impl KubeLimits {
 
 pub struct KubeParts<'a> {
     pub upstream: &'a KubernetesUpstream,
-    pub services: &'a ServiceAnnouncement,
     pub clock: Arc<dyn Clock>,
     pub limits: KubeLimits,
     pub children: Arc<dyn ChildSessions>,
@@ -134,23 +132,10 @@ pub struct KubeHandler {
 impl KubeHandler {
     pub fn new(parts: KubeParts<'_>) -> Result<Self, UpstreamError> {
         let upstream = Upstream::new(parts.upstream, Arc::clone(&parts.clock), parts.limits)?;
-        let audits = parts
-            .services
-            .services
-            .iter()
-            .filter(|service| service.kind == ServiceKind::Kubernetes)
-            .map(|service| {
-                (
-                    service.name.clone(),
-                    service.kubernetes.unwrap_or_default().audit,
-                )
-            })
-            .collect::<HashMap<_, _>>();
         Ok(Self {
             shared: Arc::new(Shared {
                 upstream,
                 clock: parts.clock,
-                audits,
                 users: lease::UserSlots::new(parts.limits.slots_per_user),
                 limits: parts.limits,
                 children: parts.children,

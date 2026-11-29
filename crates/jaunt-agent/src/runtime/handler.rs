@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use jaunt_proto::{DbAccessRequest, ServiceAccess, ServiceOutcome};
+use jaunt_proto::{AnnouncedService, DbAccessRequest, ServiceAccess, ServiceOutcome};
 use jaunt_tunnel::{BoxFuture, ServiceName, StreamKind};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_rustls::server::TlsStream;
@@ -133,6 +133,7 @@ impl EndReason {
 pub struct ServiceSession {
     pub session_id: String,
     pub service: ServiceName,
+    pub declared: Arc<AnnouncedService>,
     pub dns_name: String,
     pub cancel: CancellationToken,
     pub reason: EndReason,

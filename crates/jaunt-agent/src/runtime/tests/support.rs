@@ -78,6 +78,7 @@ pub fn approved(kind: StreamKind, name: &str) -> ApprovedService {
         id: service_id(name),
         kind,
         name: ServiceName::new(name).unwrap(),
+        revision: None,
     }
 }
 
@@ -659,10 +660,15 @@ pub struct Harness {
     pub handler: Arc<TestHandler>,
     pub events: EventSink,
     pub now: i64,
-    _directory: watch::Sender<Arc<ServiceDirectory>>,
+    pub directory: watch::Sender<Arc<ServiceDirectory>>,
+}
+
+pub fn served(local: &ServiceAnnouncement, services: &[ApprovedService]) -> Arc<ServiceDirectory> {
+    Arc::new(ServiceDirectory::decide(local, services, &ServiceDirectory::default()).directory)
 }
 
 pub struct HarnessOptions {
+    pub local: Option<ServiceAnnouncement>,
     pub services: Vec<ApprovedService>,
     pub handled: Vec<StreamKind>,
     pub behaviour: Behaviour,
@@ -675,6 +681,7 @@ pub struct HarnessOptions {
 impl Default for HarnessOptions {
     fn default() -> Self {
         Self {
+            local: None,
             services: vec![
                 approved(StreamKind::Tcp, "grafana"),
                 approved(StreamKind::Kube, "prod-eu"),
@@ -719,9 +726,10 @@ impl Harness {
         if let Some(tcp) = options.tcp {
             handlers.register(StreamKind::Tcp, tcp).unwrap();
         }
-        let local = local_services(&options.services);
-        let (directory, directory_changes) =
-            watch::channel(Arc::new(ServiceDirectory::new(&local, &options.services)));
+        let local = options
+            .local
+            .unwrap_or_else(|| local_services(&options.services));
+        let (directory, directory_changes) = watch::channel(served(&local, &options.services));
         let certificates = Arc::new(ServiceCertificates::new(
             control.clone(),
             clock.clone(),
@@ -749,7 +757,7 @@ impl Harness {
             handler,
             events,
             now,
-            _directory: directory,
+            directory,
         }
     }
 

@@ -127,13 +127,13 @@ async fn agent_with(
     config.follow_served_kinds(served_changes.clone());
     let mut local = local_services(services);
     local.ssh_enabled = ssh_enabled;
-    let approvals = Approvals {
-        local: Arc::new(local),
-        handlers: handlers.clone(),
+    let mut approvals = Approvals::new(
+        Arc::new(local),
+        handlers.clone(),
         directory,
         served,
-        certificates: certificates.clone(),
-    };
+        certificates.clone(),
+    );
     approvals.publish(&[]);
     let stop = CancellationToken::new();
     let (approved, approved_changes) = watch::channel(Vec::new());

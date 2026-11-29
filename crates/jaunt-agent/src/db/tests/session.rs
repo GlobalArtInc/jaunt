@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use jaunt_proto::ServiceOutcome;
+use jaunt_proto::{AgentEventValue, ServiceOutcome};
 
 use super::fake_pg::{Mode, SERVER_NAME};
 use super::harness::{
@@ -226,6 +226,54 @@ async fn a_database_certificate_for_another_name_is_a_fatal_08006() {
 #[tokio::test]
 async fn a_service_without_a_ca_file_is_never_connected() {
     unavailable(Fault::NoCaFile).await;
+}
+
+#[tokio::test]
+async fn a_session_reaches_the_address_and_tls_name_of_its_entry() {
+    let harness = DbHarness::new().await;
+    let declared = |address: &str, server_name: &str| {
+        let mut local = harness.local.clone();
+        let service = &mut local.services[0];
+        service.address = Some(address.to_owned());
+        service.postgres.as_mut().unwrap().tls.server_name = Some(server_name.to_owned());
+        local
+    };
+    let refused = |session: &'static str| {
+        let harness = &harness;
+        async move {
+            let (opened, mut client) = harness.connect(session).await;
+            client.send(&startup(&default_startup())).await;
+            let answer = client.rest().await;
+            assert_eq!(
+                fatal(&answer),
+                Some((UNAVAILABLE.0.to_owned(), UNAVAILABLE.1.to_owned())),
+                "{session}"
+            );
+            opened.finished().await;
+            harness.named(session, "db.session.start")
+        }
+    };
+    let down = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
+    harness.serve_as(&declared(&down, SERVER_NAME));
+    let started = refused("s-entry-down").await;
+    assert_eq!(
+        started[0].get("server"),
+        Some(&AgentEventValue::Text(down.clone()))
+    );
+    assert_eq!(harness.pg.seen().connections, 0);
+
+    harness.serve_as(&declared(&harness.pg.address, "other.test"));
+    refused("s-entry-name").await;
+    assert_eq!(harness.pg.seen().connections, 1);
+    assert!(harness.pg.seen().startups.is_empty());
+
+    harness.serve_as(&declared(&harness.pg.address, SERVER_NAME));
+    let (_opened, _client, _) = harness.login("s-entry-back").await;
+    assert_eq!(harness.pg.seen().startups.len(), 1);
 }
 
 #[tokio::test]

@@ -7,7 +7,6 @@ mod tests;
 mod upstream;
 mod wire;
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,8 +16,8 @@ use jaunt_pgwire::{
     StartupRefusal,
 };
 use jaunt_proto::{
-    DbAccessRequest, MAX_SERVICES_PER_AGENT, PostgresAudit, PostgresTls, ServiceAccess,
-    ServiceAnnouncement, ServiceKind, ServiceOutcome,
+    AnnouncedService, DbAccessRequest, MAX_SERVICES_PER_AGENT, PostgresAudit, PostgresTls,
+    ServiceAccess, ServiceKind, ServiceOutcome,
 };
 use jaunt_tunnel::BoxFuture;
 use rustls::crypto::CryptoProvider;
@@ -77,7 +76,6 @@ struct Target {
 }
 
 struct Inner {
-    targets: HashMap<String, Target>,
     cancels: Arc<CancelMap>,
     clock: Arc<dyn Clock>,
     provider: Arc<CryptoProvider>,
@@ -94,6 +92,18 @@ struct Startup {
     decoder: FrontendDecoder,
     key: TlsKey,
     application_name: Option<String>,
+}
+
+fn declared_target(declared: &AnnouncedService, service: &str) -> Option<Target> {
+    if declared.kind != ServiceKind::Postgres || declared.name != service {
+        return None;
+    }
+    let settings = declared.postgres.clone()?;
+    Some(Target {
+        address: declared.address.clone()?,
+        tls: settings.tls,
+        audit: settings.audit,
+    })
 }
 
 fn refusal_kind(refusal: &StartupRefusal) -> &'static str {
@@ -123,35 +133,13 @@ async fn write_fatal(stream: &mut ServiceStream, code: &str, message: &str) {
 }
 
 impl DbHandler {
-    pub fn new(services: &ServiceAnnouncement, clock: Arc<dyn Clock>) -> Self {
-        Self::with_limits(services, clock, DB_LIMITS)
+    pub fn new(clock: Arc<dyn Clock>) -> Self {
+        Self::with_limits(clock, DB_LIMITS)
     }
 
-    pub fn with_limits(
-        services: &ServiceAnnouncement,
-        clock: Arc<dyn Clock>,
-        limits: DbLimits,
-    ) -> Self {
-        let targets = services
-            .services
-            .iter()
-            .filter(|service| service.kind == ServiceKind::Postgres)
-            .filter_map(|service| {
-                let address = service.address.clone()?;
-                let settings = service.postgres.clone()?;
-                Some((
-                    service.name.clone(),
-                    Target {
-                        address,
-                        tls: settings.tls,
-                        audit: settings.audit,
-                    },
-                ))
-            })
-            .collect();
+    pub fn with_limits(clock: Arc<dyn Clock>, limits: DbLimits) -> Self {
         Self {
             inner: Arc::new(Inner {
-                targets,
                 cancels: Arc::new(CancelMap::new(limits.cancel_entries, Arc::clone(&clock))),
                 clock,
                 provider: Arc::new(rustls::crypto::ring::default_provider()),
@@ -371,7 +359,7 @@ impl Inner {
         };
         let user_id = connection.user.user_id;
         let mut client = connection.stream;
-        let Some(target) = self.targets.get(session.service.as_str()) else {
+        let Some(target) = declared_target(&session.declared, session.service.as_str()) else {
             tracing::warn!(
                 target: "jaunt::agent",
                 session_id,

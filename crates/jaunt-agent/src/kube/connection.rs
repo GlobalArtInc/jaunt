@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::{Future, pending};
 use std::net::IpAddr;
@@ -13,7 +12,7 @@ use hyper::server::conn::{http1, http2};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use jaunt_kube::{ApiRequest, classify};
-use jaunt_proto::{KubernetesAudit, ServiceAccess, ServiceOutcome};
+use jaunt_proto::{KubernetesAudit, ServiceAccess, ServiceKind, ServiceOutcome};
 use tokio_util::sync::CancellationToken;
 
 use super::KubeLimits;
@@ -41,7 +40,6 @@ const ALPN_H2: &[u8] = b"h2";
 pub(crate) struct Shared {
     pub(crate) upstream: Upstream,
     pub(crate) clock: Arc<dyn Clock>,
-    pub(crate) audits: HashMap<String, KubernetesAudit>,
     pub(crate) users: UserSlots,
     pub(crate) limits: KubeLimits,
     pub(crate) children: Arc<dyn ChildSessions>,
@@ -89,6 +87,14 @@ impl Drop for SessionGuard {
     }
 }
 
+fn session_audit(session: &ServiceSession) -> KubernetesAudit {
+    let declared = &session.declared;
+    if declared.kind != ServiceKind::Kubernetes || declared.name != session.service.as_str() {
+        return KubernetesAudit::default();
+    }
+    declared.kubernetes.unwrap_or_default().audit
+}
+
 pub(crate) async fn serve(
     shared: Arc<Shared>,
     connection: ServiceConnection,
@@ -105,11 +111,7 @@ pub(crate) async fn serve(
         return Err(HandlerError);
     };
     let clock = Arc::clone(&shared.clock);
-    let mode = shared
-        .audits
-        .get(session.service.as_str())
-        .copied()
-        .unwrap_or_default();
+    let mode = session_audit(&session);
     let decision = Decision::from_access(access, &session.session_id);
     if let Err(error) = &decision {
         tracing::error!(
