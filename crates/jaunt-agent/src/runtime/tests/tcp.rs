@@ -14,17 +14,19 @@ use jaunt_tunnel::{BoxFuture, ServiceName, StreamKind};
 use rustix::net::sockopt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_rustls::client::TlsStream;
 use tokio_util::sync::CancellationToken;
 
 use super::support::{
-    CLIENT, Harness, HarnessOptions, Opened, approved, dns_name, handshake, served, service_id,
-    wait_until,
+    CLIENT, Harness, HarnessOptions, Opened, approved, dns_name, fixed, handshake, hello_then_read,
+    served, service_id, wait_until,
 };
 use crate::clock::Clock;
-use crate::runtime::directory::ApprovedService;
-use crate::runtime::handler::{EndReason as SessionEnd, ServiceSession};
+use crate::runtime::certs::{SERVICE_CERTIFICATE_BACKOFF, ServiceCertificates};
+use crate::runtime::directory::{Approvals, ApprovedService};
+use crate::runtime::handler::{EndReason as SessionEnd, HandlerRegistry, ServiceSession};
 use crate::runtime::tcp::{
     CLIENT_ADDR_BYTES, Connect, DialFailure, EndReason, Ledger, TCP_LIMITS, TcpHandler, TcpLimits,
     bounded, dial,
@@ -109,13 +111,20 @@ fn scripted(
     services: Vec<ApprovedService>,
 ) -> Setup {
     let clock = ManualClock::new(SystemTime::now());
-    let tcp = Arc::new(TcpHandler::with_connect(clock.clone(), limits, script));
+    let directory = watch::Sender::new(served(local, &services));
+    let tcp = Arc::new(TcpHandler::with_connect(
+        clock.clone(),
+        limits,
+        script,
+        directory.subscribe(),
+    ));
     let harness = Harness::with(HarnessOptions {
         local: Some(local.clone()),
         services,
         handled: Vec::new(),
         clock: Some(clock),
         tcp: Some(tcp.clone()),
+        directory: Some(directory),
         ..HarnessOptions::default()
     });
     Setup { harness, tcp }
@@ -1095,7 +1104,10 @@ async fn the_end_reason_follows_the_decision_of_the_runtime_when_it_came_first()
 
 #[test]
 fn the_agent_registers_the_tcp_handler() {
-    let handlers = crate::run::service_handlers(ManualClock::new(SystemTime::now())).unwrap();
+    let (_directory, directory_changes) = watch::channel(Arc::default());
+    let handlers =
+        crate::run::service_handlers(ManualClock::new(SystemTime::now()), directory_changes)
+            .unwrap();
     assert!(handlers.get(TCP).is_some());
 }
 
@@ -1192,7 +1204,8 @@ async fn the_session_cap_of_a_name_holds_across_a_change_of_its_entry() {
 }
 
 #[tokio::test]
-async fn the_dial_failure_budget_follows_the_name_across_a_change_of_its_entry() {
+async fn the_dial_failure_budget_belongs_to_an_address_and_a_new_address_of_the_name_starts_clean()
+{
     let (old, _) = echo_server().await;
     let (new, new_accepted) = echo_server().await;
     let script = Arc::new(Script::default());
@@ -1210,22 +1223,166 @@ async fn the_dial_failure_budget_follows_the_name_across_a_change_of_its_entry()
             "upstream_error"
         );
     }
+    assert_eq!(
+        setup.refused("s-budget-paused").await,
+        "upstream_unavailable"
+    );
     setup
         .harness
         .directory
         .send_replace(served(&announcement(Some(&new), None), &services));
-    assert_eq!(setup.refused("s-budget-new").await, "upstream_unavailable");
-    assert_eq!(script.dialed(), vec![old.clone(); 5]);
-    setup.harness.clock.advance(TCP_LIMITS.failure_pause);
-    let (mut client, _opened) = setup.connect("s-budget-after").await;
+    let (mut client, _opened) = setup.connect("s-budget-new").await;
     echo_once(&mut client, b"new").await;
-    assert_eq!(script.dialed().last(), Some(&new));
+    let mut expected = vec![old.clone(); 5];
+    expected.push(new.clone());
+    assert_eq!(script.dialed(), expected);
     assert_eq!(new_accepted.load(Ordering::SeqCst), 1);
 }
 
 #[test]
+fn the_dial_failure_budget_tracks_at_most_the_service_cap_of_addresses_and_shares_one_beyond() {
+    let address = "10.0.0.5:3000";
+    let names: Vec<ServiceName> = (0..MAX_SERVICES_PER_AGENT)
+        .map(|index| ServiceName::new(format!("s{index}")).unwrap())
+        .collect();
+    let local = ServiceAnnouncement {
+        ssh_enabled: false,
+        services: names
+            .iter()
+            .map(|name| declared(name.as_str(), address, None))
+            .collect(),
+    };
+    let services: Vec<ApprovedService> = names
+        .iter()
+        .map(|name| approved(TCP, name.as_str()))
+        .collect();
+    let (_directory, directory_changes) = watch::channel(served(&local, &services));
+    let tcp = TcpHandler::new(
+        ManualClock::new(SystemTime::now()),
+        TCP_LIMITS,
+        directory_changes,
+    );
+    for name in &names {
+        assert_eq!(tcp.fail_dial(name, address), 1);
+    }
+    assert_eq!(tcp.upstreams_tracked(), MAX_SERVICES_PER_AGENT);
+    let late = ServiceName::new("late").unwrap();
+    for failures in 1..=TCP_LIMITS.failures_before_pause {
+        assert_eq!(tcp.fail_dial(&late, address), failures);
+    }
+    assert_eq!(tcp.upstreams_tracked(), MAX_SERVICES_PER_AGENT);
+    let other = ServiceName::new("other").unwrap();
+    assert_eq!(
+        tcp.failures_at(&other, address),
+        Some(TCP_LIMITS.failures_before_pause)
+    );
+    assert_eq!(tcp.failures_at(&names[0], address), Some(1));
+}
+
+#[test]
+fn an_address_that_left_the_directory_loses_its_budget_once_no_session_of_its_name_is_open() {
+    let address = "10.0.0.5:3000";
+    let kept = ServiceName::new("kept").unwrap();
+    let gone = ServiceName::new("gone").unwrap();
+    let fresh = ServiceName::new("fresh").unwrap();
+    let services = vec![approved(TCP, "kept"), approved(TCP, "gone")];
+    let both = ServiceAnnouncement {
+        ssh_enabled: false,
+        services: vec![
+            declared("kept", address, None),
+            declared("gone", address, None),
+        ],
+    };
+    let (directory, directory_changes) = watch::channel(served(&both, &services));
+    let tcp = TcpHandler::new(
+        ManualClock::new(SystemTime::now()),
+        TCP_LIMITS,
+        directory_changes,
+    );
+    tcp.fail_dial(&kept, address);
+    tcp.fail_dial(&gone, address);
+    let session = tcp.hold_session("kept").unwrap();
+    directory.send_replace(served(&announcement(None, None), &services));
+    tcp.fail_dial(&fresh, address);
+    assert_eq!(tcp.failures_at(&gone, address), None);
+    assert_eq!(tcp.failures_at(&kept, address), Some(1));
+    drop(session);
+    tcp.fail_dial(&fresh, "10.0.0.6:3000");
+    assert_eq!(tcp.failures_at(&kept, address), None);
+    assert_eq!(tcp.upstreams_tracked(), 1);
+}
+
+#[tokio::test]
+async fn a_service_removed_from_the_desired_set_takes_no_new_connection_and_its_session_runs_on() {
+    let logs = LogCapture::default();
+    let _guard = logs.install();
+    let (address, accepted) = echo_server().await;
+    let local = announcement(Some(&address), None);
+    let services = vec![approved(TCP, SERVICE)];
+    let setup = scripted(
+        &local,
+        TCP_LIMITS,
+        Arc::new(Script::default()),
+        services.clone(),
+    );
+    let mut handlers = HandlerRegistry::default();
+    handlers.register(TCP, setup.tcp.clone()).unwrap();
+    let certificates = Arc::new(ServiceCertificates::new(
+        setup.harness.control.clone(),
+        setup.harness.clock.clone(),
+        fixed(1.0),
+        SERVICE_CERTIFICATE_BACKOFF,
+    ));
+    let (desired, desired_changes) = watch::channel(Arc::new(local));
+    let (served_kinds, _served_changes) = watch::channel(None);
+    let mut approvals = Approvals::new(
+        desired_changes,
+        Arc::new(handlers),
+        setup.harness.directory.clone(),
+        served_kinds,
+        certificates,
+    );
+    approvals.publish(&services);
+    let (_approved, approved_changes) = watch::channel(services);
+    let stop = CancellationToken::new();
+    let following = tokio::spawn(approvals.follow(approved_changes, stop.clone()));
+
+    let (mut open, opened) = setup.connect("s-open").await;
+    echo_once(&mut open, b"before").await;
+    desired.send_replace(Arc::new(announcement(None, None)));
+    wait_until("the service to leave the directory", || {
+        setup.harness.directory.borrow().len() == 0
+    })
+    .await;
+    let mut refused = setup.harness.open(TCP, SERVICE, "s-after");
+    let config = setup
+        .harness
+        .client_config(Some(&setup.harness.user()), &[]);
+    let received = hello_then_read(refused.take(), &dns_name(TCP, SERVICE), config).await;
+    assert!(received.is_empty(), "{} bytes", received.len());
+    refused.finished().await;
+    echo_once(&mut open, b"after").await;
+    open.shutdown().await.unwrap();
+    closed(&mut open).await;
+    opened.finished().await;
+    assert_eq!(
+        setup.reason("s-open"),
+        ("closed".to_owned(), ServiceOutcome::Closed)
+    );
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    assert!(logs.text().contains("unknown_service"), "{}", logs.text());
+    stop.cancel();
+    soon("the approvals to stop", following).await.unwrap();
+}
+
+#[test]
 fn the_refusal_throttles_hold_one_per_name_for_at_most_the_service_cap_and_share_one_beyond() {
-    let tcp = TcpHandler::new(ManualClock::new(SystemTime::now()), TCP_LIMITS);
+    let (_directory, directory_changes) = watch::channel(Arc::default());
+    let tcp = TcpHandler::new(
+        ManualClock::new(SystemTime::now()),
+        TCP_LIMITS,
+        directory_changes,
+    );
     let names: Vec<String> = (0..=MAX_SERVICES_PER_AGENT)
         .map(|index| format!("s{index}"))
         .collect();

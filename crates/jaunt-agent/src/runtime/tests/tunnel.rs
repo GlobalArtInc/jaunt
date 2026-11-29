@@ -128,7 +128,7 @@ async fn agent_with(
     let mut local = local_services(services);
     local.ssh_enabled = ssh_enabled;
     let mut approvals = Approvals::new(
-        Arc::new(local),
+        watch::channel(Arc::new(local)).1,
         handlers.clone(),
         directory,
         served,

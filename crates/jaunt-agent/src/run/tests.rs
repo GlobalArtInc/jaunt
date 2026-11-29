@@ -28,10 +28,12 @@ use serde_json::json;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 use tokio::sync::broadcast::error::TryRecvError;
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use super::config::InnerConfig;
+use super::config::{self, InnerConfig};
+use super::reload::ReloadSource;
 use super::renew::host_signer;
 use super::{
     RunEnv, RunError, RunSettings, SSH_CONNECTION_WINDOW, SSH_STREAM_WINDOW, run, tunnel_config,
@@ -909,6 +911,80 @@ async fn the_agent_announces_its_services_once_the_tunnel_is_up() {
         serde_json::from_slice::<serde_json::Value>(&seen[0].body).unwrap(),
         expected
     );
+    agent.stop().await;
+    gate.stop().await;
+}
+
+#[tokio::test]
+async fn a_reload_announces_the_new_set_on_the_same_tunnel_without_reconnecting() {
+    let t0 = unix_now();
+    let (_pki, mut gate, node) = gate_and_node(&[], t0 - HOUR, t0 + HOUR).await;
+    gate.set_standing(AGENT_SERVICES_PATH, ApiStep::Json(204, json!({})));
+    let config_dir = tempfile::tempdir().unwrap();
+    let path = config_dir.path().join("agent.yaml");
+    let first = "ssh: { enabled: false }\nservices:\n  - { kind: tcp, name: grafana, address: '10.0.0.5:3000' }\n";
+    fs::write(&path, first).unwrap();
+    let started = match config::reread(&path).unwrap() {
+        config::Reread::Config(started) => *started,
+        config::Reread::Blank => panic!("the file holds a configuration"),
+    };
+    let (requests, requested) = mpsc::channel(1);
+    let source = ReloadSource {
+        path: path.clone(),
+        started: started.clone(),
+        requests: requested,
+    };
+    let agent = Agent::start_with(
+        &node.path(),
+        ManualClock::new(SystemTime::now()),
+        1.0,
+        |settings| {
+            settings.services = started.announcement();
+            settings.reload = Some(source);
+        },
+    );
+    gate.wait_connected().await;
+    let announced = |gate: &FakeGate| -> Vec<ServiceAnnouncement> {
+        gate.requests(AGENT_SERVICES_PATH)
+            .iter()
+            .filter(|seen| seen.method == "POST")
+            .map(|seen| serde_json::from_slice(&seen.body).unwrap())
+            .collect()
+    };
+    eventually("the first announcement", || announced(&gate).len() == 1).await;
+    fs::write(
+        &path,
+        format!("{first}  - {{ kind: tcp, name: loki, address: '10.0.0.6:3100' }}\n"),
+    )
+    .unwrap();
+    requests.send(()).await.unwrap();
+    eventually("the announcement after the reload", || {
+        announced(&gate).len() == 2
+    })
+    .await;
+    let names: Vec<Vec<String>> = announced(&gate)
+        .iter()
+        .map(|announcement| {
+            assert!(!announcement.ssh_enabled);
+            announcement
+                .services
+                .iter()
+                .map(|service| service.name.clone())
+                .collect()
+        })
+        .collect();
+    assert_eq!(names, [vec!["grafana"], vec!["grafana", "loki"]]);
+    loop {
+        match gate.events.try_recv() {
+            Ok(
+                RegistryEvent::Disconnected { .. }
+                | RegistryEvent::Connected { .. }
+                | RegistryEvent::Replaced { .. },
+            ) => panic!("the tunnel reconnected"),
+            Err(TryRecvError::Lagged(_)) => {}
+            Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+        }
+    }
     agent.stop().await;
     gate.stop().await;
 }

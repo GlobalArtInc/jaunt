@@ -11,12 +11,14 @@ use jaunt_proto::{
     AgentEventValue, AnnouncedService, MAX_SERVICES_PER_AGENT, ServiceKind, ServiceOutcome,
     ServiceSettings,
 };
-use jaunt_tunnel::BoxFuture;
+use jaunt_tunnel::{BoxFuture, ServiceName, StreamKind};
 use rustix::net::sockopt;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+use super::directory::ServiceDirectory;
 use super::events::{SessionEvent, SessionEvents};
 use super::handler::{
     EndReason as SessionEnd, HandlerError, ServiceConnection, ServiceGrant, ServiceHandler,
@@ -131,6 +133,51 @@ struct DialHealth {
     paused_until: Option<SystemTime>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Dialed {
+    service: ServiceName,
+    address: String,
+}
+
+#[derive(Debug, Default)]
+struct Health {
+    upstreams: HashMap<Dialed, DialHealth>,
+    overflow: DialHealth,
+}
+
+impl Health {
+    fn full(&self) -> bool {
+        self.upstreams.len() >= MAX_SERVICES_PER_AGENT
+    }
+
+    fn find(&self, dialed: &Dialed) -> Option<&DialHealth> {
+        match self.upstreams.get(dialed) {
+            Some(found) => Some(found),
+            None if self.full() => Some(&self.overflow),
+            None => None,
+        }
+    }
+
+    fn entry(&mut self, dialed: &Dialed) -> &mut DialHealth {
+        if !self.upstreams.contains_key(dialed) && self.full() {
+            return &mut self.overflow;
+        }
+        self.upstreams.entry(dialed.clone()).or_default()
+    }
+
+    fn forget(&mut self, dialed: &Dialed) {
+        if self.upstreams.remove(dialed).is_none() && self.full() {
+            self.overflow = DialHealth::default();
+        }
+    }
+}
+
+fn serves(directory: &ServiceDirectory, dialed: &Dialed) -> bool {
+    directory
+        .find(StreamKind::Tcp, &dialed.service)
+        .is_some_and(|entry| entry.declared.address.as_deref() == Some(dialed.address.as_str()))
+}
+
 struct Throttles {
     service_limit: LogThrottle,
     paused: LogThrottle,
@@ -163,8 +210,9 @@ struct Inner {
     clock: Arc<dyn Clock>,
     limits: TcpLimits,
     connect: Arc<dyn Connect>,
+    directory: watch::Receiver<Arc<ServiceDirectory>>,
     sessions: ConcurrencyLimiter<String>,
-    health: Mutex<HashMap<String, DialHealth>>,
+    health: Mutex<Health>,
     throttles: Mutex<HashMap<String, Arc<Throttles>>>,
     overflow: Arc<Throttles>,
     unconfigured: LogThrottle,
@@ -204,25 +252,31 @@ pub fn bounded(text: &str, limit: usize) -> String {
 }
 
 impl TcpHandler {
-    pub fn new(clock: Arc<dyn Clock>, limits: TcpLimits) -> Self {
-        Self::with_connect(clock, limits, Arc::new(SystemConnect))
+    pub fn new(
+        clock: Arc<dyn Clock>,
+        limits: TcpLimits,
+        directory: watch::Receiver<Arc<ServiceDirectory>>,
+    ) -> Self {
+        Self::with_connect(clock, limits, Arc::new(SystemConnect), directory)
     }
 
     pub fn with_connect(
         clock: Arc<dyn Clock>,
         limits: TcpLimits,
         connect: Arc<dyn Connect>,
+        directory: watch::Receiver<Arc<ServiceDirectory>>,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 clock,
                 limits,
                 connect,
+                directory,
                 sessions: ConcurrencyLimiter::new(
                     limits.sessions_per_service,
                     MAX_SERVICES_PER_AGENT,
                 ),
-                health: Mutex::new(HashMap::new()),
+                health: Mutex::new(Health::default()),
                 throttles: Mutex::new(HashMap::new()),
                 overflow: Arc::new(Throttles::new(limits.refusal_log_every)),
                 unconfigured: LogThrottle::new(limits.refusal_log_every),
@@ -236,8 +290,38 @@ impl TcpHandler {
     }
 
     #[cfg(test)]
+    pub fn hold_session(&self, service: &str) -> Option<jaunt_limits::ConcurrencyGuard<String>> {
+        self.inner.sessions.try_acquire(service.to_owned()).ok()
+    }
+
+    #[cfg(test)]
     pub fn share_throttles(&self, first: &str, second: &str) -> bool {
         Arc::ptr_eq(&self.inner.throttles(first), &self.inner.throttles(second))
+    }
+
+    #[cfg(test)]
+    pub fn fail_dial(&self, service: &ServiceName, address: &str) -> u32 {
+        self.inner.dial_failed(&Dialed {
+            service: service.clone(),
+            address: address.to_owned(),
+        })
+    }
+
+    #[cfg(test)]
+    pub fn failures_at(&self, service: &ServiceName, address: &str) -> Option<u32> {
+        let dialed = Dialed {
+            service: service.clone(),
+            address: address.to_owned(),
+        };
+        self.inner
+            .health()
+            .find(&dialed)
+            .map(|health| health.failures)
+    }
+
+    #[cfg(test)]
+    pub fn upstreams_tracked(&self) -> usize {
+        self.inner.health().upstreams.len()
     }
 }
 
@@ -279,6 +363,10 @@ impl Inner {
             ledger.finish(EndReason::UpstreamError);
             return Err(HandlerError);
         };
+        let dialed = Dialed {
+            service: session.service.clone(),
+            address: address.clone(),
+        };
         let upstream = Upstream {
             address,
             idle_timeout,
@@ -288,26 +376,26 @@ impl Inner {
             self.refused(&session, &upstream, EndReason::ServiceLimit);
             return Ok(ledger.finish(EndReason::ServiceLimit));
         };
-        if self.paused(service) {
+        if self.paused(&dialed) {
             self.refused(&session, &upstream, EndReason::UpstreamUnavailable);
             return Ok(ledger.finish(EndReason::UpstreamUnavailable));
         }
-        let dialed = tokio::select! {
+        let connected = tokio::select! {
             biased;
             () = session.cancel.cancelled() => return Ok(ledger.finish(EndReason::Cancelled)),
-            dialed = dial(
+            connected = dial(
                 self.connect.connect(upstream.address.as_str()),
                 &self.limits,
                 self.clock.as_ref(),
-            ) => dialed,
+            ) => connected,
         };
-        let upstream_stream = match dialed {
+        let upstream_stream = match connected {
             Ok(upstream_stream) => {
-                self.dial_succeeded(service);
+                self.dial_succeeded(&dialed);
                 upstream_stream
             }
             Err(failure) => {
-                let failures = self.dial_failed(service);
+                let failures = self.dial_failed(&dialed);
                 self.dial_logged(&session, &upstream, failure, failures);
                 return Ok(ledger.finish(EndReason::UpstreamError));
             }
@@ -327,7 +415,7 @@ impl Inner {
         Ok(ledger.finish(reason))
     }
 
-    fn health(&self) -> std::sync::MutexGuard<'_, HashMap<String, DialHealth>> {
+    fn health(&self) -> std::sync::MutexGuard<'_, Health> {
         self.health.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -347,22 +435,29 @@ impl Inner {
         made
     }
 
-    fn paused(&self, service: &str) -> bool {
+    fn paused(&self, dialed: &Dialed) -> bool {
         let now = self.clock.now();
         self.health()
-            .get(service)
+            .find(dialed)
             .and_then(|health| health.paused_until)
             .is_some_and(|until| now < until)
     }
 
-    fn dial_succeeded(&self, service: &str) {
-        self.health().remove(service);
+    fn dial_succeeded(&self, dialed: &Dialed) {
+        self.health().forget(dialed);
     }
 
-    fn dial_failed(&self, service: &str) -> u32 {
+    fn dial_failed(&self, dialed: &Dialed) -> u32 {
         let now = self.clock.now();
+        let directory = Arc::clone(&self.directory.borrow());
         let mut health = self.health();
-        let entry = health.entry(service.to_owned()).or_default();
+        if !health.upstreams.contains_key(dialed) {
+            health.upstreams.retain(|known, _| {
+                serves(&directory, known)
+                    || self.sessions.held(&known.service.as_str().to_owned()) > 0
+            });
+        }
+        let entry = health.entry(dialed);
         entry.failures = entry.failures.saturating_add(1);
         if entry.failures >= self.limits.failures_before_pause {
             entry.paused_until = Some(later(now, self.limits.failure_pause));

@@ -242,6 +242,7 @@ mod tests {
             "User=svc",
             "Group=svc",
             "ExecStart=/opt/j/agent run --config /etc/j/a.yaml",
+            "ExecReload=/bin/kill -HUP $MAINPID",
             "ReadWritePaths=/srv/j/state",
             "NoNewPrivileges=yes",
             "ProtectSystem=strict",

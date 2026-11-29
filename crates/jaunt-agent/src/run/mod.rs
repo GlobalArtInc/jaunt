@@ -1,8 +1,10 @@
 pub(crate) mod api;
 pub(crate) mod config;
 pub mod logging;
+pub(crate) mod reload;
 mod renew;
 pub(crate) mod services;
+mod signals;
 #[cfg(test)]
 mod tests;
 
@@ -22,8 +24,7 @@ use jaunt_tunnel::{
     TlsConfigError, TunnelClient, TunnelClientConfig, agent_client_config_swappable,
 };
 use rustls::pki_types::CertificateDer;
-use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::{Notify, broadcast, watch};
+use tokio::sync::{Notify, broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::AGENT_VERSION;
@@ -57,10 +58,12 @@ use crate::verify::{self, VerifyError};
 use api::{API_KEEPALIVE, AgentApi, ApiError};
 use config::{ConfigError, InnerConfig, RecordingConfig};
 use logging::LoggingError;
+use reload::{ConfigReloader, ReloadSource};
 use renew::{HOST_CA_RENEWAL_SPREAD, RENEWAL_BACKOFF, Renewer};
 use services::{
     ANNOUNCE_TIMING, AnnounceTiming, AnnouncedSink, ControlServices, announce_services,
 };
+use signals::AgentSignals;
 
 const DEFAULT_CONFIG: &str = "/etc/jaunt/agent.yaml";
 const FILTER_VAR: &str = "RUST_LOG";
@@ -142,6 +145,7 @@ pub struct RunSettings {
     pub approval_timing: ApprovalTiming,
     pub kube_upstream: KubernetesUpstream,
     pub state_changes: Option<StateChanges>,
+    pub reload: Option<ReloadSource>,
 }
 
 impl RunSettings {
@@ -170,6 +174,7 @@ impl RunSettings {
             approval_timing: APPROVAL_TIMING,
             kube_upstream: KubernetesUpstream::default(),
             state_changes: None,
+            reload: None,
         }
     }
 }
@@ -187,6 +192,7 @@ pub fn command(args: &RunArgs) -> ExitCode {
 fn run_command(args: &RunArgs) -> Result<(), RunError> {
     let loaded = config::load_reporting(&args.config)?;
     let config = loaded.config;
+    let started = config.clone();
     let backend = kube_state::args::select(&args.cluster, &config).map_err(ClusterError::from)?;
     let announcement = config.announcement();
     let state_dir = args
@@ -218,18 +224,10 @@ fn run_command(args: &RunArgs) -> Result<(), RunError> {
         .build()
         .map_err(RunError::Runtime)?;
     runtime.block_on(async {
-        let mut terminate = signal(SignalKind::terminate()).map_err(RunError::Signals)?;
-        let mut interrupt = signal(SignalKind::interrupt()).map_err(RunError::Signals)?;
+        let signals = AgentSignals::install().map_err(RunError::Signals)?;
         let shutdown = CancellationToken::new();
-        let trigger = shutdown.clone();
-        tokio::spawn(async move {
-            tokio::select! {
-                _ = terminate.recv() => {}
-                _ = interrupt.recv() => {}
-            }
-            tracing::info!(target: "jaunt::agent", "shutting down");
-            trigger.cancel();
-        });
+        let (reload_requests, requests) = mpsc::channel(1);
+        tokio::spawn(signals.follow(shutdown.clone(), reload_requests));
         let env = RunEnv {
             clock: Arc::new(SystemClock),
             jitter: Box::new(|| rand::random_range(0.0..=1.0)),
@@ -240,6 +238,11 @@ fn run_command(args: &RunArgs) -> Result<(), RunError> {
             recording: config.recording,
             host_users: config.host_users,
             services: announcement,
+            reload: Some(ReloadSource {
+                path: args.config.clone(),
+                started,
+                requests,
+            }),
             ..RunSettings::new(state_dir)
         };
         kube_state::serve(settings, env, shutdown, backend).await
@@ -264,12 +267,15 @@ fn ssh_service(
     .with_account_keeper(Arc::new(AccountService::new(accounts)))
 }
 
-pub(crate) fn service_handlers(clock: Arc<dyn Clock>) -> Result<HandlerRegistry, RunError> {
+pub(crate) fn service_handlers(
+    clock: Arc<dyn Clock>,
+    directory: watch::Receiver<Arc<ServiceDirectory>>,
+) -> Result<HandlerRegistry, RunError> {
     let mut handlers = HandlerRegistry::default();
     handlers
         .register(
             StreamKind::Tcp,
-            Arc::new(TcpHandler::new(clock.clone(), TCP_LIMITS)),
+            Arc::new(TcpHandler::new(clock.clone(), TCP_LIMITS, directory)),
         )
         .map_err(RunError::Handlers)?;
     handlers
@@ -404,14 +410,15 @@ pub async fn run(
         random_sampler(),
         settings.service_certificate_backoff,
     ));
-    let local_services = Arc::new(settings.services.clone());
+    let (desired, desired_changes) = watch::channel(Arc::new(settings.services.clone()));
     let audit_events = EventSink::new(
         api.clone(),
         env.clock.clone(),
         random_sampler(),
         SINK_LIMITS,
     );
-    let mut handlers = service_handlers(env.clock.clone())?;
+    let (directory, directory_changes) = watch::channel(Arc::new(ServiceDirectory::default()));
+    let mut handlers = service_handlers(env.clock.clone(), directory_changes.clone())?;
     let kube_wiring = KubeWiring {
         clock: env.clock.clone(),
         children: api.clone(),
@@ -424,16 +431,23 @@ pub async fn run(
         tracing::error!(target: "jaunt::agent", error = %error, "cannot register the Kubernetes handler");
     }
     let handlers = Arc::new(handlers);
-    let (directory, directory_changes) = watch::channel(Arc::new(ServiceDirectory::default()));
     let (served, served_changes) = watch::channel(None);
     tunnel_config.follow_served_kinds(served_changes);
     let mut approvals = Approvals::new(
-        local_services,
+        desired_changes.clone(),
         handlers.clone(),
         directory,
         served,
         certificates.clone(),
     );
+    let reloader = settings.reload.map(|source| ConfigReloader {
+        path: source.path,
+        started: source.started,
+        requests: source.requests,
+        read: reload::reader(),
+        handlers: handlers.clone(),
+        desired,
+    });
     let (approved, mut approved_changes) = watch::channel(Vec::new());
     approvals.publish(&approved_changes.borrow_and_update());
     let poller = ApprovalPoller {
@@ -505,12 +519,13 @@ pub async fn run(
         stop.child_token(),
     ));
     let service_announcer = tokio::spawn(announce_services(
-        Arc::new(settings.services),
+        desired_changes,
         service_sink,
         service_events,
         settings.announce_timing,
         stop.child_token(),
     ));
+    let reloading = reloader.map(|reloader| tokio::spawn(reloader.run(stop.child_token())));
 
     let outcome = tokio::select! {
         () = shutdown.cancelled() => None,
@@ -545,6 +560,11 @@ pub async fn run(
     }
     if let Err(error) = service_announcer.await {
         tracing::error!(target: "jaunt::agent", error = %error, "the service announcement task failed");
+    }
+    if let Some(reloading) = reloading
+        && let Err(error) = reloading.await
+    {
+        tracing::error!(target: "jaunt::agent", error = %error, "the configuration reload task failed");
     }
     if let Err(error) = event_log.await {
         tracing::error!(target: "jaunt::agent", error = %error, "the tunnel event task failed");

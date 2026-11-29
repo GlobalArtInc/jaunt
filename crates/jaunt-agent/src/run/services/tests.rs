@@ -1,10 +1,11 @@
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use jaunt_proto::ServiceAnnouncement;
+use jaunt_proto::{AnnouncedService, ServiceAnnouncement, ServiceKind};
 use jaunt_tunnel::{BoxFuture, ClientEvent, ConnectFailure};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{Notify, broadcast, mpsc, watch};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -20,15 +21,49 @@ const TIMING: AnnounceTiming = AnnounceTiming {
 
 const NEXT_LIMIT: Duration = Duration::from_secs(3600);
 
+struct Seen {
+    at: Instant,
+    names: Vec<String>,
+}
+
+fn seen(announcement: &ServiceAnnouncement) -> Seen {
+    assert!(!announcement.ssh_enabled);
+    Seen {
+        at: Instant::now(),
+        names: announcement
+            .services
+            .iter()
+            .map(|service| service.name.clone())
+            .collect(),
+    }
+}
+
+fn declared(names: &[&str]) -> Arc<ServiceAnnouncement> {
+    Arc::new(ServiceAnnouncement {
+        ssh_enabled: false,
+        services: names
+            .iter()
+            .map(|name| AnnouncedService {
+                kind: ServiceKind::Tcp,
+                name: (*name).to_owned(),
+                labels: Default::default(),
+                address: Some("10.0.0.5:3000".to_owned()),
+                kubernetes: None,
+                postgres: None,
+                tcp: None,
+            })
+            .collect(),
+    })
+}
+
 struct Scripted {
     replies: Mutex<VecDeque<Delivery>>,
-    seen: mpsc::UnboundedSender<Instant>,
+    seen: mpsc::UnboundedSender<Seen>,
 }
 
 impl ServiceSink for Scripted {
     fn announce<'a>(&'a self, announcement: &'a ServiceAnnouncement) -> BoxFuture<'a, Delivery> {
-        assert!(!announcement.ssh_enabled);
-        self.seen.send(Instant::now()).unwrap();
+        self.seen.send(seen(announcement)).unwrap();
         let reply = self
             .replies
             .lock()
@@ -39,31 +74,56 @@ impl ServiceSink for Scripted {
     }
 }
 
+struct HeldFirst {
+    release: Arc<Notify>,
+    calls: AtomicUsize,
+    seen: mpsc::UnboundedSender<Seen>,
+}
+
+impl ServiceSink for HeldFirst {
+    fn announce<'a>(&'a self, announcement: &'a ServiceAnnouncement) -> BoxFuture<'a, Delivery> {
+        self.seen.send(seen(announcement)).unwrap();
+        let first = self.calls.fetch_add(1, Ordering::SeqCst) == 0;
+        let release = self.release.clone();
+        Box::pin(async move {
+            if first {
+                release.notified().await;
+            }
+            Delivery::Accepted
+        })
+    }
+}
+
 struct Running {
+    desired: watch::Sender<Arc<ServiceAnnouncement>>,
     events: broadcast::Sender<ClientEvent>,
-    seen: mpsc::UnboundedReceiver<Instant>,
+    seen: mpsc::UnboundedReceiver<Seen>,
     stop: CancellationToken,
     task: tokio::task::JoinHandle<()>,
 }
 
 fn start(replies: Vec<Delivery>) -> Running {
-    let (events, receiver) = broadcast::channel(16);
     let (sender, seen) = mpsc::unbounded_channel();
+    let sink = Arc::new(Scripted {
+        replies: Mutex::new(replies.into()),
+        seen: sender,
+    });
+    start_with(sink, seen)
+}
+
+fn start_with(sink: Arc<dyn ServiceSink>, seen: mpsc::UnboundedReceiver<Seen>) -> Running {
+    let (events, receiver) = broadcast::channel(16);
+    let (desired, desired_changes) = watch::channel(declared(&[]));
     let stop = CancellationToken::new();
     let task = tokio::spawn(announce_services(
-        Arc::new(ServiceAnnouncement {
-            ssh_enabled: false,
-            services: Vec::new(),
-        }),
-        Arc::new(Scripted {
-            replies: Mutex::new(replies.into()),
-            seen: sender,
-        }),
+        desired_changes,
+        sink,
         receiver,
         TIMING,
         stop.clone(),
     ));
     Running {
+        desired,
         events,
         seen,
         stop,
@@ -73,10 +133,18 @@ fn start(replies: Vec<Delivery>) -> Running {
 
 impl Running {
     async fn next(&mut self) -> Instant {
+        self.next_seen().await.at
+    }
+
+    async fn next_seen(&mut self) -> Seen {
         tokio::time::timeout(NEXT_LIMIT, self.seen.recv())
             .await
             .expect("an announcement within the limit")
             .unwrap()
+    }
+
+    fn declare(&self, names: &[&str]) {
+        self.desired.send_replace(declared(names));
     }
 
     async fn quiet_for(&mut self, wait: Duration) {
@@ -188,6 +256,69 @@ fn answers_are_sorted_into_retry_refusal_and_success() {
     ] {
         assert_eq!(delivery_of(Err(retried)), Delivery::Retry(None));
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_set_goes_out_on_the_live_connection_and_waits_for_the_next_one_while_disconnected() {
+    let mut running = start(Vec::new());
+    running.declare(&["grafana"]);
+    running.quiet_for(Duration::from_secs(60)).await;
+    running.events.send(ClientEvent::Connected).unwrap();
+    assert_eq!(running.next_seen().await.names, ["grafana"]);
+    running.declare(&["grafana", "loki"]);
+    assert_eq!(running.next_seen().await.names, ["grafana", "loki"]);
+    running
+        .events
+        .send(ClientEvent::Disconnected {
+            lasted: Duration::from_secs(1),
+        })
+        .unwrap();
+    running.quiet_for(Duration::from_secs(1)).await;
+    running.declare(&["loki"]);
+    running.quiet_for(Duration::from_secs(600)).await;
+    running.events.send(ClientEvent::Connected).unwrap();
+    assert_eq!(running.next_seen().await.names, ["loki"]);
+    running.finish().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_429_is_retried_after_its_retry_after_with_the_set_declared_meanwhile() {
+    let mut running = start(vec![Delivery::Retry(Some(Duration::from_secs(12)))]);
+    running.events.send(ClientEvent::Connected).unwrap();
+    let first = running.next_seen().await;
+    assert!(first.names.is_empty());
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    running.declare(&["grafana"]);
+    running.declare(&["grafana", "loki"]);
+    running.quiet_for(Duration::from_secs(8)).await;
+    let retried = running.next_seen().await;
+    assert_eq!(retried.at - first.at, Duration::from_secs(12));
+    assert_eq!(retried.names, ["grafana", "loki"]);
+    running.quiet_for(Duration::from_secs(600)).await;
+    running.finish().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_announcement_is_followed_by_the_latest_set_only() {
+    let (sender, seen) = mpsc::unbounded_channel();
+    let release = Arc::new(Notify::new());
+    let mut running = start_with(
+        Arc::new(HeldFirst {
+            release: release.clone(),
+            calls: AtomicUsize::new(0),
+            seen: sender,
+        }),
+        seen,
+    );
+    running.events.send(ClientEvent::Connected).unwrap();
+    assert!(running.next_seen().await.names.is_empty());
+    running.declare(&["grafana"]);
+    running.declare(&["grafana", "loki"]);
+    running.quiet_for(Duration::from_secs(60)).await;
+    release.notify_one();
+    assert_eq!(running.next_seen().await.names, ["grafana", "loki"]);
+    running.quiet_for(Duration::from_secs(600)).await;
+    running.finish().await;
 }
 
 #[tokio::test]

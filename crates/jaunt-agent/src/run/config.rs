@@ -230,7 +230,11 @@ pub enum ConfigError {
         source: io::Error,
     },
     #[error("{path} is not a valid agent configuration: {reason}")]
-    Parse { path: String, reason: String },
+    Parse {
+        path: String,
+        reason: String,
+        location: Option<(u64, u64)>,
+    },
     #[error("{path}: state_dir must be an absolute path")]
     StateDir { path: String },
     #[error("{path}: inner.sshd_addr must be a loopback address such as 127.0.0.1:22 or [::1]:22")]
@@ -274,10 +278,35 @@ pub fn load_reporting(path: &Path) -> Result<LoadedConfig, ConfigError> {
             });
         }
     };
+    checked(path, &text).map(|config| LoadedConfig {
+        config,
+        file_found: true,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reread {
+    Blank,
+    Config(Box<AgentConfig>),
+}
+
+pub fn reread(path: &Path) -> Result<Reread, ConfigError> {
+    let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+        path: path.display().to_string(),
+        source,
+    })?;
+    if !meaningful(&text) {
+        return Ok(Reread::Blank);
+    }
+    checked(path, &text).map(|config| Reread::Config(Box::new(config)))
+}
+
+fn checked(path: &Path, text: &str) -> Result<AgentConfig, ConfigError> {
     let shown = || path.display().to_string();
-    let config = parse(&text).map_err(|reason| ConfigError::Parse {
+    let config = parse(text).map_err(|error| ConfigError::Parse {
         path: shown(),
-        reason,
+        location: error.location().map(|at| (at.line(), at.column())),
+        reason: error.to_string(),
     })?;
     if config
         .state_dir
@@ -299,22 +328,21 @@ pub fn load_reporting(path: &Path) -> Result<LoadedConfig, ConfigError> {
         path: shown(),
         source,
     })?;
-    Ok(LoadedConfig {
-        config,
-        file_found: true,
-    })
+    Ok(config)
 }
 
-fn parse(text: &str) -> Result<AgentConfig, String> {
-    let meaningful = text
-        .lines()
+fn meaningful(text: &str) -> bool {
+    text.lines()
         .map(str::trim)
-        .any(|line| !line.is_empty() && !line.starts_with('#') && line != "---");
-    if !meaningful {
+        .any(|line| !line.is_empty() && !line.starts_with('#') && line != "---")
+}
+
+fn parse(text: &str) -> Result<AgentConfig, serde_saphyr::Error> {
+    if !meaningful(text) {
         return Ok(AgentConfig::default());
     }
     let options = serde_saphyr::options! { with_snippet: false };
-    serde_saphyr::from_str_with_options(text, options).map_err(|error| error.to_string())
+    serde_saphyr::from_str_with_options(text, options)
 }
 
 #[cfg(test)]

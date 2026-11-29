@@ -50,7 +50,7 @@ tar -xzf "jaunt-agent-$version-$target.tar.gz"
 sudo install -m 0755 "jaunt-agent-$version-$target/jaunt-agent" /usr/local/bin/jaunt-agent
 ```
 
-Install the service and the `sshd` drop-in first, then enrol. `install` creates the `jaunt` service account, the state directory `/var/lib/jaunt`, the systemd unit, `/etc/jaunt/agent.yaml` and an sshd drop-in that trusts only the node's own internal CA, and only for connections from loopback. It checks the effective `sshd` configuration, reloads sshd and enables the unit. It does not start the service, and it refuses a state directory that `enroll` has already filled.
+Install the service and the `sshd` drop-in first, then enrol. `install` creates the `jaunt` service account, the state directory `/var/lib/jaunt`, the systemd unit, `/etc/jaunt/agent.yaml` and an sshd drop-in that trusts only the node's own internal CA, and only for connections from loopback. It checks the effective `sshd` configuration, reloads sshd and enables the unit. It does not start the service, and it refuses a state directory that `enroll` has already filled. The unit runs `/bin/kill` for `systemctl reload`; on Debian and Ubuntu it comes with the `procps` package, which minimal images can lack: without it `systemctl reload jaunt-agent` fails with `203/EXEC` and the agent keeps running with the configuration it has.
 
 ```sh
 sudo jaunt-agent install --dry-run
@@ -156,7 +156,7 @@ sudo systemctl start jaunt-agent
 
 If an earlier tarball install left `/usr/local/bin/jaunt-agent` on the node, delete it: it comes first in `PATH` and would shadow the packaged binary.
 
-To upgrade, run `sudo apt-get update && sudo apt-get install --only-upgrade jaunt-agent jaunt`. The package does not restart the service, so run `sudo systemctl restart jaunt-agent` afterwards. To remove the agent, run `sudo jaunt-agent uninstall` first (see [Uninstall](#uninstall)), then `sudo apt-get remove jaunt-agent`. The package does not stop the service or remove the sshd drop-in itself.
+To upgrade, run `sudo apt-get update && sudo apt-get install --only-upgrade jaunt-agent jaunt`. The package does not restart the service, so run `sudo systemctl restart jaunt-agent` afterwards. On a node set up before the agent could reload its configuration, first add the `ExecReload` line to the unit and run `sudo systemctl daemon-reload`, then restart; after that restart `sudo systemctl reload jaunt-agent` applies a changed configuration without dropping SSH sessions (see [Adding or changing a service on a node](operations.md#adding-or-changing-a-service-on-a-node)). The `jaunt-agent` package depends on `procps` because the unit runs its `/bin/kill` for `reload`. To remove the agent, run `sudo jaunt-agent uninstall` first (see [Uninstall](#uninstall)), then `sudo apt-get remove jaunt-agent`. The package does not stop the service or remove the sshd drop-in itself.
 
 Pre-release versions such as `1.2.0-rc.1` are written `1.2.0~rc.1` in the package, so that they sort before `1.2.0`.
 

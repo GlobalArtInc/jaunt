@@ -8,6 +8,7 @@ Type=simple
 User={{user}}
 Group={{user}}
 ExecStart={{binary}} run --config {{config}}
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=2
 NoNewPrivileges=yes

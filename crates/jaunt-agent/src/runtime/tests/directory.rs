@@ -514,7 +514,7 @@ pub(super) fn approvals(
     let (directory, directory_changes) = watch::channel(Arc::new(ServiceDirectory::default()));
     let (served, _) = watch::channel(None);
     let approvals = Approvals::new(
-        Arc::new(local),
+        watch::channel(Arc::new(local)).1,
         Arc::new(handlers),
         directory,
         served,
@@ -593,7 +593,7 @@ async fn a_withdrawn_approval_drops_the_service_and_its_certificate() {
     let (directory, directory_changes) = watch::channel(Arc::new(ServiceDirectory::default()));
     let (served, served_changes) = watch::channel(None);
     let mut approvals = Approvals::new(
-        Arc::new(local_services(std::slice::from_ref(&grafana))),
+        watch::channel(Arc::new(local_services(std::slice::from_ref(&grafana)))).1,
         Arc::new(handlers),
         directory,
         served,

@@ -240,7 +240,7 @@ impl ServiceDirectory {
 }
 
 pub struct Approvals {
-    local: Arc<ServiceAnnouncement>,
+    desired: watch::Receiver<Arc<ServiceAnnouncement>>,
     handlers: Arc<HandlerRegistry>,
     directory: watch::Sender<Arc<ServiceDirectory>>,
     served: watch::Sender<Option<ServedKinds>>,
@@ -250,14 +250,14 @@ pub struct Approvals {
 
 impl Approvals {
     pub fn new(
-        local: Arc<ServiceAnnouncement>,
+        desired: watch::Receiver<Arc<ServiceAnnouncement>>,
         handlers: Arc<HandlerRegistry>,
         directory: watch::Sender<Arc<ServiceDirectory>>,
         served: watch::Sender<Option<ServedKinds>>,
         certificates: Arc<ServiceCertificates>,
     ) -> Self {
         Self {
-            local,
+            desired,
             handlers,
             directory,
             served,
@@ -267,13 +267,14 @@ impl Approvals {
     }
 
     pub fn publish(&mut self, approved: &[ApprovedService]) {
+        let local = Arc::clone(&self.desired.borrow_and_update());
         let previous = Arc::clone(&self.directory.borrow());
-        let decided = ServiceDirectory::decide(&self.local, approved, &previous);
+        let decided = ServiceDirectory::decide(&local, approved, &previous);
         drop(previous);
         let withheld = decided.withheld.len();
         self.report(decided.withheld);
         let directory = Arc::new(decided.directory);
-        let served = directory.served_kinds(self.local.ssh_enabled, &self.handlers);
+        let served = directory.served_kinds(local.ssh_enabled, &self.handlers);
         tracing::info!(
             target: "jaunt::agent",
             approved = directory.len(),
@@ -329,12 +330,19 @@ impl Approvals {
         mut approvals: watch::Receiver<Vec<ApprovedService>>,
         stop: CancellationToken,
     ) {
+        let mut desired_open = true;
         loop {
             tokio::select! {
                 () = stop.cancelled() => return,
                 changed = approvals.changed() => {
                     if changed.is_err() {
                         return;
+                    }
+                }
+                changed = self.desired.changed(), if desired_open => {
+                    if changed.is_err() {
+                        desired_open = false;
+                        continue;
                     }
                 }
             }

@@ -676,6 +676,7 @@ pub struct HarnessOptions {
     pub trusted: bool,
     pub clock: Option<Arc<ManualClock>>,
     pub tcp: Option<Arc<dyn ServiceHandler>>,
+    pub directory: Option<watch::Sender<Arc<ServiceDirectory>>>,
 }
 
 impl Default for HarnessOptions {
@@ -693,6 +694,7 @@ impl Default for HarnessOptions {
             trusted: true,
             clock: None,
             tcp: None,
+            directory: None,
         }
     }
 }
@@ -729,7 +731,10 @@ impl Harness {
         let local = options
             .local
             .unwrap_or_else(|| local_services(&options.services));
-        let (directory, directory_changes) = watch::channel(served(&local, &options.services));
+        let directory = options
+            .directory
+            .unwrap_or_else(|| watch::Sender::new(served(&local, &options.services)));
+        let directory_changes = directory.subscribe();
         let certificates = Arc::new(ServiceCertificates::new(
             control.clone(),
             clock.clone(),

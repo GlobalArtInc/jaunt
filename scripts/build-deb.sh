@@ -156,6 +156,7 @@ installed_size=$(du -sk --apparent-size --exclude=DEBIAN "$root" | cut -f1)
   printf 'Section: admin\n'
   printf 'Priority: optional\n'
   printf 'Homepage: %s\n' "$homepage"
+  if [ "$package" = jaunt-agent ]; then printf 'Depends: procps\n'; fi
   if [ -n "$suggests" ]; then printf '%s\n' "$suggests"; fi
   printf 'Description: %s\n%s\n' "$synopsis" "$description"
 } >"$root/DEBIAN/control"

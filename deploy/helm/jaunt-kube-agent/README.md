@@ -182,6 +182,16 @@ The pod is replaced, never doubled (`Recreate`). The state Secret keeps the data
 
 Never pass `--force` (Helm 3) or `--force-replace` (Helm 4). They replace every object with its manifest, and the manifest of the state Secret is empty: the node loses its identity and comes back only with a replace token (see below).
 
+## Changing the configuration
+
+The agent reads `agent.yaml` from the ConfigMap only when the pod starts. `helm upgrade` with changed values (`cluster.labels`, `cluster.audit`, ...) replaces the pod by itself: the Deployment carries the checksum of the rendered ConfigMap in the annotation `checksum/config`. After you edit the ConfigMap by hand, restart the pod:
+
+```sh
+kubectl -n jaunt rollout restart deployment/jaunt-agent-jaunt-kube-agent
+```
+
+The agent does not watch the mounted file. kubelet updates a ConfigMap volume by swapping its `..data` link, and following those swaps safely, without ever reading a mix of two versions, is not built. Prefer changing the values: the chart owns the ConfigMap, and the next `helm upgrade` can overwrite a hand edit.
+
 ## Uninstall
 
 ```sh

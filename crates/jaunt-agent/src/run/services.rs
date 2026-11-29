@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use jaunt_proto::ServiceAnnouncement;
 use jaunt_tunnel::{BoxFuture, ClientEvent};
-use tokio::sync::{Notify, broadcast};
+use tokio::sync::{Notify, broadcast, watch};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -108,7 +108,7 @@ fn report(delivery: &Delivery, announcement: &ServiceAnnouncement) {
             target: "jaunt::agent",
             event = "agent.services_refused",
             reason = reason.as_str(),
-            "the control plane refused the services of this node; they are announced again at the next connection"
+            "the control plane refused the services of this node; they are announced again at the next connection or after a reload that changes them"
         ),
         Delivery::Retry(_) => tracing::warn!(
             target: "jaunt::agent",
@@ -119,7 +119,7 @@ fn report(delivery: &Delivery, announcement: &ServiceAnnouncement) {
 }
 
 pub async fn announce_services(
-    announcement: Arc<ServiceAnnouncement>,
+    mut desired: watch::Receiver<Arc<ServiceAnnouncement>>,
     sink: Arc<dyn ServiceSink>,
     mut events: broadcast::Receiver<ClientEvent>,
     timing: AnnounceTiming,
@@ -127,6 +127,8 @@ pub async fn announce_services(
 ) {
     let mut retry_at: Option<Instant> = None;
     let mut backoff = timing.first_retry;
+    let mut connected = false;
+    let mut desired_open = true;
     loop {
         let due = async {
             match retry_at {
@@ -139,16 +141,29 @@ pub async fn announce_services(
             () = due => {}
             event = events.recv() => match event {
                 Ok(ClientEvent::Connected) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                    connected = true;
                     backoff = timing.first_retry;
                 }
                 Ok(ClientEvent::Disconnected { .. }) => {
+                    connected = false;
                     retry_at = None;
                     continue;
                 }
                 Ok(ClientEvent::ConnectFailed(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => return,
             },
+            changed = desired.changed(), if desired_open => {
+                if changed.is_err() {
+                    desired_open = false;
+                    continue;
+                }
+                if !connected || retry_at.is_some() {
+                    continue;
+                }
+                backoff = timing.first_retry;
+            }
         }
+        let announcement = Arc::clone(&desired.borrow_and_update());
         let delivery = tokio::select! {
             () = stop.cancelled() => return,
             delivery = sink.announce(&announcement) => delivery,
