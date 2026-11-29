@@ -1,5 +1,5 @@
 from . import engine
-from .layout import ALL_ROLES, DATA_VOLUME, NETWORK, PROJECT, container
+from .layout import ALL_ROLES, DATA_VOLUME, EXTRA_ROLES, NETWORK, PROJECT, container
 
 
 def names(*args):
@@ -12,7 +12,7 @@ def names(*args):
 def remove_everything():
     problems = []
     existing = names("ps", "-a", "--format", "{{.Names}}")
-    for role in ALL_ROLES:
+    for role in ALL_ROLES + EXTRA_ROLES:
         name = container(role)
         if name not in existing:
             continue

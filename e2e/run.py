@@ -8,7 +8,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-from scenarios import KUBE_SCENARIOS, PREREQUISITES, ROTATION_SCENARIOS, SCENARIOS, SYSTEMD_SCENARIOS
+from scenarios import DB_SCENARIOS, KUBE_SCENARIOS, PREREQUISITES, ROTATION_SCENARIOS, SCENARIOS, SYSTEMD_SCENARIOS
 from stand.cleanup import remove_everything
 from stand.layout import OUT, ROTATION_NODES, SYSTEMD_NODES
 from stand.report import Report
@@ -28,6 +28,7 @@ def parse(argv):
     parser.add_argument("--rotation", action="store_true", help="run the CA rotation scenarios on three nodes (one old agent)")
     parser.add_argument("--systemd", action="store_true", help="run the account creation checks on a node with systemd as PID 1")
     parser.add_argument("--kube", action="store_true", help="run the Kubernetes scenarios against a k3s stand next to the e2e containers")
+    parser.add_argument("--db", action="store_true", help="run the PostgreSQL scenarios against a postgres container next to the e2e containers")
     parser.add_argument("--list", action="store_true", help="list the scenarios and exit")
     parser.add_argument(
         "--transfer-mib", type=int, default=int(os.environ.get("E2E_TRANSFER_MIB", "256")),
@@ -82,6 +83,10 @@ def run_image(image, args):
         stand = Stand(image, transfer_mib=args.transfer_mib, keep=args.keep)
         stand.log_dir = os.path.join(OUT, "logs", slug(image) + "-kube")
         scenarios = KUBE_SCENARIOS
+    elif args.db:
+        stand = Stand(image, transfer_mib=args.transfer_mib, keep=args.keep)
+        stand.log_dir = os.path.join(OUT, "logs", slug(image) + "-db")
+        scenarios = DB_SCENARIOS
     elif args.systemd:
         stand = Stand(image, transfer_mib=args.transfer_mib, keep=args.keep, nodes=SYSTEMD_NODES, services_entry=False)
         stand.log_dir = os.path.join(OUT, "logs", slug(image) + "-systemd")
@@ -109,7 +114,7 @@ def run_image(image, args):
                     step.expect(False, "{}: {}".format(type(error).__name__, error))
     finally:
         try:
-            if not args.only and not args.systemd and not args.kube:
+            if not args.only and not args.systemd and not args.kube and not args.db:
                 from scenarios.hygiene import finish
                 finish(stand, report)
             else:
@@ -129,15 +134,18 @@ def main(argv):
     if args.only == ["kube"] and not (args.rotation or args.systemd or args.web):
         args.kube = True
         args.only = []
-    if sum([args.systemd, args.rotation, args.kube]) > 1:
-        print("--systemd, --rotation and --kube cannot be combined", file=sys.stderr)
+    if args.only == ["db"] and not (args.rotation or args.systemd or args.kube or args.web):
+        args.db = True
+        args.only = []
+    if sum([args.systemd, args.rotation, args.kube, args.db]) > 1:
+        print("--systemd, --rotation, --kube and --db cannot be combined", file=sys.stderr)
         return 2
     if args.rotation and args.only:
         args.only = rotation_selection(args.only)
-    elif args.only and not args.systemd and not args.kube:
+    elif args.only and not args.systemd and not args.kube and not args.db:
         args.only = with_prerequisites(args.only)
     if args.list:
-        for name, _ in ROTATION_SCENARIOS if args.rotation else SYSTEMD_SCENARIOS if args.systemd else KUBE_SCENARIOS if args.kube else SCENARIOS:
+        for name, _ in ROTATION_SCENARIOS if args.rotation else SYSTEMD_SCENARIOS if args.systemd else KUBE_SCENARIOS if args.kube else DB_SCENARIOS if args.db else SCENARIOS:
             print(name)
         return 0
     if args.down:
@@ -151,8 +159,8 @@ def main(argv):
         if not build_binaries(args.rotation):
             print("building the Linux binaries failed", file=sys.stderr)
             return 2
-    if args.web and (args.rotation or args.systemd or args.kube):
-        print("--web cannot be combined with --rotation, --systemd or --kube", file=sys.stderr)
+    if args.web and (args.rotation or args.systemd or args.kube or args.db):
+        print("--web cannot be combined with --rotation, --systemd, --kube or --db", file=sys.stderr)
         return 2
     if args.web:
         import web

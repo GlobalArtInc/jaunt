@@ -1,3 +1,4 @@
+import json
 import os
 import re
 
@@ -27,6 +28,8 @@ def services_block(services):
             lines.append("    address: {}".format(service["address"]))
         if service.get("labels"):
             lines.append("    labels: {}".format(label_flow(service["labels"])))
+        if service.get("settings"):
+            lines.append("    {}: {}".format(service["kind"], json.dumps(service["settings"], sort_keys=True)))
     return "\n".join(lines) + "\n"
 
 

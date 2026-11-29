@@ -47,6 +47,9 @@ e2e-rotation:
 e2e-kube:
     python3 e2e/run.py --kube debian:13
 
+e2e-db:
+    python3 e2e/run.py --db debian:13
+
 e2e-systemd *images:
     python3 e2e/run.py --systemd {{images}}
 

@@ -131,7 +131,7 @@ class Stand:
             argv += ["-v", "{}:{}".format(source, target)]
         return argv
 
-    def create(self, role, image, aliases, mounts, command, user=None, env=None, publish=None, caps=(), systemd=False):
+    def create(self, role, image, aliases, mounts, command, user=None, env=None, publish=None, caps=(), systemd=False, tmpfs=()):
         argv = ["run", "-d", "--security-opt", "label=disable", "--name", container(role), "--network", NETWORK,
                 "--hostname", role]
         if systemd:
@@ -140,6 +140,8 @@ class Stand:
             argv += ["--cap-add", cap]
         for alias in aliases:
             argv += ["--network-alias", alias]
+        for path in tmpfs:
+            argv += ["--tmpfs", path]
         if user:
             argv += ["--user", user]
         if publish:

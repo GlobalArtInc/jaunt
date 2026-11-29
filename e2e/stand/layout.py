@@ -20,12 +20,15 @@ PREFIX = PROJECT + "-"
 DATA_VOLUME = PROJECT + "-data"
 RUN_DIR = os.path.join(OUT, "run", PROJECT)
 ALL_ROLES = ("client", "node-a", "node-b", "node-c", "jauntd", "edge-web", "edge-idp", "idp", "edge-kube")
+EXTRA_ROLES = ("pg",)
 
 WEB_HOST = "jaunt.{}".format(SUFFIX)
 IDP_HOST = "idp.{}".format(SUFFIX)
 AGENTS_HOST = "agents.{}".format(SUFFIX)
 GATE_HOST = "gate.{}".format(SUFFIX)
 SERVICES_HOST = "svc.{}".format(SUFFIX)
+PG_HOST = "pg.{}".format(SUFFIX)
+PG_PORT = 5432
 KUBE_CLUSTER = "stand"
 KUBE_HOST = "{}.kube.{}".format(KUBE_CLUSTER, SERVICES_HOST)
 KUBE_NODE = "kube-{}".format(KUBE_CLUSTER)
