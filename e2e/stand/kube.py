@@ -3,7 +3,7 @@ import os
 import shutil
 
 from . import engine
-from .layout import AGENTS_HOST, AGENTS_PORT, BINARIES, KUBE_CLUSTER, KUBE_NODE, NETWORK, OUT, PROJECT, ROOT, SUFFIX, container
+from .layout import AGENTS_HOST, AGENTS_PORT, BINARIES, KUBE_CLUSTER, KUBE_NODE, NETWORK, OUT, PROJECT, ROOT, container
 from .report import StepFailed
 
 NEW_KUBECTL = "v1.35.10"
@@ -172,20 +172,15 @@ class Kube:
             raise StepFailed("jauntd has no address on the network {}".format(NETWORK))
         return address
 
-    def route_agents_name(self, address):
-        self.apply("""apiVersion: v1
-kind: ConfigMap
-metadata: {{ name: coredns-custom, namespace: kube-system }}
-data:
-  e2e.server: |
-    {suffix}:53 {{
-      hosts {{
-        {address} {host}
-      }}
-    }}
-""".format(suffix=SUFFIX, address=address, host=AGENTS_HOST))
-        self.admin_ok("-n", "kube-system", "rollout", "restart", "deployment/coredns")
-        self.admin_ok("-n", "kube-system", "rollout", "status", "deployment/coredns", "--timeout=120s", timeout=140)
+    def alias_agents_name(self, address):
+        alias = json.dumps([{"op": "add", "path": "/spec/template/spec/hostAliases", "value": [{"ip": address, "hostnames": [AGENTS_HOST]}]}])
+        self.admin_ok("-n", NAMESPACE, "patch", "deployment", FULLNAME, "--type=json", "-p", alias)
+        shown = self.admin("-n", NAMESPACE, "rollout", "status", "deployment/{}".format(FULLNAME), "--timeout=120s", timeout=140)
+        if not shown.ok:
+            raise StepFailed("the agent deployment did not roll out with the alias for {}: {}\n{}".format(AGENTS_HOST, shown.text()[-500:], self.agent_log(tail=40)[-1500:]))
+        resolved = self.admin("-n", NAMESPACE, "exec", "deployment/{}".format(FULLNAME), "--", "getent", "hosts", AGENTS_HOST)
+        if not resolved.ok or address not in resolved.out:
+            raise StepFailed("the agent pod does not resolve {} to {}: {}\n{}".format(AGENTS_HOST, address, resolved.text()[-300:], self.agent_log(tail=40)[-1500:]))
 
     def api_addresses(self):
         service = self.admin_ok("-n", "default", "get", "service", "kubernetes", "-o", "jsonpath={.spec.clusterIP}").strip()
@@ -273,13 +268,30 @@ data:
 
     def collect_diagnostics(self, log_dir):
         os.makedirs(log_dir, exist_ok=True)
-        gathered = {"k3s.log": engine.engine("logs", self.name)}
+        deployment = "deployment/{}".format(FULLNAME)
+        dns = ["-n", "kube-system"]
+        gathered = {
+            "k3s.log": engine.engine("logs", self.name),
+            "k3s-resolv.txt": engine.engine(
+                "exec", self.name, "sh", "-c",
+                "for f in /etc/resolv.conf /var/lib/rancher/k3s/agent/etc/resolv.conf; do echo \"== $f\"; cat $f 2>&1; done"),
+            "e2e-network.json": engine.engine("network", "inspect", NETWORK),
+        }
+        requests = {
+            "agent-pod.log": ["-n", NAMESPACE, "logs", deployment, "--all-containers", "--tail=-1"],
+            "agent-pod-previous.log": ["-n", NAMESPACE, "logs", deployment, "--all-containers", "--previous", "--tail=-1"],
+            "agent-pod.yaml": ["-n", NAMESPACE, "get", "pods", "-o", "yaml"],
+            "coredns.log": dns + ["logs", "deployment/coredns", "--tail=200"],
+            "coredns-previous.log": dns + ["logs", "deployment/coredns", "--previous", "--tail=200"],
+            "coredns-describe.txt": dns + ["describe", "pod", "-l", "k8s-app=kube-dns"],
+            "coredns-pod.yaml": dns + ["get", "pod", "-l", "k8s-app=kube-dns", "-o", "yaml"],
+            "coredns-configmaps.yaml": dns + ["get", "configmap", "coredns", "coredns-custom", "--ignore-not-found", "-o", "yaml"],
+            "kube-events.txt": ["get", "events", "-A", "--sort-by=.lastTimestamp"],
+            "kube-pods.txt": ["get", "pods", "-A", "-o", "wide"],
+        }
         try:
-            gathered["agent-pod.log"] = self.admin("-n", NAMESPACE, "logs", "deployment/{}".format(FULLNAME), "--all-containers", "--tail=-1")
-            gathered["agent-pod-previous.log"] = self.admin(
-                "-n", NAMESPACE, "logs", "deployment/{}".format(FULLNAME), "--all-containers", "--previous", "--tail=-1")
-            gathered["kube-events.txt"] = self.admin("get", "events", "-A", "--sort-by=.lastTimestamp")
-            gathered["kube-pods.txt"] = self.admin("get", "pods", "-A", "-o", "wide")
+            for name, argv in requests.items():
+                gathered[name] = self.admin(*argv)
         except StepFailed as failure:
             with open(os.path.join(log_dir, "kube-diagnostics-error.txt"), "w") as handle:
                 handle.write(str(failure) + "\n")

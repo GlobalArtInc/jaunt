@@ -73,9 +73,9 @@ def setup(stand, report, kube, state):
 
     with report.step("the chart is installed with the seeded Secret and the pod starts from it under the restricted PodSecurity level") as step:
         jauntd = kube.jauntd_address()
-        kube.route_agents_name(jauntd)
         kube.install_chart(
             stand.ca_pin, LABELS, kit.USER_NAMES, kit.GROUP_NAMES, [address + "/32" for address in kube.api_addresses()], jauntd + "/32")
+        kube.alias_agents_name(jauntd)
         stand.wait_until("the agent pod to run", lambda: kube.admin("-n", AGENT_NAMESPACE, "get", "pods", "--no-headers").out.count("Running") >= 1, 120)
         stand.wait_until("the agent to connect its tunnel", lambda: "the tunnel is connected" in kube.agent_log(), 120)
     proceed(report, base)

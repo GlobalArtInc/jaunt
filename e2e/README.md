@@ -154,7 +154,7 @@ How the stand reaches everything:
 | piece | how |
 |---|---|
 | k3s | `scripts/kube-stand.sh up` with `KUBE_STAND_PROJECT=<E2E_PROJECT>-kube`, then `network connect` of its container to the e2e network. `just e2e-down` removes it |
-| pods to jauntd | the pod resolves `agents.e2e.test` through a `coredns-custom` ConfigMap (`hosts` for the zone `e2e.test`, the address of the `jauntd` container). Docker's embedded resolver is not reachable from a pod, so the e2e names are not forwarded to the engine |
+| pods to jauntd | after the chart is installed the stand adds `hostAliases` for `agents.e2e.test` (the address of the `jauntd` container) to the agent Deployment with `kubectl patch`, and checks with `getent hosts` in the pod. CoreDNS is left alone: joining the k3s container to the network makes docker rewrite its `/etc/resolv.conf` to the embedded `127.0.0.11`, and a CoreDNS pod started after that forwards to itself and exits on the `loop` plugin (reproduced; it is what failed the first hosted run). The chart has no value for host aliases, so the patch is the stand's, not the chart's |
 | kubectl to the gate | the kubeconfig written by `jaunt kube login` has no port, so `kubectl` dials `stand.kube.svc.e2e.test:443`, while the services entry listens on 8444 as an unprivileged user. The container `edge-kube` has that name as its alias and relays port 443 to `jauntd:8444` byte for byte (TLS stays end to end, the gate reads the SNI) |
 | kubectl | `v1.35.10` (the cluster's version) and `v1.29.15` (SPDY exec), downloaded by `scripts/kube-stand.sh kubectl VERSION OS/ARCH` and checked against the sums pinned in `scripts/kube-stand-kubectl.sha256` and copied into the client as `kubectl` and `kubectl-1.29`; the host copy of the first one drives the cluster-admin steps |
 | agent image | `e2e/kube/agent.Containerfile`: the stage `agent` of the repository `Dockerfile` (`debian:13-slim`, uid 65532) around the `jaunt-agent` that `just e2e` already built, so the agent is not compiled twice. Imported with `ctr images import` and used with `pullPolicy: Never` |
@@ -245,7 +245,7 @@ constant of the agent (`KUBE_LIMITS`), not a setting, and the recorder keeps up 
   instead of the RBAC message.
 - The k3s stand has run only under podman on macOS; the hosted job has not run yet.
 - The `--kube` run does not call `hygiene.finish` (it stops every container and sweeps all logs for ERROR lines and secrets). The Kubernetes scenario does its own sweep of the jauntd log and the log of the agent pod, and the agents on `node-a` and `node-b` are not swept.
-- A failed run writes `k3s.log`, `agent-pod.log`, `agent-pod-previous.log`, `kube-events.txt` and `kube-pods.txt` next to the other logs in `target/e2e/logs/debian-13-kube` before the k3s container is removed.
+- A failed run writes `k3s.log`, the resolver files of the k3s container, `e2e-network.json`, the agent pod (`agent-pod.log`, `agent-pod-previous.log`, `agent-pod.yaml`), CoreDNS (`coredns.log`, `coredns-previous.log`, `coredns-describe.txt`, `coredns-pod.yaml`, `coredns-configmaps.yaml`), `kube-events.txt` and `kube-pods.txt` next to the other logs in `target/e2e/logs/debian-13-kube` before the k3s container is removed.
 
 ## The browser run
 
