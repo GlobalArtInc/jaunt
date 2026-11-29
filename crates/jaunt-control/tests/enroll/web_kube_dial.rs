@@ -547,9 +547,9 @@ async fn the_key_and_the_certificate_never_reach_a_log_line_or_a_debug_string() 
         .await
         .unwrap_err();
     let shown = format!("{dial:?} {refused:?} {refused}");
+    let der = agent.handshake().await.client_der.unwrap();
     dial.close().await;
     let recorded = take_recording();
-    let der = agent.handshake().await.client_der.unwrap();
     let pkcs8 = [PKCS8_PREFIX.as_slice(), seed.as_slice()].concat();
     let mut secrets = markers(&seed);
     secrets.extend(markers(&pkcs8));
