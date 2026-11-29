@@ -367,8 +367,12 @@ struct LockProbe {
 impl Write for LockProbe {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
         if self.lock_was_free.is_none() {
-            let probe =
-                ProfileLock::acquire(&self.home, &self.lock_path, Instant::now(), &mut || {});
+            let probe = ProfileLock::acquire(
+                &self.home,
+                &self.lock_path,
+                Instant::now() + Duration::from_secs(2),
+                &mut || {},
+            );
             self.lock_was_free = Some(probe.is_ok());
         }
         self.bytes.extend_from_slice(buffer);
