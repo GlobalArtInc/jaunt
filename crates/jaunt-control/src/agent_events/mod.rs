@@ -19,8 +19,8 @@ use jaunt_audit::EventType;
 use jaunt_limits::{Decision, Rate, RateLimiter};
 use jaunt_proto::{
     AGENT_EVENTS_INVALID_SESSION, AGENT_EVENTS_MAX_BATCH, AGENT_EVENTS_MAX_DROPPED,
-    AGENT_EVENTS_MAX_REFUSED_SESSIONS, AgentEventBatch, AgentEventsAccepted, AgentEventsRefusal,
-    is_kube_child_session_id, is_kube_session_id,
+    AGENT_EVENTS_MAX_INCOMPLETE, AGENT_EVENTS_MAX_REFUSED_SESSIONS, AgentEventBatch,
+    AgentEventsAccepted, AgentEventsRefusal, is_kube_child_session_id, is_kube_session_id,
 };
 use jaunt_store::{MAX_AUDIT_LOOKUP, Session, SessionKind, SessionState, is_session_id};
 
@@ -164,6 +164,7 @@ fn session_ids(batch: &AgentEventBatch) -> BTreeSet<&str> {
                 .iter()
                 .map(|report| report.session_id.as_str()),
         )
+        .chain(batch.incomplete.iter().map(|mark| mark.session_id.as_str()))
         .collect()
 }
 
@@ -171,7 +172,9 @@ fn shape(batch: &AgentEventBatch) -> Result<(), Refusal> {
     if batch.events.len() > AGENT_EVENTS_MAX_BATCH {
         return Err(Refusal::TooManyEvents);
     }
-    if batch.dropped.len() > AGENT_EVENTS_MAX_DROPPED {
+    if batch.dropped.len() > AGENT_EVENTS_MAX_DROPPED
+        || batch.incomplete.len() > AGENT_EVENTS_MAX_INCOMPLETE
+    {
         return Err(Refusal::TooManyReports);
     }
     let well_formed = session_ids(batch)
@@ -462,6 +465,17 @@ async fn record(control: &Control, node_id: &str, batch: AgentEventBatch) -> Res
             now.secs,
         );
     }
+    for mark in &batch.incomplete {
+        let Some(session) = sessions.get(mark.session_id.as_str()).copied() else {
+            continue;
+        };
+        state.ledger.note_incomplete(
+            &mark.session_id,
+            !session.audit_incomplete,
+            session.ended_at,
+            now.secs,
+        );
+    }
     let mut failed = false;
     let mut flags_left = MAX_FLAGS_PER_REQUEST;
     for id in &ids {
@@ -488,6 +502,7 @@ async fn record(control: &Control, node_id: &str, batch: AgentEventBatch) -> Res
             accepted: tally.accepted,
             dropped: tally.dropped,
             withheld: tally.withheld,
+            incomplete_marks: true,
         },
     )
 }
@@ -530,7 +545,7 @@ async fn settle_mark(
 
 fn announce(control: &Control, session: &Session, now: i64, tick: std::time::Duration) {
     let state = &control.agent_events;
-    let Some(dropped_total) = state.ledger.claim_event(&session.id) else {
+    let Some((dropped_total, cause)) = state.ledger.claim_event(&session.id) else {
         return;
     };
     let long_ended = session
@@ -540,7 +555,7 @@ fn announce(control: &Control, session: &Session, now: i64, tick: std::time::Dur
         return;
     }
     if state.admit_mark(&session.node_id, tick) == Gate::Open {
-        audit::audit_incomplete(session, dropped_total);
+        audit::audit_incomplete(session, dropped_total, cause);
     } else {
         state.ledger.defer_event(&session.id);
     }
@@ -637,7 +652,10 @@ pub(crate) async fn sweep(control: &Control) {
 #[cfg(test)]
 mod tests {
     use jaunt_audit::EventType;
-    use jaunt_proto::{AGENT_EVENT_NAMES, AgentEvent, AgentEventBatch, DroppedEvents};
+    use jaunt_proto::{
+        AGENT_EVENT_NAMES, AgentEvent, AgentEventBatch, DroppedEvents, IncompleteMark,
+        IncompleteReason,
+    };
     use jaunt_store::{Session, SessionKind, SessionOrigin, SessionState};
 
     use super::{
@@ -786,6 +804,13 @@ mod tests {
         }
     }
 
+    fn mark(session_id: &str) -> IncompleteMark {
+        IncompleteMark {
+            session_id: session_id.to_owned(),
+            reason: IncompleteReason::RecordingIncomplete,
+        }
+    }
+
     #[test]
     fn the_batch_shape_bounds_events_reports_and_session_id_forms() {
         let full = AgentEventBatch {
@@ -797,11 +822,12 @@ mod tests {
                 };
                 256
             ],
+            incomplete: vec![mark("kx-0123456789abcdef0123456789abcdef"); 16],
         };
         assert_eq!(shape(&full), Ok(()));
         let child = AgentEventBatch {
             events: vec![event("kx-0123456789abcdef0123456789abcdef")],
-            dropped: Vec::new(),
+            ..AgentEventBatch::default()
         };
         assert_eq!(shape(&child), Ok(()));
         let mut over = full.clone();
@@ -809,6 +835,9 @@ mod tests {
         assert_eq!(shape(&over), Err(Refusal::TooManyEvents));
         let mut over = full.clone();
         over.dropped.push(over.dropped[0].clone());
+        assert_eq!(shape(&over), Err(Refusal::TooManyReports));
+        let mut over = full.clone();
+        over.incomplete.push(mark(UUID));
         assert_eq!(shape(&over), Err(Refusal::TooManyReports));
         for bad in [
             "",
@@ -821,9 +850,14 @@ mod tests {
         ] {
             let batch = AgentEventBatch {
                 events: vec![event(bad)],
-                dropped: Vec::new(),
+                ..AgentEventBatch::default()
             };
             assert_eq!(shape(&batch), Err(Refusal::SessionIdShape), "{bad:?}");
+            let marked = AgentEventBatch {
+                incomplete: vec![mark(bad)],
+                ..AgentEventBatch::default()
+            };
+            assert_eq!(shape(&marked), Err(Refusal::SessionIdShape), "{bad:?}");
         }
         let mut bad_report = AgentEventBatch::default();
         bad_report.dropped.push(DroppedEvents {

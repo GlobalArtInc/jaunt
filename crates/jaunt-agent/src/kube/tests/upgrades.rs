@@ -460,7 +460,9 @@ async fn spdy_exec_and_attach_are_refused_before_any_child_or_api_contact_when_r
     ] {
         let (status, body) = refused(&kube, access(true), &spdy(&path)).await;
         assert_eq!(status, 403, "{body}");
-        assert!(message(&body).contains("kubectl 1.30 or newer"), "{body}");
+        let said = message(&body);
+        assert!(said.contains("fell back to SPDY"), "{body}");
+        assert!(said.contains("pods/exec"), "{body}");
     }
     assert!(kube.children.opened().is_empty());
     assert_eq!(kube.api.connections_accepted(), 0);

@@ -20,7 +20,6 @@ pub(crate) const EXEC_END: &str = "kube.exec.end";
 
 const NAME_BYTES: usize = 128;
 const HOST_BYTES: usize = 255;
-const LOST_RECORDING: u64 = 1;
 
 pub trait ChildSessions: Send + Sync {
     fn open<'a>(
@@ -256,7 +255,7 @@ impl LostRecording {
                 session_id = self.session_id.as_str(),
                 "the recording of this exec session is incomplete; the session audit is marked incomplete"
             );
-            self.events.lost(&self.session_id, LOST_RECORDING);
+            self.events.recording_incomplete(&self.session_id);
         }
     }
 }

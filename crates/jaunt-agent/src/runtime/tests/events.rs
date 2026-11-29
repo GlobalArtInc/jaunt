@@ -4,6 +4,7 @@ use std::time::{Duration, SystemTime};
 
 use jaunt_proto::{
     AGENT_EVENTS_MAX_BODY_BYTES, AgentEventBatch, AgentEventValue, AgentEventsAccepted,
+    IncompleteMark, IncompleteReason,
 };
 use jaunt_tunnel::{BoxFuture, ClientEvent};
 use tokio::sync::{Notify, broadcast};
@@ -28,10 +29,13 @@ const FIRST_SEQ: u64 = START_SECS * 1000 * 1000;
 #[derive(Clone)]
 enum Step {
     Accept,
+    AcceptMarks,
     Status(u16),
+    Code(u16, &'static str),
     RetryAfter(u64),
     Refuse(Vec<String>),
     Gate(Arc<Notify>),
+    GateFail(Arc<Notify>),
     GateRefuse(Arc<Notify>, Vec<String>),
     Hold,
 }
@@ -81,12 +85,26 @@ impl EventTransport for FakeTransport {
             });
             match step {
                 Step::Accept => Ok(delivered),
+                Step::AcceptMarks => Ok(EventsAnswer::Accepted(AgentEventsAccepted {
+                    accepted,
+                    incomplete_marks: true,
+                    ..AgentEventsAccepted::default()
+                })),
                 Step::Status(status) => Err(refusal(status, None)),
+                Step::Code(status, code) => Err(ApiError::Status {
+                    status,
+                    code: code.to_owned(),
+                    retry_after: None,
+                }),
                 Step::RetryAfter(secs) => Err(refusal(429, Some(Duration::from_secs(secs)))),
                 Step::Refuse(sessions) => Ok(EventsAnswer::SessionsRefused(sessions)),
                 Step::Gate(gate) => {
                     gate.notified().await;
                     Ok(delivered)
+                }
+                Step::GateFail(gate) => {
+                    gate.notified().await;
+                    Err(ApiError::CallTimeout)
                 }
                 Step::GateRefuse(gate, sessions) => {
                     gate.notified().await;
@@ -528,7 +546,7 @@ async fn every_batch_fits_the_body_limit_of_control() {
     assert_eq!(stand.sink.counters().dropped, 301);
     stand
         .sink
-        .emit(A, event("db.query", "text", &"q".repeat(229_000)));
+        .emit(A, event("db.query", "text", &"q".repeat(227_000)));
     for _ in 0..6 {
         stand
             .sink
@@ -916,4 +934,258 @@ async fn refusals_older_than_an_hour_are_cleaned_by_the_events_of_any_session() 
     stand.clock.advance(Duration::from_secs(1800));
     stand.sink.emit(other, critical("c2"));
     assert_eq!(stand.sink.rejected_sessions(), 0);
+}
+
+fn reports(batch: &AgentEventBatch) -> Vec<(String, u64)> {
+    batch
+        .dropped
+        .iter()
+        .map(|report| (report.session_id.clone(), report.count))
+        .collect()
+}
+
+fn incomplete(session_id: &str) -> IncompleteMark {
+    IncompleteMark {
+        session_id: session_id.to_owned(),
+        reason: IncompleteReason::RecordingIncomplete,
+    }
+}
+
+async fn learn_marks(stand: &Stand, already: usize) {
+    stand.transport.script(&[Step::AcceptMarks]);
+    stand.sink.emit(B, critical("learn"));
+    stand.clock.advance(Duration::from_secs(1));
+    sent(stand, already + 1).await;
+    eventually("control to be known to take marks", || {
+        stand.sink.marks_understood()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_incomplete_recording_is_a_drop_until_control_says_it_takes_marks_and_a_mark_after() {
+    let stand = stand();
+    stand.sink.recording_incomplete(A);
+    stand.clock.advance(Duration::from_secs(1));
+    let before = sent(&stand, 1).await;
+    assert_eq!(reports(&before[0]), [(A.to_owned(), 1)]);
+    assert!(before[0].incomplete.is_empty());
+    eventually("the drop to be delivered", || {
+        stand.sink.counters().dropped == 1 && !stand.sink.marks_understood()
+    })
+    .await;
+    learn_marks(&stand, 1).await;
+    stand.sink.recording_incomplete(A);
+    stand.sink.recording_incomplete(A);
+    stand.clock.advance(Duration::from_secs(1));
+    let after = sent(&stand, 3).await;
+    assert_eq!(after[2].incomplete, [incomplete(A)]);
+    assert!(after[2].dropped.is_empty());
+    assert_eq!(stand.sink.counters().dropped, 1);
+}
+
+#[tokio::test]
+async fn a_new_connection_forgets_that_control_takes_marks_and_a_queued_mark_goes_as_a_drop() {
+    let stand = stand();
+    learn_marks(&stand, 0).await;
+    stand.sink.recording_incomplete(A);
+    let (events, receiver) = broadcast::channel(4);
+    let stop = CancellationToken::new();
+    let following = tokio::spawn(follow_connections(
+        receiver,
+        stand.sink.clone(),
+        stop.clone(),
+    ));
+    events.send(ClientEvent::Connected).unwrap();
+    eventually("the connection to reset the fact", || {
+        !stand.sink.marks_understood()
+    })
+    .await;
+    stand.clock.advance(Duration::from_secs(1));
+    let batches = sent(&stand, 2).await;
+    assert_eq!(reports(&batches[1]), [(A.to_owned(), 1)]);
+    assert!(batches[1].incomplete.is_empty());
+    stop.cancel();
+    soon("the follower to stop", following).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_control_that_refuses_the_marks_gets_the_batch_again_without_them_once_and_the_drops() {
+    let stand = stand();
+    learn_marks(&stand, 0).await;
+    stand.transport.script(&[
+        Step::Code(400, "invalid_request"),
+        Step::Code(400, "invalid_request"),
+    ]);
+    stand.sink.emit(A, critical("c1"));
+    stand.sink.recording_incomplete(B);
+    stand.clock.advance(Duration::from_secs(1));
+    let both = sent(&stand, 3).await;
+    assert_eq!(both[1].incomplete, [incomplete(B)]);
+    assert_eq!(labels(&both[1]), ["c1"]);
+    assert_eq!(labels(&both[2]), ["c1"]);
+    assert_eq!(seqs(&both[2]), seqs(&both[1]));
+    assert!(both[2].incomplete.is_empty() && both[2].dropped.is_empty());
+    eventually("the second refusal to drop the batch", || {
+        stand.sink.counters().refused == 1
+    })
+    .await;
+    stand.clock.advance(Duration::from_secs(1));
+    let drops = sent(&stand, 4).await;
+    assert_eq!(reports(&drops[3]), [(B.to_owned(), 1)]);
+    assert!(drops[3].incomplete.is_empty());
+    assert!(!stand.sink.marks_understood());
+}
+
+fn mark_ids(count: usize) -> Vec<String> {
+    (0..count).map(|index| format!("kx-{index:032x}")).collect()
+}
+
+#[tokio::test]
+async fn a_batch_retried_after_a_new_connection_carries_its_marks_as_drops() {
+    let stand = stand();
+    learn_marks(&stand, 0).await;
+    let gate = Arc::new(Notify::new());
+    stand.transport.script(&[Step::GateFail(gate.clone())]);
+    stand.sink.emit(A, critical("c1"));
+    stand.sink.recording_incomplete(B);
+    stand.clock.advance(Duration::from_secs(1));
+    let first = sent(&stand, 2).await;
+    assert_eq!(first[1].incomplete, [incomplete(B)]);
+    stand.sink.reconnected();
+    gate.notify_one();
+    eventually("the failure to be settled", || {
+        stand.sink.counters().failures == 1
+    })
+    .await;
+    stand.clock.advance(Duration::from_secs(120));
+    let retried = sent(&stand, 3).await;
+    assert_eq!(seqs(&retried[2]), seqs(&first[1]));
+    assert!(retried[2].incomplete.is_empty());
+    stand.clock.advance(Duration::from_secs(1));
+    let drops = sent(&stand, 4).await;
+    assert_eq!(reports(&drops[3]), [(B.to_owned(), 1)]);
+}
+
+#[tokio::test]
+async fn sixteen_marks_fill_a_batch_and_the_seventeenth_goes_in_the_next() {
+    let stand = stand();
+    learn_marks(&stand, 0).await;
+    stand.transport.standing(Step::AcceptMarks);
+    let ids = mark_ids(17);
+    for id in &ids {
+        stand.sink.recording_incomplete(id);
+    }
+    stand.clock.advance(Duration::from_secs(1));
+    let batches = sent(&stand, 3).await;
+    let named = |batch: &AgentEventBatch| -> Vec<String> {
+        batch
+            .incomplete
+            .iter()
+            .map(|mark| mark.session_id.clone())
+            .collect()
+    };
+    assert_eq!(named(&batches[1]), ids[..16]);
+    assert_eq!(named(&batches[2]), ids[16..]);
+}
+
+#[tokio::test]
+async fn marks_over_the_queue_bound_go_out_as_drops_and_none_is_lost() {
+    let stand = stand();
+    learn_marks(&stand, 0).await;
+    stand.transport.standing(Step::Hold);
+    for id in mark_ids(4100) {
+        stand.sink.recording_incomplete(&id);
+    }
+    let counters = stand.sink.counters();
+    assert_eq!((counters.dropped, counters.unreported), (4, 0));
+}
+
+#[tokio::test]
+async fn a_refused_session_loses_its_mark_and_the_rest_is_sent_once_without_a_loop() {
+    let stand = stand();
+    learn_marks(&stand, 0).await;
+    stand.transport.standing(Step::AcceptMarks);
+    let stranger = "kx-ffffffffffffffffffffffffffffffff";
+    stand
+        .transport
+        .script(&[Step::Refuse(vec![stranger.to_owned()])]);
+    stand.sink.recording_incomplete(stranger);
+    stand.sink.recording_incomplete(B);
+    stand.clock.advance(Duration::from_secs(1));
+    let batches = sent(&stand, 3).await;
+    assert_eq!(batches[1].incomplete.len(), 2);
+    assert_eq!(batches[2].incomplete, [incomplete(B)]);
+    let deadline = stand.clock.now() + Duration::from_secs(2);
+    assert!(soon("the flush", stand.sink.flush(B, deadline)).await);
+    assert_eq!(stand.transport.batches().len(), 3);
+}
+
+#[tokio::test]
+async fn after_a_refused_list_marks_wait_for_a_new_answer_that_takes_them() {
+    let stand = stand();
+    learn_marks(&stand, 0).await;
+    let gate = Arc::new(Notify::new());
+    stand
+        .transport
+        .script(&[Step::Code(400, "invalid_request"), Step::Gate(gate.clone())]);
+    stand.sink.emit(A, critical("c1"));
+    stand.sink.recording_incomplete(B);
+    stand.clock.advance(Duration::from_secs(1));
+    sent(&stand, 3).await;
+    assert!(!stand.sink.marks_understood());
+    stand.sink.recording_incomplete(A);
+    gate.notify_one();
+    stand.clock.advance(Duration::from_secs(1));
+    let batches = sent(&stand, 4).await;
+    assert!(batches[3].incomplete.is_empty());
+    let mut counted = reports(&batches[3]);
+    counted.sort();
+    assert_eq!(counted, [(A.to_owned(), 1), (B.to_owned(), 1)]);
+    assert!(!stand.sink.marks_understood());
+}
+
+async fn idle(stand: &Stand) {
+    stand.sink.emit(A, critical("settle"));
+    stand.clock.advance(Duration::from_secs(1));
+    let before = stand.sink.counters().sent;
+    eventually("the sink to go idle", || {
+        stand.sink.counters().sent > before && stand.sink.queue_len() == 0
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_drop_count_left_by_an_emit_wakes_an_idle_sink() {
+    let stand = stand();
+    idle(&stand).await;
+    stand.sink.emit(B, event("kube.unknown", "x", "y"));
+    stand.clock.advance(Duration::from_secs(1));
+    let batches = sent(&stand, 2).await;
+    assert_eq!(reports(&batches[1]), [(B.to_owned(), 1)]);
+}
+
+#[tokio::test]
+async fn a_mark_queued_while_its_session_is_refused_in_flight_is_dropped_with_it() {
+    let stand = stand();
+    learn_marks(&stand, 0).await;
+    let stranger = "kx-ffffffffffffffffffffffffffffffff";
+    let gate = Arc::new(Notify::new());
+    stand
+        .transport
+        .script(&[Step::GateRefuse(gate.clone(), vec![stranger.to_owned()])]);
+    stand.sink.emit(stranger, critical("in flight"));
+    stand.clock.advance(Duration::from_secs(1));
+    sent(&stand, 2).await;
+    stand.sink.recording_incomplete(stranger);
+    gate.notify_one();
+    eventually("the refusal to be settled", || {
+        stand.sink.rejected_sessions() == 1
+    })
+    .await;
+    stand.sink.emit(A, critical("after"));
+    stand.clock.advance(Duration::from_secs(1));
+    let batches = sent(&stand, 3).await;
+    assert_eq!(labels(&batches[2]), ["after"]);
+    assert!(batches[2].incomplete.is_empty());
 }

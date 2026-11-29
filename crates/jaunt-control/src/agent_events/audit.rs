@@ -289,6 +289,21 @@ impl DropReason {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IncompleteCause {
+    EventsDropped,
+    RecordingIncomplete,
+}
+
+impl IncompleteCause {
+    pub(crate) const fn code(self) -> &'static str {
+        match self {
+            IncompleteCause::EventsDropped => "events_dropped",
+            IncompleteCause::RecordingIncomplete => "recording_incomplete",
+        }
+    }
+}
+
 pub(crate) fn dropped(session: &Session, reason: DropReason, count: u64, suppressed: u64) {
     tracing::info!(
         target: "jaunt::audit",
@@ -319,14 +334,15 @@ pub(crate) fn refused(
     );
 }
 
-pub(crate) fn audit_incomplete(session: &Session, dropped_total: u64) {
+pub(crate) fn audit_incomplete(session: &Session, dropped_total: u64, cause: IncompleteCause) {
     tracing::info!(
         target: "jaunt::audit",
         event = "session.audit_incomplete",
         session_id = session.id.as_str(),
         user_id = session.user_id.as_str(),
         node_id = session.node_id.as_str(),
-        dropped_total
+        dropped_total,
+        reason = cause.code()
     );
 }
 
@@ -338,7 +354,9 @@ mod tests {
     use jaunt_proto::{AGENT_EVENT_NAMES, AgentEventValue};
     use jaunt_store::{Session, SessionKind, SessionOrigin, SessionState};
 
-    use super::{Accepted, DropReason, accepted, audit_incomplete, dropped, refused};
+    use super::{
+        Accepted, DropReason, IncompleteCause, accepted, audit_incomplete, dropped, refused,
+    };
     use crate::agent_events::catalog::{CONTROL_FIELDS, OBSERVED_AT, SERVICE};
 
     fn session() -> Session {
@@ -415,7 +433,7 @@ mod tests {
         );
         dropped(&session, DropReason::Budget, 3, 4);
         refused("n-1", "foreign_session", 2, 1, 5);
-        audit_incomplete(&session, 4);
+        audit_incomplete(&session, 4, IncompleteCause::EventsDropped);
         let events = capture.finish().await;
         assert_eq!(events.len(), AGENT_EVENT_NAMES.len() + 3);
         let named = |kind: EventType| {
@@ -461,5 +479,6 @@ mod tests {
         let incomplete = named(EventType::SessionAuditIncomplete);
         assert_eq!(incomplete.actor(), &Actor::User("u-1".to_owned()));
         assert_eq!(incomplete.int("dropped_total"), Some(4));
+        assert_eq!(incomplete.text("reason"), Some("events_dropped"));
     }
 }

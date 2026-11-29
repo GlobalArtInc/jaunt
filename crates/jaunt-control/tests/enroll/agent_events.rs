@@ -164,27 +164,30 @@ async fn a_session_that_is_not_an_authorized_service_session_of_this_node_refuse
     let ssh = ssh_session(&stand, &erin).await;
     let unauthorized = routed_id(harness, &alice, ServiceKind::Postgres, DB).await;
 
-    for (index, (bad, reason, in_dropped)) in [
-        (UNKNOWN, "unknown_session", false),
-        (foreign.as_str(), "foreign_session", false),
-        (foreign.as_str(), "foreign_session", true),
-        (ssh.as_str(), "ssh_session", false),
-        (unauthorized.as_str(), "not_authorized", false),
+    for (index, (bad, reason, place)) in [
+        (UNKNOWN, "unknown_session", "events"),
+        (foreign.as_str(), "foreign_session", "events"),
+        (foreign.as_str(), "foreign_session", "dropped"),
+        (foreign.as_str(), "foreign_session", "incomplete"),
+        (ssh.as_str(), "ssh_session", "events"),
+        (unauthorized.as_str(), "not_authorized", "events"),
     ]
     .into_iter()
     .enumerate()
     {
         harness.clock.advance(10);
         let mut body = batch(vec![event(&live, 1, "tcp.session.start", json!({}))]);
-        if in_dropped {
-            body["dropped"] = json!([{"session_id": bad, "count": 3}]);
-        } else {
-            body["events"].as_array_mut().unwrap().push(event(
+        match place {
+            "dropped" => body["dropped"] = json!([{"session_id": bad, "count": 3}]),
+            "incomplete" => {
+                body["incomplete"] = json!([{"session_id": bad, "reason": "recording_incomplete"}]);
+            }
+            _ => body["events"].as_array_mut().unwrap().push(event(
                 bad,
                 1,
                 "tcp.session.end",
                 json!({}),
-            ));
+            )),
         }
         start_recording();
         let reply = post(&stand, &stand.node_id, &body).await;
@@ -441,7 +444,7 @@ async fn query_and_error_texts_go_to_the_private_trail_and_secret_looking_ones_a
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
     assert_eq!(
         reply.json(),
-        json!({"accepted": 4, "dropped": 0, "withheld": 2})
+        json!({"accepted": 4, "dropped": 0, "withheld": 2, "incomplete_marks": true})
     );
     let recorded = take_recording();
     let queries = named(&recorded, "db.query");
@@ -1146,7 +1149,7 @@ async fn a_credential_in_a_lifecycle_text_is_withheld_and_counted() {
     let recorded = take_recording();
     assert_eq!(
         reply.json(),
-        json!({"accepted": 1, "dropped": 0, "withheld": 1})
+        json!({"accepted": 1, "dropped": 0, "withheld": 1, "incomplete_marks": true})
     );
     let written = named(&recorded, "db.session.start");
     assert_eq!(written[0]["application_name"], "[withheld]");
@@ -1211,8 +1214,54 @@ async fn queue_drops_reported_by_the_agent_are_written_and_mark_the_session_once
     let incomplete = named(&recorded, "session.audit_incomplete");
     assert_eq!(incomplete.len(), 1);
     assert_eq!(incomplete[0]["dropped_total"], "7");
+    assert_eq!(incomplete[0]["reason"], "events_dropped");
     assert_eq!(incomplete[0]["user_id"], alice.user_id);
     assert!(row(&stand.harness, &db).await.audit_incomplete);
+}
+
+fn incomplete_recording(session_id: &str) -> Value {
+    json!({"events": [], "dropped": [],
+           "incomplete": [{"session_id": session_id, "reason": "recording_incomplete"}]})
+}
+
+#[tokio::test]
+async fn an_incomplete_recording_marks_the_session_once_with_its_own_reason_and_drops_nothing() {
+    let stand = stand().await;
+    let alice = person(&stand.harness, "alice", &["ops"]).await;
+    let db = open(&stand, &alice, ServiceKind::Postgres, DB).await;
+    start_recording();
+    for _ in 0..3 {
+        let reply = post(&stand, &stand.node_id, &incomplete_recording(&db)).await;
+        assert_eq!(counts(&reply), (0, 0));
+        assert_eq!(reply.json()["incomplete_marks"], true);
+    }
+    stand.harness.clock.advance(10);
+    assert_eq!(
+        counts(&post(&stand, &stand.node_id, &report(&db, 2)).await),
+        (0, 0)
+    );
+    let recorded = take_recording();
+    let incomplete = named(&recorded, "session.audit_incomplete");
+    assert_eq!(incomplete.len(), 1);
+    assert_eq!(incomplete[0]["reason"], "recording_incomplete");
+    assert_eq!(incomplete[0]["dropped_total"], "0");
+    let dropped = named(&recorded, "agent.events.dropped");
+    assert_eq!(values(&dropped, "reason"), ["agent_queue"]);
+    assert_eq!(values(&dropped, "count"), ["2"]);
+    assert!(row(&stand.harness, &db).await.audit_incomplete);
+    assert_eq!(stand.harness.control.agent_event_mark_attempts(), 1);
+
+    let mut over = incomplete_recording(&db);
+    over["incomplete"] = Value::Array(vec![over["incomplete"][0].clone(); 17]);
+    for body in [
+        over,
+        incomplete_recording("../x"),
+        json!({"events": [], "dropped": [],
+               "incomplete": [{"session_id": db, "reason": "events_dropped"}]}),
+    ] {
+        let reply = post(&stand, &stand.node_id, &body).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{body}");
+    }
 }
 
 #[tokio::test]

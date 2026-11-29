@@ -4,7 +4,7 @@ from stand.layout import container
 
 from . import kube_exec, kube_kit as kit
 
-SPDY_REFUSAL = "exec and attach need kubectl 1.30 or newer when recording is required"
+SPDY_REFUSAL = "exec and attach over SPDY are refused while recording is required: this kubectl is older than 1.30 or fell back to SPDY after the API server refused the WebSocket exec; check your rights for pods/exec"
 PORT_FORWARD_LOCAL = 18080
 
 
@@ -14,7 +14,7 @@ def run_spdy(stand, report, state):
     with report.step("kubectl 1.29 (SPDY) exec is refused with 403 and a clear message while recordExec is on") as step:
         shown = kit.kubectl(stand, "alice", kube_exec.exec_argv(tty=False, stdin=False, command=("echo", "spdy-out")), binary="kubectl-1.29")
         step.expect(not shown.ok and "spdy-out" not in shown.out, shown.text())
-        step.expect(SPDY_REFUSAL in shown.err or "kubectl 1.30" in shown.err, shown.err.strip()[-300:])
+        step.expect(SPDY_REFUSAL in shown.err, shown.err.strip()[-300:])
         step.note(shown.err.strip().splitlines()[-1][:200])
 
     with report.step("audit: the refused SPDY exec is a kube.request with status 403 and no exec session") as step:

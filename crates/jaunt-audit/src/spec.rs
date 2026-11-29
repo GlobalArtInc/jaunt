@@ -383,7 +383,7 @@ events! {
     AgentEventsRefused => ("agent.events.refused", "agent.events.refused", ActorRule::Node("node_id"), NODE, None, None,
         [("reason", SHORT), ("events", INT), ("sessions", INT), ("suppressed", INT)]),
     SessionAuditIncomplete => ("session.audit_incomplete", "session.audit_incomplete", ActorRule::User("user_id"), NODE, SESSION, None,
-        [("dropped_total", INT)]),
+        [("dropped_total", INT), ("reason", SHORT)]),
     SessionChildCreated => ("session.child.created", "session.child.created", ActorRule::User("user_id"), NODE, SESSION, None,
         [("parent_session_id", ID), ("kind", SHORT), ("service", NAME), ("namespace", NAME), ("pod", HOST),
          ("container", NAME), ("tty", BOOL), ("record", BOOL), ("record_input", BOOL), ("serial", INT)]),

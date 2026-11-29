@@ -6,8 +6,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use jaunt_limits::LogThrottle;
 use jaunt_proto::{
     AGENT_EVENTS_MAX_BATCH, AGENT_EVENTS_MAX_BODY_BYTES, AGENT_EVENTS_MAX_DROPPED,
-    AGENT_EVENTS_MAX_REFUSED_SESSIONS, AgentEvent, AgentEventBatch, AgentEventValue, DroppedEvents,
-    agent_event_name,
+    AGENT_EVENTS_MAX_INCOMPLETE, AGENT_EVENTS_MAX_REFUSED_SESSIONS, AgentEvent, AgentEventBatch,
+    AgentEventValue, DroppedEvents, IncompleteMark, IncompleteReason, agent_event_name,
 };
 use jaunt_tunnel::{BoxFuture, ClientEvent, MAX_SESSION_ID_LEN};
 use tokio::sync::{Notify, broadcast, watch};
@@ -19,7 +19,10 @@ use crate::trust::{Sampler, spread};
 
 const BATCH_FRAME_BYTES: usize = 32;
 const REPORT_BYTES: usize = 128;
+const MARKS_FRAME_BYTES: usize = 16;
 const MAX_PENDING_REPORTS: usize = 4096;
+const MAX_PENDING_MARKS: usize = 4096;
+const MALFORMED_BODY: &str = "invalid_request";
 const MAX_REJECTED_SESSIONS: usize = 4096;
 const SEQ_PER_MILLISECOND: u64 = 1000;
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(300);
@@ -57,8 +60,12 @@ pub const SINK_LIMITS: SinkLimits = SinkLimits {
 
 impl SinkLimits {
     fn largest_event(&self) -> usize {
-        self.batch_bytes
-            .saturating_sub(BATCH_FRAME_BYTES + REPORT_BYTES * AGENT_EVENTS_MAX_DROPPED + 1)
+        self.batch_bytes.saturating_sub(
+            BATCH_FRAME_BYTES
+                + MARKS_FRAME_BYTES
+                + REPORT_BYTES * (AGENT_EVENTS_MAX_DROPPED + AGENT_EVENTS_MAX_INCOMPLETE)
+                + 1,
+        )
     }
 }
 
@@ -106,6 +113,7 @@ struct Pending {
 struct Held {
     events: Vec<Pending>,
     reports: Vec<DroppedEvents>,
+    marks: Vec<String>,
 }
 
 impl Held {
@@ -117,7 +125,19 @@ impl Held {
                 .map(|pending| pending.event.clone())
                 .collect(),
             dropped: self.reports.clone(),
+            incomplete: self
+                .marks
+                .iter()
+                .map(|session_id| IncompleteMark {
+                    session_id: session_id.clone(),
+                    reason: IncompleteReason::RecordingIncomplete,
+                })
+                .collect(),
         }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.events.is_empty() && self.reports.is_empty() && self.marks.is_empty()
     }
 }
 
@@ -131,6 +151,9 @@ struct State {
     bytes: usize,
     reports: HashMap<String, u64>,
     reports_since: Option<SystemTime>,
+    marks: Vec<String>,
+    marks_since: Option<SystemTime>,
+    marks_understood: bool,
     next_seq: u64,
     retry_at: Option<SystemTime>,
     attempt: u32,
@@ -168,6 +191,43 @@ impl State {
         self.reports_since.get_or_insert(now);
     }
 
+    fn mark(&mut self, session_id: &str, now: SystemTime) {
+        let known = self.marks.iter().any(|id| id == session_id)
+            || self
+                .held
+                .as_ref()
+                .is_some_and(|held| held.marks.iter().any(|id| id == session_id));
+        if known {
+            return;
+        }
+        if self.marks.len() >= MAX_PENDING_MARKS {
+            self.report(session_id, 1, now);
+            return;
+        }
+        self.marks.push(session_id.to_owned());
+        self.marks_since.get_or_insert(now);
+    }
+
+    fn demote_marks(&mut self, now: SystemTime) -> usize {
+        let mut demoted: Vec<String> = std::mem::take(&mut self.marks);
+        self.marks_since = None;
+        if let Some(held) = self.held.as_mut() {
+            demoted.append(&mut held.marks);
+            if held.is_empty() {
+                self.held = None;
+            }
+        }
+        let count = demoted.len();
+        for session_id in demoted {
+            self.report(&session_id, 1, now);
+        }
+        count
+    }
+
+    fn mark_count(&self) -> usize {
+        self.marks.len() + self.held.as_ref().map_or(0, |held| held.marks.len())
+    }
+
     fn release(&mut self, pending: &Pending) {
         self.events = self.events.saturating_sub(1);
         self.bytes = self.bytes.saturating_sub(pending.size);
@@ -190,12 +250,14 @@ impl State {
         self.critical.iter().any(queued)
             || self.noisy.iter().any(queued)
             || self.reports.contains_key(session_id)
+            || self.marks.iter().any(|id| id == session_id)
             || self.held.as_ref().is_some_and(|held| {
                 held.events.iter().any(queued)
                     || held
                         .reports
                         .iter()
                         .any(|report| report.session_id == session_id)
+                    || held.marks.iter().any(|id| id == session_id)
             })
     }
 
@@ -204,6 +266,7 @@ impl State {
             self.critical.front().map(|pending| pending.queued_at),
             self.noisy.front().map(|pending| pending.queued_at),
             self.reports_since,
+            self.marks_since,
         ]
         .into_iter()
         .flatten()
@@ -227,6 +290,14 @@ impl State {
         }
         if self.reports.is_empty() {
             self.reports_since = None;
+        }
+        if self.marks_understood && !self.marks.is_empty() {
+            let taken = self.marks.len().min(AGENT_EVENTS_MAX_INCOMPLETE);
+            held.marks = self.marks.drain(..taken).collect();
+            bytes += MARKS_FRAME_BYTES + REPORT_BYTES * taken;
+            if self.marks.is_empty() {
+                self.marks_since = None;
+            }
         }
         while held.events.len() < limits.batch_events {
             let next = self
@@ -255,7 +326,7 @@ impl State {
         if self.critical.is_empty() && self.noisy.is_empty() {
             self.flush_wanted = false;
         }
-        (!held.events.is_empty() || !held.reports.is_empty()).then_some(held)
+        (!held.is_empty()).then_some(held)
     }
 
     fn settle(&mut self) -> usize {
@@ -330,6 +401,7 @@ impl State {
             .iter()
             .map(|pending| pending.event.session_id.as_str())
             .chain(held.reports.iter().map(|report| report.session_id.as_str()))
+            .chain(held.marks.iter().map(String::as_str))
             .collect();
         let refused: HashSet<String> = named
             .iter()
@@ -350,6 +422,13 @@ impl State {
         held.events = kept;
         held.reports
             .retain(|report| !refused.contains(&report.session_id));
+        held.marks
+            .retain(|session_id| !refused.contains(session_id));
+        self.marks
+            .retain(|session_id| !refused.contains(session_id));
+        if self.marks.is_empty() {
+            self.marks_since = None;
+        }
         for queue in [&mut self.critical, &mut self.noisy] {
             let (gone, kept): (VecDeque<Pending>, VecDeque<Pending>) = queue
                 .drain(..)
@@ -366,7 +445,7 @@ impl State {
             self.release(&pending);
             self.reject(&pending.event.session_id, 1, now);
         }
-        if !held.events.is_empty() || !held.reports.is_empty() {
+        if !held.is_empty() {
             self.held = Some(held);
         }
         true
@@ -464,6 +543,12 @@ impl EventSink {
     }
 
     pub fn emit(&self, session_id: &str, event: SessionEvent) {
+        if self.admit(session_id, event) {
+            self.inner.wake.notify_one();
+        }
+    }
+
+    fn admit(&self, session_id: &str, event: SessionEvent) -> bool {
         let now = self.inner.clock.now();
         let known = agent_event_name(event.name);
         let mut wire = AgentEvent {
@@ -480,23 +565,23 @@ impl EventSink {
         state.forget_old_rejections(now, self.inner.limits.rejected_for);
         if session_id.is_empty() || session_id.len() > MAX_SESSION_ID_LEN {
             state.counters.unreported = state.counters.unreported.saturating_add(1);
-            return;
+            return false;
         }
         if state.still_rejected(session_id, now, self.inner.limits.rejected_for) {
             state.reject(session_id, 1, now);
-            return;
+            return false;
         }
         if state.unsupported {
             state.lose_unsupported(session_id, 1, now);
-            return;
+            return true;
         }
         let Some(known) = known else {
             state.report(session_id, 1, now);
-            return;
+            return true;
         };
         if size > self.inner.limits.largest_event() {
             state.report(session_id, 1, now);
-            return;
+            return true;
         }
         let limits = &self.inner.limits;
         while state.events + 1 > limits.queue_events
@@ -504,11 +589,11 @@ impl EventSink {
         {
             if !known.lifecycle {
                 state.report(session_id, 1, now);
-                return;
+                return true;
             }
             let Some(evicted) = state.evict_noisy() else {
                 state.report(session_id, 1, now);
-                return;
+                return true;
             };
             state.release(&evicted);
             let owner = evicted.event.session_id.clone();
@@ -527,8 +612,7 @@ impl EventSink {
         } else {
             state.noisy.push_back(pending);
         }
-        drop(state);
-        self.inner.wake.notify_one();
+        true
     }
 
     pub async fn flush(&self, session_id: &str, deadline: SystemTime) -> bool {
@@ -575,8 +659,31 @@ impl EventSink {
         self.inner.wake.notify_one();
     }
 
+    pub fn recording_incomplete(&self, session_id: &str) {
+        let now = self.inner.clock.now();
+        {
+            let mut state = self.state();
+            if !state.marks_understood {
+                drop(state);
+                self.lost(session_id, 1);
+                return;
+            }
+            if session_id.is_empty() || session_id.len() > MAX_SESSION_ID_LEN {
+                state.counters.unreported = state.counters.unreported.saturating_add(1);
+                return;
+            }
+            state.mark(session_id, now);
+        }
+        self.inner.wake.notify_one();
+    }
+
     pub fn session_ended(&self, session_id: &str) {
         self.state().rejected.remove(session_id);
+    }
+
+    #[cfg(test)]
+    pub fn marks_understood(&self) -> bool {
+        self.state().marks_understood
     }
 
     #[cfg(test)]
@@ -587,6 +694,7 @@ impl EventSink {
     pub fn reconnected(&self) {
         {
             let mut state = self.state();
+            state.marks_understood = false;
             if !state.unsupported {
                 return;
             }
@@ -657,7 +765,11 @@ impl EventSink {
     }
 
     fn take_batch(&self) -> Option<AgentEventBatch> {
+        let now = self.inner.clock.now();
         let mut state = self.state();
+        if !state.marks_understood {
+            state.demote_marks(now);
+        }
         if state.held.is_none() {
             let formed = state.form(&self.inner.limits);
             state.held = match formed {
@@ -675,6 +787,10 @@ impl EventSink {
     pub async fn run(self, stop: CancellationToken) {
         while self.ready(&stop).await {
             let Some(batch) = self.take_batch() else {
+                tokio::select! {
+                    () = stop.cancelled() => return,
+                    () = self.inner.wake.notified() => {}
+                }
                 continue;
             };
             let deadline = later(self.inner.clock.now(), self.inner.limits.send_timeout);
@@ -704,7 +820,8 @@ impl EventSink {
         state.sending = false;
         let events = u64::try_from(batch.events.len()).unwrap_or(u64::MAX);
         match sent {
-            Sent::Answer(Ok(EventsAnswer::Accepted(_))) => {
+            Sent::Answer(Ok(EventsAnswer::Accepted(answer))) => {
+                state.marks_understood = answer.incomplete_marks;
                 state.settle();
                 state.counters.sent = state.counters.sent.saturating_add(events);
                 state.attempt = 0;
@@ -721,17 +838,20 @@ impl EventSink {
                 }
             }
             Sent::Answer(Ok(EventsAnswer::SessionsRefused(named))) => {
+                let marks_before = state.mark_count();
                 let narrowed = state.refuse_sessions(&named, now);
                 if !narrowed {
                     let dropped = u64::try_from(state.settle()).unwrap_or(u64::MAX);
                     state.counters.refused = state.counters.refused.saturating_add(dropped);
                 }
+                let marks = marks_before.saturating_sub(state.mark_count());
                 state.attempt = 0;
                 drop(state);
                 tracing::warn!(
                     target: "jaunt::agent",
                     sessions = named.len(),
                     narrowed,
+                    marks,
                     "the control plane refused audit events of sessions it does not know for this node; their events were dropped and the rest is sent again"
                 );
             }
@@ -750,6 +870,8 @@ impl EventSink {
                 state.probe_at = Some(later(now, state.probe_wait));
                 state.attempt = 0;
                 state.retry_at = None;
+                state.marks_understood = false;
+                state.demote_marks(now);
                 state.lose_everything(now);
                 drop(state);
                 if first {
@@ -760,11 +882,31 @@ impl EventSink {
                 }
             }
             Sent::Answer(Err(ApiError::Status {
+                status: 400, code, ..
+            })) if code == MALFORMED_BODY && !batch.incomplete.is_empty() => {
+                state.marks_understood = false;
+                let demoted = state.demote_marks(now);
+                state.attempt = 0;
+                state.retry_at = None;
+                drop(state);
+                tracing::warn!(
+                    target: "jaunt::agent",
+                    demoted,
+                    "the control plane refused a batch that named sessions with an incomplete recording; they are sent again as dropped events and the batch is sent again without them"
+                );
+            }
+            Sent::Answer(Err(ApiError::Status {
                 status: status @ (400 | 413 | 422),
                 ..
             })) => {
                 let dropped = u64::try_from(state.settle()).unwrap_or(u64::MAX);
-                let reported: u64 = batch.dropped.iter().map(|report| report.count).sum();
+                let marks = u64::try_from(batch.incomplete.len()).unwrap_or(u64::MAX);
+                let reported: u64 = batch
+                    .dropped
+                    .iter()
+                    .map(|report| report.count)
+                    .sum::<u64>()
+                    .saturating_add(marks);
                 state.counters.refused = state.counters.refused.saturating_add(dropped);
                 state.counters.unreported = state.counters.unreported.saturating_add(reported);
                 state.attempt = 0;
@@ -774,6 +916,7 @@ impl EventSink {
                     status,
                     events,
                     reports = batch.dropped.len(),
+                    marks,
                     "the control plane refused a batch of audit events; it was dropped and is not sent again"
                 );
             }
@@ -860,6 +1003,109 @@ pub async fn follow_connections(
             }
             Ok(ClientEvent::Disconnected { .. } | ClientEvent::ConnectFailed(_)) => {}
             Err(broadcast::error::RecvError::Closed) => return,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::{Duration, SystemTime};
+
+    use jaunt_proto::{
+        AGENT_EVENTS_MAX_BODY_BYTES, AGENT_EVENTS_MAX_DROPPED, AGENT_EVENTS_MAX_INCOMPLETE,
+        AgentEvent, AgentEventBatch, AgentEventValue, DroppedEvents, IncompleteMark,
+        IncompleteReason,
+    };
+    use jaunt_tunnel::{BoxFuture, MAX_SESSION_ID_LEN};
+
+    use super::{
+        BATCH_FRAME_BYTES, EventSink, EventTransport, MARKS_FRAME_BYTES, REPORT_BYTES, SINK_LIMITS,
+    };
+    use crate::run::api::{ApiError, EventsAnswer};
+    use crate::testkit::ManualClock;
+
+    const SESSION: &str = "kx-0123456789abcdef0123456789abcdef";
+
+    struct Unused;
+
+    impl EventTransport for Unused {
+        fn send<'a>(
+            &'a self,
+            _batch: &'a AgentEventBatch,
+        ) -> BoxFuture<'a, Result<EventsAnswer, ApiError>> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    fn sink() -> EventSink {
+        let clock = ManualClock::new(SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000));
+        EventSink::new(Arc::new(Unused), clock, Arc::new(|| 1.0), SINK_LIMITS)
+    }
+
+    fn wire(value: &impl serde::Serialize) -> usize {
+        serde_json::to_vec(value).unwrap().len()
+    }
+
+    #[test]
+    fn the_largest_event_leaves_room_for_every_drop_count_and_mark_of_a_batch() {
+        let kept_for_marks = MARKS_FRAME_BYTES + REPORT_BYTES * AGENT_EVENTS_MAX_INCOMPLETE;
+        assert_eq!(kept_for_marks, 2064);
+        assert_eq!(
+            SINK_LIMITS.largest_event()
+                + BATCH_FRAME_BYTES
+                + REPORT_BYTES * AGENT_EVENTS_MAX_DROPPED
+                + kept_for_marks
+                + 1,
+            AGENT_EVENTS_MAX_BODY_BYTES
+        );
+        let id = "k".repeat(MAX_SESSION_ID_LEN);
+        let report = DroppedEvents {
+            session_id: id.clone(),
+            count: u64::MAX,
+        };
+        let mark = IncompleteMark {
+            session_id: id.clone(),
+            reason: IncompleteReason::RecordingIncomplete,
+        };
+        assert!(wire(&report) < REPORT_BYTES);
+        assert!(wire(&mark) < REPORT_BYTES);
+        let mut event = AgentEvent {
+            session_id: id,
+            seq: u64::MAX,
+            observed_at: i64::MIN,
+            name: "db.query".to_owned(),
+            fields: [("text".to_owned(), AgentEventValue::Text(String::new()))].into(),
+        };
+        let text = "q".repeat(SINK_LIMITS.largest_event() - wire(&event));
+        event
+            .fields
+            .insert("text".to_owned(), AgentEventValue::Text(text));
+        assert_eq!(wire(&event), SINK_LIMITS.largest_event());
+        let fullest = AgentEventBatch {
+            events: vec![event],
+            dropped: vec![report; AGENT_EVENTS_MAX_DROPPED],
+            incomplete: vec![mark; AGENT_EVENTS_MAX_INCOMPLETE],
+        };
+        assert!(wire(&fullest) <= AGENT_EVENTS_MAX_BODY_BYTES);
+    }
+
+    #[test]
+    fn a_pending_mark_always_forms_a_batch_whatever_control_is_known_to_take() {
+        for understood in [true, false] {
+            let sink = sink();
+            sink.state().marks_understood = true;
+            sink.recording_incomplete(SESSION);
+            sink.state().marks_understood = understood;
+            let batch = sink.take_batch().expect("a batch with the pending mark");
+            if understood {
+                assert_eq!(batch.incomplete.len(), 1);
+                assert!(batch.dropped.is_empty());
+            } else {
+                assert!(batch.incomplete.is_empty());
+                assert_eq!(batch.dropped.len(), 1);
+                assert_eq!(batch.dropped[0].count, 1);
+            }
         }
     }
 }

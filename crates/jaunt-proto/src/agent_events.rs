@@ -7,6 +7,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 pub const AGENT_EVENTS_PATH: &str = "/v1/agent/events";
 pub const AGENT_EVENTS_MAX_BATCH: usize = 256;
 pub const AGENT_EVENTS_MAX_DROPPED: usize = 256;
+pub const AGENT_EVENTS_MAX_INCOMPLETE: usize = 16;
 pub const AGENT_EVENTS_MAX_BODY_BYTES: usize = 256 * 1024;
 pub const AGENT_EVENTS_MAX_REFUSED_SESSIONS: usize = 64;
 pub const AGENT_EVENTS_INVALID_SESSION: &str = "invalid_session";
@@ -165,11 +166,26 @@ pub struct DroppedEvents {
     pub count: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IncompleteReason {
+    RecordingIncomplete,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IncompleteMark {
+    pub session_id: String,
+    pub reason: IncompleteReason,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentEventBatch {
     pub events: Vec<AgentEvent>,
     pub dropped: Vec<DroppedEvents>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incomplete: Vec<IncompleteMark>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,6 +194,8 @@ pub struct AgentEventsAccepted {
     pub dropped: u64,
     #[serde(default)]
     pub withheld: u64,
+    #[serde(default)]
+    pub incomplete_marks: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -192,7 +210,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        AGENT_EVENT_NAMES, AgentEventBatch, AgentEventKind, AgentEventValue, agent_event_name,
+        AGENT_EVENT_NAMES, AgentEventBatch, AgentEventKind, AgentEventValue, IncompleteMark,
+        IncompleteReason, agent_event_name,
     };
 
     fn batch(event: serde_json::Value) -> serde_json::Value {
@@ -241,6 +260,42 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_marks_are_optional_left_out_when_empty_and_take_only_known_reasons() {
+        let plain: AgentEventBatch = serde_json::from_value(batch(event())).unwrap();
+        assert!(plain.incomplete.is_empty());
+        let wire = serde_json::to_value(&plain).unwrap();
+        assert!(wire.get("incomplete").is_none(), "{wire}");
+        let marked = AgentEventBatch {
+            incomplete: vec![IncompleteMark {
+                session_id: "kx-1".to_owned(),
+                reason: IncompleteReason::RecordingIncomplete,
+            }],
+            ..plain
+        };
+        let wire = serde_json::to_value(&marked).unwrap();
+        assert_eq!(
+            wire["incomplete"],
+            json!([{"session_id": "kx-1", "reason": "recording_incomplete"}])
+        );
+        assert_eq!(
+            serde_json::from_value::<AgentEventBatch>(wire.clone()).unwrap(),
+            marked
+        );
+        for bad in [
+            json!([{"session_id": "kx-1", "reason": "events_dropped"}]),
+            json!([{"session_id": "kx-1"}]),
+            json!([{"session_id": "kx-1", "reason": "recording_incomplete", "count": 1}]),
+        ] {
+            let mut forged = wire.clone();
+            forged["incomplete"] = bad.clone();
+            assert!(
+                serde_json::from_value::<AgentEventBatch>(forged).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
     fn field_values_of_another_shape_parse_as_invalid_instead_of_failing_the_batch() {
         let mut odd = event();
         odd["fields"] = json!({
@@ -272,12 +327,13 @@ mod tests {
         assert_eq!(newer.sessions, ["a"]);
         let older: super::AgentEventsAccepted =
             serde_json::from_value(json!({"accepted": 1, "dropped": 2})).unwrap();
-        assert_eq!(older.withheld, 0);
-        let newer: super::AgentEventsAccepted = serde_json::from_value(
-            json!({"accepted": 1, "dropped": 0, "withheld": 3, "later": true}),
-        )
+        assert_eq!((older.withheld, older.incomplete_marks), (0, false));
+        let newer: super::AgentEventsAccepted = serde_json::from_value(json!(
+            {"accepted": 1, "dropped": 0, "withheld": 3, "incomplete_marks": true, "later": true}
+        ))
         .unwrap();
         assert_eq!((newer.accepted, newer.withheld), (1, 3));
+        assert!(newer.incomplete_marks);
         for partial in [
             json!({}),
             json!({"later": true}),

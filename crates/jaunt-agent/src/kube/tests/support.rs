@@ -717,11 +717,25 @@ async fn switch(state: &ApiState, mut request: Request<Incoming>) -> Response<Te
 pub struct CapturedEvents {
     batches: Mutex<Vec<AgentEventBatch>>,
     hold: AtomicBool,
+    marks: AtomicBool,
 }
 
 impl CapturedEvents {
     pub fn hold(&self) {
         self.hold.store(true, Ordering::SeqCst);
+    }
+
+    pub fn understand_marks(&self) {
+        self.marks.store(true, Ordering::SeqCst);
+    }
+
+    pub fn incomplete(&self) -> Vec<jaunt_proto::IncompleteMark> {
+        self.batches
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|batch| batch.incomplete.clone())
+            .collect()
     }
 
     pub fn events(&self) -> Vec<AgentEvent> {
@@ -760,12 +774,14 @@ impl EventTransport for CapturedEvents {
             self.batches.lock().unwrap().push(batch.clone());
         }
         let accepted = batch.events.len() as u64;
+        let incomplete_marks = self.marks.load(Ordering::SeqCst);
         Box::pin(async move {
             if hold {
                 std::future::pending::<()>().await;
             }
             Ok(EventsAnswer::Accepted(AgentEventsAccepted {
                 accepted,
+                incomplete_marks,
                 ..AgentEventsAccepted::default()
             }))
         })

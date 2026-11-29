@@ -1,5 +1,5 @@
 use jaunt_kube::{Direction, RECEIVER_MAX_PAYLOAD_BYTES};
-use jaunt_proto::{AgentEventValue, ServiceOutcome};
+use jaunt_proto::{AgentEventValue, IncompleteReason, ServiceOutcome};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 use super::exec_support::{
@@ -310,7 +310,7 @@ async fn a_grant_to_record_that_cannot_be_kept_ends_the_child_before_the_api_is_
     assert_eq!(status, 503, "{body}");
     let (status, body) = refused(&kube, access(false), &spdy(&tty_exec())).await;
     assert_eq!(status, 403, "{body}");
-    assert!(message(&body).contains("kubectl 1.30"), "{body}");
+    assert!(message(&body).contains("pods/exec"), "{body}");
     assert_eq!(kube.api.connections_accepted(), 0);
     eventually("both children to end", || kube.children.ends().len() == 2).await;
     for end in kube.children.ends() {
@@ -696,6 +696,57 @@ async fn a_client_that_keeps_writing_after_the_api_server_left_does_not_keep_the
     let child = child_of(&kube).await;
     assert!(!stored(&kube, &child).await.incomplete);
     assert_eq!(opened.session.finished().await, ServiceOutcome::Closed);
+}
+
+#[tokio::test]
+async fn a_malformed_resize_keeps_the_exec_running_and_reports_an_incomplete_recording_not_a_drop()
+{
+    let kube = Kube::new().await;
+    kube.captured.understand_marks();
+    let mut opened = upgraded(&kube, access(true), &websocket(&tty_exec(), OFFER, "")).await;
+    kube.events_settled("kube.exec.start", 1).await;
+    eventually("control to be known to take incomplete marks", || {
+        kube.sink.marks_understood()
+    })
+    .await;
+    let sent = [client_frame(4, b"{not a size}"), client_frame(0, AFTER)].concat();
+    send(&mut opened.client, &sent).await;
+    let mut seen = vec![0_u8; sent.len()];
+    soon(
+        "the frames at the API server",
+        opened.server.read_exact(&mut seen),
+    )
+    .await
+    .unwrap();
+    assert_eq!(seen, sent);
+    send(&mut opened.server, &server_frame(3, STATUS_OK)).await;
+    Frames::new(Direction::ServerToClient)
+        .next(&mut opened.client)
+        .await;
+    assert_eq!(opened.close().await, ServiceOutcome::Closed);
+    let child = child_of(&kube).await;
+    assert!(stored(&kube, &child).await.incomplete);
+    let end = kube.events_settled("kube.exec.end", 1).await;
+    assert_eq!(
+        end[0].fields.get("recording_incomplete"),
+        Some(&AgentEventValue::Bool(true))
+    );
+    eventually("the incomplete recording to be reported", || {
+        kube.captured
+            .incomplete()
+            .iter()
+            .any(|mark| mark.session_id == child)
+    })
+    .await;
+    let marks = kube.captured.incomplete();
+    assert_eq!(marks.len(), 1);
+    assert_eq!(marks[0].reason, IncompleteReason::RecordingIncomplete);
+    assert!(
+        kube.captured
+            .dropped()
+            .iter()
+            .all(|report| report.session_id != child)
+    );
 }
 
 #[tokio::test]

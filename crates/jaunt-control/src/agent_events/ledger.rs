@@ -4,6 +4,8 @@ use std::time::Duration;
 
 use jaunt_limits::LogThrottle;
 
+use super::audit::IncompleteCause;
+
 pub(crate) const NOISY_PER_HOUR: u32 = 10_000;
 pub(crate) const EXEC_PER_HOUR: u32 = 5_000;
 pub(crate) const PROTOCOL_ERRORS_PER_HOUR: u32 = 20;
@@ -120,6 +122,7 @@ struct Entry {
     started: bool,
     ended: bool,
     dropped_total: u64,
+    cause: Option<IncompleteCause>,
     needs_mark: bool,
     needs_event: bool,
     ended_at: Option<i64>,
@@ -137,6 +140,7 @@ impl Entry {
             started: false,
             ended: false,
             dropped_total: 0,
+            cause: None,
             needs_mark: false,
             needs_event: false,
             ended_at: None,
@@ -314,6 +318,20 @@ impl Ledger {
     ) {
         self.with_entry(id, ended_at, now, |entry| {
             entry.dropped_total = entry.dropped_total.saturating_add(count);
+            if count > 0 {
+                entry.cause.get_or_insert(IncompleteCause::EventsDropped);
+            }
+            if mark {
+                entry.needs_mark = true;
+            }
+        });
+    }
+
+    pub(crate) fn note_incomplete(&self, id: &str, mark: bool, ended_at: Option<i64>, now: i64) {
+        self.with_entry(id, ended_at, now, |entry| {
+            entry
+                .cause
+                .get_or_insert(IncompleteCause::RecordingIncomplete);
             if mark {
                 entry.needs_mark = true;
             }
@@ -339,11 +357,14 @@ impl Ledger {
         }
     }
 
-    pub(crate) fn claim_event(&self, id: &str) -> Option<u64> {
+    pub(crate) fn claim_event(&self, id: &str) -> Option<(u64, IncompleteCause)> {
         let mut entries = self.lock();
         let entry = entries.get_mut(id).filter(|entry| entry.needs_event)?;
         entry.needs_event = false;
-        Some(entry.dropped_total)
+        Some((
+            entry.dropped_total,
+            entry.cause.unwrap_or(IncompleteCause::EventsDropped),
+        ))
     }
 
     pub(crate) fn deferred_events(&self, now: i64, limit: usize) -> Vec<String> {
@@ -425,7 +446,7 @@ impl Ledger {
 mod tests {
     use super::{
         Budget, Charge, ENDED_GRACE_SECS, Edge, FORGET_AFTER_END_SECS, Gate, IDLE_LIMIT_SECS,
-        Ledger, Verdict,
+        IncompleteCause, Ledger, Verdict,
     };
 
     const NOW: i64 = 1_800_000_000;
@@ -629,6 +650,34 @@ mod tests {
     }
 
     #[test]
+    fn the_first_cause_of_an_incomplete_audit_is_kept_and_a_later_one_changes_nothing() {
+        let ledger = Ledger::new();
+        ledger.note_incomplete("r", true, None, NOW);
+        ledger.note_dropped("r", 2, true, None, NOW);
+        ledger.note_incomplete("r", true, None, NOW);
+        ledger.defer_event("r");
+        assert_eq!(
+            ledger.claim_event("r"),
+            Some((2, IncompleteCause::RecordingIncomplete))
+        );
+        ledger.note_dropped("d", 0, true, None, NOW);
+        ledger.note_dropped("d", 1, true, None, NOW);
+        ledger.note_incomplete("d", true, None, NOW);
+        ledger.defer_event("d");
+        assert_eq!(
+            ledger.claim_event("d"),
+            Some((1, IncompleteCause::EventsDropped))
+        );
+        ledger.note_incomplete("only", true, None, NOW);
+        assert_eq!(ledger.pending_mark("only"), Some(0));
+        ledger.defer_event("only");
+        assert_eq!(
+            ledger.claim_event("only"),
+            Some((0, IncompleteCause::RecordingIncomplete))
+        );
+    }
+
+    #[test]
     fn drops_wait_for_a_mark_and_a_deferred_event_until_each_is_settled() {
         let ledger = Ledger::new();
         assert_eq!(ledger.pending_mark("s"), None);
@@ -640,7 +689,10 @@ mod tests {
         assert_eq!(ledger.pending_mark("s"), None);
         assert_eq!(ledger.claim_event("s"), None);
         ledger.defer_event("s");
-        assert_eq!(ledger.claim_event("s"), Some(7));
+        assert_eq!(
+            ledger.claim_event("s"),
+            Some((7, IncompleteCause::EventsDropped))
+        );
         assert_eq!(ledger.claim_event("s"), None);
         assert_eq!(ledger.claim_event("unknown"), None);
         ledger.note_dropped("s", u64::MAX, true, None, NOW);
@@ -723,7 +775,10 @@ mod tests {
         offered.dedup();
         assert_eq!(offered, ["a", "b", "c"]);
         assert!(!first.contains(&second[0]));
-        assert_eq!(ledger.claim_event("c"), Some(0));
+        assert_eq!(
+            ledger.claim_event("c"),
+            Some((0, IncompleteCause::EventsDropped))
+        );
         let mut rest = ledger.deferred_events(NOW + 10, 10);
         rest.sort();
         assert_eq!(rest, ["a", "b"]);

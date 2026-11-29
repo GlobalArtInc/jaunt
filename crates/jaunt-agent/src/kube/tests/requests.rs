@@ -224,7 +224,7 @@ async fn upgrades_and_other_methods_get_a_status_and_never_reach_the_api() {
                 &format!("{}Connection: Upgrade\r\nUpgrade: SPDY/3.1\r\n", host()),
             ),
             403,
-            "kubectl 1.30 or newer",
+            "check your rights for pods/exec",
         ),
         (
             get(

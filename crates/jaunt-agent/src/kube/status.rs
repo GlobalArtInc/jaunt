@@ -15,7 +15,7 @@ const METHOD: &str = "this request method is not supported through Jaunt";
 const UPGRADE_UNSUPPORTED: &str = "only exec, attach and port-forward of a pod can be upgraded through Jaunt, over HTTP/1.1 with WebSocket or SPDY/3.1";
 const UPGRADE_MALFORMED: &str = "the upgrade request is malformed: it needs Connection: Upgrade, exactly one Upgrade token, no request body, and GET for WebSocket";
 const SUBPROTOCOL: &str = "the WebSocket upgrade offers no subprotocol Jaunt can relay: exec and attach need v5.channel.k8s.io or v4.channel.k8s.io, port-forward needs SPDY/3.1+portforward.k8s.io";
-const SPDY_RECORDED: &str = "exec and attach need kubectl 1.30 or newer when recording is required";
+const SPDY_RECORDED: &str = "exec and attach over SPDY are refused while recording is required: this kubectl is older than 1.30 or fell back to SPDY after the API server refused the WebSocket exec; check your rights for pods/exec";
 const RECORDER: &str =
     "the session recorder cannot start, so exec and attach are refused; try again later";
 const TARGET: &str = "the namespace, pod or container of this exec is not a valid Kubernetes name";

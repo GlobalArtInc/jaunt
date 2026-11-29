@@ -241,7 +241,7 @@ constant of the agent (`KUBE_LIMITS`), not a setting, and the recorder keeps up 
 - Jaunt has no deny by namespace or resource: a deny rule selects clusters, Kubernetes groups and users, so the deny steps use
   those. The deny of a cluster is a closed connection (`Unable to connect to the server: unexpected EOF`), not an HTTP 403.
 - `kubectl` 1.35 falls back to SPDY when the WebSocket upgrade is refused with 403 by the API server (an RBAC refusal of exec). The
-  fallback is then refused by Jaunt, so the user reads `exec and attach need kubectl 1.30 or newer when recording is required`
+  fallback is then refused by Jaunt, so the user reads `exec and attach over SPDY are refused while recording is required: this kubectl is older than 1.30 or fell back to SPDY after the API server refused the WebSocket exec; check your rights for pods/exec`
   instead of the RBAC message.
 - The k3s stand has run only under podman on macOS; the hosted job has not run yet.
 - The `--kube` run does not call `hygiene.finish` (it stops every container and sweeps all logs for ERROR lines and secrets). The Kubernetes scenario does its own sweep of the jauntd log and the log of the agent pod, and the agents on `node-a` and `node-b` are not swept.
