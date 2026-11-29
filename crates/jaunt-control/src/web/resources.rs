@@ -9,7 +9,8 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jaunt_policy::{AdminPermission, Identity, PolicySet, ResourceInfo};
 use jaunt_store::{
-    Node, NodeState, RevocationKind, Service, ServiceKind, ServiceState, StoreError, User,
+    Node, NodeState, RevocationKind, Service, ServiceKind, ServiceRejection, ServiceState,
+    StoreError, User,
 };
 use serde::Serialize;
 
@@ -76,6 +77,8 @@ enum Shown {
     Offline,
     Pending,
     Removed,
+    Rejected,
+    ChangeRejected,
 }
 
 impl Shown {
@@ -85,6 +88,8 @@ impl Shown {
             Shown::Offline => "offline",
             Shown::Pending => "pending",
             Shown::Removed => "removed",
+            Shown::Rejected => "rejected",
+            Shown::ChangeRejected => "change_rejected",
         }
     }
 
@@ -94,6 +99,8 @@ impl Shown {
             "offline" => Some(Shown::Offline),
             "pending" => Some(Shown::Pending),
             "removed" => Some(Shown::Removed),
+            "rejected" => Some(Shown::Rejected),
+            "change_rejected" => Some(Shown::ChangeRejected),
             _ => None,
         }
     }
@@ -147,6 +154,8 @@ struct AdminFields {
     address_hint: Option<String>,
     last_seen_at: Option<i64>,
     flags: Vec<&'static str>,
+    in_sync: Option<bool>,
+    rejection_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -205,6 +214,7 @@ struct PendingBody {
 struct Inventory {
     nodes: Vec<Node>,
     services: Vec<Service>,
+    rejections: Vec<ServiceRejection>,
     revoked: BTreeSet<String>,
     last_seen: BTreeMap<String, i64>,
     truncated: bool,
@@ -363,6 +373,7 @@ struct Slot<'a> {
     approved: Option<&'a Service>,
     pending: Option<&'a Service>,
     removed: Option<&'a Service>,
+    rejection: Option<&'a ServiceRejection>,
 }
 
 fn admin_node_row(viewer: &Viewer<'_>, inventory: &Inventory, node: &Node) -> Row {
@@ -416,6 +427,8 @@ fn admin_node_row(viewer: &Viewer<'_>, inventory: &Inventory, node: &Node) -> Ro
                 address_hint: None,
                 last_seen_at,
                 flags,
+                in_sync: None,
+                rejection_id: None,
             }),
         },
     }
@@ -432,10 +445,15 @@ fn admin_service_row(
     let revoked = inventory.revoked.contains(&host.id);
     let connected_at = viewer.connected_since(host);
     let host_active = host.state == NodeState::Active;
+    let change_rejected = slot
+        .rejection
+        .filter(|_| primary.state == ServiceState::Approved && !primary.in_sync)
+        .filter(|_| slot.pending.is_none());
     let state = match primary.state {
         _ if !host_active => Shown::Removed,
         ServiceState::Removed => Shown::Removed,
         ServiceState::Pending => Shown::Pending,
+        ServiceState::Approved if change_rejected.is_some() => Shown::ChangeRejected,
         ServiceState::Approved => shown_for_presence(connected_at.is_some() && primary.announced),
     };
     let usable = host_active && !revoked && primary.state == ServiceState::Approved;
@@ -485,9 +503,44 @@ fn admin_service_row(
                 address_hint: primary.address_hint.clone(),
                 last_seen_at,
                 flags,
+                in_sync: Some(primary.in_sync),
+                rejection_id: change_rejected.map(|rejection| rejection.id.clone()),
             }),
         },
     })
+}
+
+fn admin_rejected_row(inventory: &Inventory, host: &Node, rejection: &ServiceRejection) -> Row {
+    let kind = Kind::of(rejection.kind);
+    Row {
+        key: SortKey {
+            name: rejection.name.clone(),
+            kind,
+            id: rejection.id.clone(),
+        },
+        state: Shown::Rejected,
+        body: RowBody {
+            kind: kind.as_str(),
+            name: rejection.name.clone(),
+            labels: rejection.labels.clone(),
+            state: Shown::Rejected.as_str(),
+            connect: None,
+            admin: Some(AdminFields {
+                id: rejection.id.clone(),
+                revoked: inventory.revoked.contains(&host.id),
+                host: Some(HostBody {
+                    id: host.id.clone(),
+                    name: host.name.clone(),
+                }),
+                hostname: None,
+                address_hint: rejection.address_hint.clone(),
+                last_seen_at: Some(rejection.last_announced_at),
+                flags: Vec::new(),
+                in_sync: None,
+                rejection_id: Some(rejection.id.clone()),
+            }),
+        },
+    }
 }
 
 fn admin_rows(viewer: &Viewer<'_>, inventory: &Inventory) -> Vec<Row> {
@@ -534,6 +587,19 @@ fn admin_rows(viewer: &Viewer<'_>, inventory: &Inventory) -> Vec<Row> {
                 }
             }
         }
+    }
+    for rejection in &inventory.rejections {
+        if let Some(host) = nodes.get(rejection.node_id.as_str()) {
+            rows.push(admin_rejected_row(inventory, host, rejection));
+        }
+        slots
+            .entry((
+                rejection.node_id.as_str(),
+                rejection.kind,
+                rejection.name.as_str(),
+            ))
+            .or_default()
+            .rejection = Some(rejection);
     }
     for ((node_id, kind, name), slot) in &slots {
         let Some(host) = nodes.get(node_id) else {
@@ -678,6 +744,20 @@ async fn load(control: &Control, admin: bool, removed: bool) -> Result<Inventory
         services.truncate(service_cap as usize);
         truncated = true;
     }
+    let rejections = if admin {
+        let mut rejections = control
+            .store
+            .services()
+            .current_rejections(service_cap.saturating_add(1))
+            .await?;
+        if rejections.len() > service_cap as usize {
+            rejections.truncate(service_cap as usize);
+            truncated = true;
+        }
+        rejections
+    } else {
+        Vec::new()
+    };
     let revoked = revoked_nodes(control, &nodes).await?;
     let last_seen = if admin {
         let ids: Vec<String> = nodes.iter().map(|node| node.id.clone()).collect();
@@ -688,6 +768,7 @@ async fn load(control: &Control, admin: bool, removed: bool) -> Result<Inventory
     Ok(Inventory {
         nodes,
         services,
+        rejections,
         revoked,
         last_seen,
         truncated,

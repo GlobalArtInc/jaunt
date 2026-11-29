@@ -5,6 +5,7 @@ use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool, Transaction};
 use uuid::Uuid;
 
 use crate::StoreError;
+use crate::service_rejections::DELETE_FOR_NODE;
 
 pub type Labels = BTreeMap<String, String>;
 
@@ -316,6 +317,7 @@ impl Nodes {
         };
         let node = node_from_row(&row)?;
         reject_unclaimed_enrollments(&mut tx, &node.id).await?;
+        forget_rejections(&mut tx, &node.id).await?;
         tx.commit().await?;
         Ok(Some(node))
     }
@@ -339,6 +341,7 @@ impl Nodes {
         };
         let node = node_from_row(&row)?;
         reject_unclaimed_enrollments(&mut tx, &node.id).await?;
+        forget_rejections(&mut tx, &node.id).await?;
         tx.commit().await?;
         Ok(Some(node))
     }
@@ -581,6 +584,17 @@ pub(crate) async fn reject_unclaimed_enrollments(
     node_id: &str,
 ) -> Result<(), StoreError> {
     sqlx::query(REJECT_UNCLAIMED_FOR_NODE)
+        .bind(node_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn forget_rejections(
+    tx: &mut Transaction<'_, Sqlite>,
+    node_id: &str,
+) -> Result<(), StoreError> {
+    sqlx::query(DELETE_FOR_NODE)
         .bind(node_id)
         .execute(&mut **tx)
         .await?;

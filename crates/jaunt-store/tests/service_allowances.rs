@@ -5,7 +5,7 @@ use jaunt_store::{
     AnnounceOutcome, Announced, AnnouncedService, Announcement, JoinEnrollment, JoinOutcome,
     JoinToken, Labels, NameScope, NewJoinToken, RevisionChange, Service, ServiceApproval,
     ServiceApproveOutcome, ServiceChange, ServiceDecision, ServiceDecisionOutcome, ServiceKind,
-    ServiceQuery, ServiceState, Store,
+    ServiceQuery, ServiceRejectOutcome, ServiceState, Store,
 };
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{Row, SqlitePool};
@@ -603,7 +603,7 @@ async fn an_administrator_decision_ends_the_allowance_of_that_service_only() {
         .unwrap();
 
     assert!(matches!(removed, ServiceDecisionOutcome::Done(_)));
-    assert!(matches!(rejected, ServiceDecisionOutcome::Done(_)));
+    assert!(matches!(rejected, ServiceRejectOutcome::Rejected(_)));
     assert_eq!(f.allowance_names(&node).await, ["prod-us"]);
     let again = f
         .announce(

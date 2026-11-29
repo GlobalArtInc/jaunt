@@ -6,6 +6,11 @@ use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool, Transaction};
 use uuid::Uuid;
 
 use crate::nodes::{Labels, labels_to_text};
+use crate::service_rejections::{
+    self, CURRENT_ALL, FORGET, ForgetOutcome, ForgottenRejection, MAX_REJECTION_PAGE,
+    RejectedService, RejectionCursor, RejectionPage, RejectionQuery, RequestedRevision,
+    SELECT_FOR_NODE, ServiceRejectOutcome, ServiceRejection, rejection_from_row,
+};
 use crate::{BEGIN_WRITE, StoreError};
 
 pub const MAX_SERVICE_PAGE: u32 = 200;
@@ -338,14 +343,14 @@ const APPROVE: &str = concat!(
 );
 
 const REJECT: &str = concat!(
-    "UPDATE services SET state = 'removed', decided_by = ?, decided_at = ? \
-     WHERE id = ? AND state = 'pending' RETURNING ",
+    "UPDATE services SET state = 'removed', outcome = 'rejected', decided_by = ?, \
+     decided_at = ? WHERE id = ? AND state = 'pending' RETURNING ",
     service_columns!()
 );
 
 const REMOVE: &str = concat!(
-    "UPDATE services SET state = 'removed', decided_by = ?, decided_at = ? \
-     WHERE id = ? AND state = 'approved' RETURNING ",
+    "UPDATE services SET state = 'removed', outcome = 'removed', decided_by = ?, \
+     decided_at = ? WHERE id = ? AND state = 'approved' RETURNING ",
     service_columns!()
 );
 
@@ -401,6 +406,12 @@ const REVISIONS: &str = concat!(
     " FROM services WHERE node_id = ? AND kind = ? AND name = ? ORDER BY revision DESC LIMIT ?"
 );
 
+const APPROVED_IN_SLOT: &str = concat!(
+    "SELECT ",
+    service_columns!(),
+    " FROM services WHERE node_id = ? AND kind = ? AND name = ? AND state = 'approved'"
+);
+
 const COUNT_PENDING: &str = "SELECT COUNT(*) AS pending FROM services s \
     WHERE s.state = 'pending' \
     AND EXISTS (SELECT 1 FROM nodes n WHERE n.id = s.node_id AND n.state = 'active')";
@@ -414,6 +425,11 @@ struct Grant {
 struct Slot {
     approved: Option<Service>,
     pending: Option<Service>,
+}
+
+enum Closing {
+    Closed(Transaction<'static, Sqlite>, Box<Service>),
+    Refused(ServiceDecisionOutcome),
 }
 
 #[derive(Clone)]
@@ -498,6 +514,7 @@ impl Services {
             )
             .await?;
         }
+        service_rejections::clear_unannounced(&mut tx, announcement.node_id, &seen).await?;
 
         for slot in slots.into_values() {
             if let Some(approved) = slot.approved.filter(|approved| approved.announced) {
@@ -519,13 +536,7 @@ impl Services {
                     .push(ServiceChange::Withdrawn(service_from_row(&row)?));
             }
         }
-        let counts = sqlx::query(LIVE_COUNTS)
-            .bind(announcement.node_id)
-            .fetch_one(&mut *tx)
-            .await?;
-        let live: i64 = counts.try_get("live")?;
-        let pending: i64 = counts.try_get("pending")?;
-        if live > MAX_LIVE_SERVICES_PER_NODE || pending > MAX_PENDING_SERVICES_PER_NODE {
+        if over_caps(&mut tx, announcement.node_id).await? {
             tx.rollback().await?;
             return Ok(AnnounceOutcome::TooMany);
         }
@@ -609,22 +620,47 @@ impl Services {
     pub async fn reject(
         &self,
         decision: &ServiceDecision<'_>,
-    ) -> Result<ServiceDecisionOutcome, StoreError> {
-        self.decide(REJECT, decision).await
+    ) -> Result<ServiceRejectOutcome, StoreError> {
+        let (mut tx, service) = match self.close(REJECT, decision).await? {
+            Closing::Closed(tx, service) => (tx, *service),
+            Closing::Refused(ServiceDecisionOutcome::WrongState(state)) => {
+                return Ok(ServiceRejectOutcome::WrongState(state));
+            }
+            Closing::Refused(_) => return Ok(ServiceRejectOutcome::NotFound),
+        };
+        if !node_active(&mut tx, &service.node_id).await? {
+            tx.rollback().await?;
+            return Ok(ServiceRejectOutcome::NodeNotActive);
+        }
+        let (rejection, evicted) =
+            service_rejections::remember(&mut tx, &service, decision.decided_by, decision.now)
+                .await?;
+        tx.commit().await?;
+        Ok(ServiceRejectOutcome::Rejected(Box::new(RejectedService {
+            service,
+            rejection,
+            evicted,
+        })))
     }
 
     pub async fn remove(
         &self,
         decision: &ServiceDecision<'_>,
     ) -> Result<ServiceDecisionOutcome, StoreError> {
-        self.decide(REMOVE, decision).await
+        match self.close(REMOVE, decision).await? {
+            Closing::Closed(tx, service) => {
+                tx.commit().await?;
+                Ok(ServiceDecisionOutcome::Done(service))
+            }
+            Closing::Refused(outcome) => Ok(outcome),
+        }
     }
 
-    async fn decide(
+    async fn close(
         &self,
         statement: &'static str,
         decision: &ServiceDecision<'_>,
-    ) -> Result<ServiceDecisionOutcome, StoreError> {
+    ) -> Result<Closing, StoreError> {
         let id = decision.id;
         let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
         let changed = sqlx::query(statement)
@@ -642,17 +678,115 @@ impl Services {
                 .bind(&service.name)
                 .execute(&mut *tx)
                 .await?;
-            tx.commit().await?;
-            return Ok(ServiceDecisionOutcome::Done(Box::new(service)));
+            return Ok(Closing::Closed(tx, Box::new(service)));
         }
         let found = sqlx::query(GET).bind(id).fetch_optional(&mut *tx).await?;
         tx.rollback().await?;
         match found {
-            Some(row) => Ok(ServiceDecisionOutcome::WrongState(
+            Some(row) => Ok(Closing::Refused(ServiceDecisionOutcome::WrongState(
                 service_from_row(&row)?.state,
-            )),
-            None => Ok(ServiceDecisionOutcome::NotFound),
+            ))),
+            None => Ok(Closing::Refused(ServiceDecisionOutcome::NotFound)),
         }
+    }
+
+    pub async fn forget_rejection(&self, id: &str, now: i64) -> Result<ForgetOutcome, StoreError> {
+        let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+        let row = sqlx::query(FORGET)
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(row) = row else {
+            tx.rollback().await?;
+            return Ok(ForgetOutcome::NotFound);
+        };
+        let rejection = rejection_from_row(&row)?;
+        if !node_active(&mut tx, &rejection.node_id).await? {
+            tx.commit().await?;
+            return Ok(ForgetOutcome::NodeNotActive);
+        }
+        let mut requested = None;
+        if rejection.current {
+            let item = rejection.announced();
+            let approved = sqlx::query(APPROVED_IN_SLOT)
+                .bind(&rejection.node_id)
+                .bind(item.kind.as_str())
+                .bind(&item.name)
+                .fetch_optional(&mut *tx)
+                .await?
+                .as_ref()
+                .map(service_from_row)
+                .transpose()?;
+            if let Some(change) = revision_change(approved.as_ref(), &item) {
+                let mut changes = Vec::new();
+                let service = request(
+                    &mut tx,
+                    &rejection.node_id,
+                    now,
+                    &item,
+                    change,
+                    &mut changes,
+                )
+                .await?;
+                requested = Some(RequestedRevision { service, change });
+            }
+            if over_caps(&mut tx, &rejection.node_id).await? {
+                tx.rollback().await?;
+                return Ok(ForgetOutcome::TooMany);
+            }
+        }
+        tx.commit().await?;
+        Ok(ForgetOutcome::Forgotten(Box::new(ForgottenRejection {
+            rejection,
+            requested,
+        })))
+    }
+
+    pub async fn rejections(&self, query: &RejectionQuery) -> Result<RejectionPage, StoreError> {
+        if query.limit == 0 || query.limit > MAX_REJECTION_PAGE {
+            return Err(StoreError::InvalidInput("the page size is out of range"));
+        }
+        let mut builder: QueryBuilder<Sqlite> = QueryBuilder::new(SELECT_FOR_NODE);
+        builder.push_bind(query.node_id.clone());
+        if let Some(cursor) = &query.after {
+            builder.push(" AND (rejected_at > ");
+            builder.push_bind(cursor.rejected_at);
+            builder.push(" OR (rejected_at = ");
+            builder.push_bind(cursor.rejected_at);
+            builder.push(" AND id > ");
+            builder.push_bind(cursor.id.clone());
+            builder.push("))");
+        }
+        builder.push(" ORDER BY rejected_at, id LIMIT ");
+        builder.push_bind(i64::from(query.limit) + 1);
+        let rows = builder.build().fetch_all(&self.pool).await?;
+        let mut rejections = rows
+            .iter()
+            .map(rejection_from_row)
+            .collect::<Result<Vec<_>, _>>()?;
+        let wanted = usize::try_from(query.limit)
+            .map_err(|_| StoreError::InvalidInput("the page size is out of range"))?;
+        let next = if rejections.len() > wanted {
+            rejections.truncate(wanted);
+            rejections.last().map(|last| RejectionCursor {
+                rejected_at: last.rejected_at,
+                id: last.id.clone(),
+            })
+        } else {
+            None
+        };
+        Ok(RejectionPage { rejections, next })
+    }
+
+    pub async fn current_rejections(
+        &self,
+        limit: u32,
+    ) -> Result<Vec<ServiceRejection>, StoreError> {
+        let rows = sqlx::query(CURRENT_ALL)
+            .bind(i64::from(limit))
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter().map(rejection_from_row).collect()
     }
 
     pub async fn offered(&self) -> Result<Vec<Service>, StoreError> {
@@ -826,48 +960,82 @@ async fn apply_item(
     granted_by: Option<&str>,
     changes: &mut Vec<ServiceChange>,
 ) -> Result<(), StoreError> {
-    let in_sync = slot
-        .approved
-        .as_ref()
-        .map(|approved| same_config(approved, item));
-    let change = match (&slot.approved, in_sync) {
-        (Some(approved), Some(in_sync)) => {
-            match (approved.announced_labels == item.labels, in_sync) {
-                (true, true) => None,
-                (false, true) => Some(RevisionChange::Labels),
-                (true, false) => Some(RevisionChange::Settings),
-                (false, false) => Some(RevisionChange::LabelsSettings),
-            }
-        }
-        _ => Some(RevisionChange::New),
-    };
+    let change = revision_change(slot.approved.as_ref(), item);
     let pre_approver = granted_by.filter(|_| slot.approved.is_none());
-    if let (Some(approved), Some(in_sync)) = (&slot.approved, in_sync) {
-        refresh(tx, approved, in_sync, now, changes).await?;
+    if let Some(approved) = &slot.approved {
+        refresh(tx, approved, same_config(approved, item), now, changes).await?;
     }
-    let candidate = match (slot.pending, change) {
-        (Some(pending), Some(_)) if same_revision(&pending, item) => {
-            refresh(tx, &pending, pending.in_sync, now, changes).await?;
-            Some(pending)
+    let Some(change) = change else {
+        if let Some(pending) = slot.pending {
+            supersede(tx, &pending, changes).await?;
         }
-        (Some(pending), change) => {
-            let row = sqlx::query(SUPERSEDE)
-                .bind(&pending.id)
-                .fetch_one(&mut **tx)
-                .await?;
-            changes.push(ServiceChange::Superseded(service_from_row(&row)?));
-            match change {
-                Some(change) => Some(request(tx, node_id, now, item, change, changes).await?),
-                None => None,
-            }
-        }
-        (None, Some(change)) => Some(request(tx, node_id, now, item, change, changes).await?),
-        (None, None) => None,
+        service_rejections::clear_slot(tx, node_id, item.kind, &item.name).await?;
+        return Ok(());
     };
-    if let (Some(candidate), Some(approver)) = (candidate, pre_approver) {
+    if let Some(pending) = slot.pending {
+        if same_revision(&pending, item) {
+            refresh(tx, &pending, pending.in_sync, now, changes).await?;
+            if let Some(approver) = pre_approver {
+                pre_approve(tx, &pending, approver, now, changes).await?;
+            }
+            return Ok(());
+        }
+        supersede(tx, &pending, changes).await?;
+    }
+    if service_rejections::recall(tx, node_id, item, now).await? {
+        return Ok(());
+    }
+    let candidate = request(tx, node_id, now, item, change, changes).await?;
+    if let Some(approver) = pre_approver {
         pre_approve(tx, &candidate, approver, now, changes).await?;
     }
     Ok(())
+}
+
+fn revision_change(approved: Option<&Service>, item: &AnnouncedService) -> Option<RevisionChange> {
+    let Some(approved) = approved else {
+        return Some(RevisionChange::New);
+    };
+    match (
+        approved.announced_labels == item.labels,
+        same_config(approved, item),
+    ) {
+        (true, true) => None,
+        (false, true) => Some(RevisionChange::Labels),
+        (true, false) => Some(RevisionChange::Settings),
+        (false, false) => Some(RevisionChange::LabelsSettings),
+    }
+}
+
+async fn supersede(
+    tx: &mut Transaction<'_, Sqlite>,
+    pending: &Service,
+    changes: &mut Vec<ServiceChange>,
+) -> Result<(), StoreError> {
+    let row = sqlx::query(SUPERSEDE)
+        .bind(&pending.id)
+        .fetch_one(&mut **tx)
+        .await?;
+    changes.push(ServiceChange::Superseded(service_from_row(&row)?));
+    Ok(())
+}
+
+async fn node_active(tx: &mut Transaction<'_, Sqlite>, node_id: &str) -> Result<bool, StoreError> {
+    let active = sqlx::query(NODE_ACTIVE)
+        .bind(node_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    Ok(active.is_some())
+}
+
+async fn over_caps(tx: &mut Transaction<'_, Sqlite>, node_id: &str) -> Result<bool, StoreError> {
+    let counts = sqlx::query(LIVE_COUNTS)
+        .bind(node_id)
+        .fetch_one(&mut **tx)
+        .await?;
+    let live: i64 = counts.try_get("live")?;
+    let pending: i64 = counts.try_get("pending")?;
+    Ok(live > MAX_LIVE_SERVICES_PER_NODE || pending > MAX_PENDING_SERVICES_PER_NODE)
 }
 
 pub fn same_settings(kind: ServiceKind, a: &str, b: &str) -> bool {

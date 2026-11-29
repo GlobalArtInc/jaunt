@@ -2,7 +2,7 @@ use jaunt_store::{
     AnnounceOutcome, Announced, AnnouncedService, Announcement, Labels, MAX_SERVICE_HISTORY,
     RevisionChange, RevisionOutcome, Service, ServiceApproval, ServiceApproveOutcome,
     ServiceChange, ServiceDecision, ServiceDecisionOutcome, ServiceKind, ServiceQuery,
-    ServiceState, Store, same_settings,
+    ServiceRejectOutcome, ServiceState, Store, same_settings,
 };
 use sqlx::SqlitePool;
 use sqlx::sqlite::SqliteConnectOptions;
@@ -102,7 +102,7 @@ impl Fixture {
             .unwrap()
     }
 
-    async fn reject(&self, id: &str) -> ServiceDecisionOutcome {
+    async fn reject(&self, id: &str) -> ServiceRejectOutcome {
         self.store.services().reject(&decision(id)).await.unwrap()
     }
 
@@ -530,7 +530,7 @@ async fn decisions_record_who_closed_a_revision_and_an_approval_marks_the_one_it
     .clone();
     assert!(matches!(
         f.reject(&waiting).await,
-        ServiceDecisionOutcome::Done(_)
+        ServiceRejectOutcome::Rejected(_)
     ));
     let rejected = f.row(&waiting).await;
     assert_eq!(
@@ -539,7 +539,7 @@ async fn decisions_record_who_closed_a_revision_and_an_approval_marks_the_one_it
             rejected.decided_by.as_deref(),
             rejected.decided_at
         ),
-        (None, Some("web:other"), Some(60))
+        (Some(RevisionOutcome::Rejected), Some("web:other"), Some(60))
     );
     assert!(matches!(
         f.remove(&second).await,
@@ -549,10 +549,16 @@ async fn decisions_record_who_closed_a_revision_and_an_approval_marks_the_one_it
     assert_eq!(
         (
             removed.state,
+            removed.outcome,
             removed.decided_by.as_deref(),
             removed.decided_at
         ),
-        (ServiceState::Removed, Some("web:other"), Some(60))
+        (
+            ServiceState::Removed,
+            Some(RevisionOutcome::Removed),
+            Some("web:other"),
+            Some(60)
+        )
     );
 }
 
@@ -687,10 +693,10 @@ async fn reject_takes_only_pending_and_remove_only_approved() {
         ServiceDecisionOutcome::WrongState(ServiceState::Pending)
     );
     assert!(matches!(f.reject(&ids[0]).await,
-        ServiceDecisionOutcome::Done(service) if service.state == ServiceState::Removed));
+        ServiceRejectOutcome::Rejected(rejected) if rejected.service.state == ServiceState::Removed));
     assert_eq!(
         f.reject(&ids[1]).await,
-        ServiceDecisionOutcome::WrongState(ServiceState::Approved)
+        ServiceRejectOutcome::WrongState(ServiceState::Approved)
     );
     assert!(matches!(f.remove(&ids[1]).await,
         ServiceDecisionOutcome::Done(service) if service.state == ServiceState::Removed));
@@ -708,11 +714,11 @@ async fn reject_takes_only_pending_and_remove_only_approved() {
             20,
         )
         .await;
-    let revisions: Vec<i64> = requested(&again)
+    let revisions: Vec<(&str, i64)> = requested(&again)
         .iter()
-        .map(|service| service.revision)
+        .map(|service| (service.name.as_str(), service.revision))
         .collect();
-    assert_eq!(revisions, [2, 2]);
+    assert_eq!(revisions, [("b", 2)]);
 }
 
 #[tokio::test]
@@ -775,11 +781,12 @@ async fn rows_grow_only_by_an_admin_decision_while_the_content_stays_the_same() 
     let mut rejected = requested(&first)[0].id.clone();
     for (round, now) in (20..23).enumerate() {
         f.reject(&rejected).await;
-        let again = f.announce_as("n1", &same, now).await;
+        let next = [item("grafana", &format!("r{round}"), "{}")];
+        let again = f.announce_as("n1", &next, now).await;
         rejected = requested(&again)[0].id.clone();
         for repeat in 1..4 {
             assert_eq!(
-                f.announce_as("n1", &same, now + repeat * 100).await,
+                f.announce_as("n1", &next, now + repeat * 100).await,
                 Announced::default()
             );
         }
@@ -848,7 +855,8 @@ async fn at_most_eight_history_rows_are_kept_per_service_and_the_oldest_go_first
         .clone();
     for round in 0..12_i64 {
         f.reject(&pending).await;
-        pending = requested(&f.announce_as("n1", &same, 20 + round).await)[0]
+        let next = [item("grafana", &format!("r{round}"), "{}")];
+        pending = requested(&f.announce_as("n1", &next, 20 + round).await)[0]
             .id
             .clone();
     }
@@ -864,7 +872,7 @@ async fn at_most_eight_history_rows_are_kept_per_service_and_the_oldest_go_first
         f.announce_as("n1", &[item("grafana", "dev", "{}")], 41 + round * 2)
             .await;
         let back = f
-            .announce_as("n1", &[item("grafana", "prod", "{}")], 41 + round * 2)
+            .announce_as("n1", &[item("grafana", "stage", "{}")], 41 + round * 2)
             .await;
         f.approve(&requested(&back)[0].id, None).await;
     }

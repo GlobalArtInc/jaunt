@@ -7,7 +7,9 @@ use crate::enrollments::{
     Enrollment, INSERT_NODE, REPLACE_ACTIVE_NODE, enrollment_columns, enrollment_from_row,
     is_unique_violation,
 };
-use crate::nodes::{Labels, Node, labels_to_text, node_from_row, reject_unclaimed_enrollments};
+use crate::nodes::{
+    Labels, Node, forget_rejections, labels_to_text, node_from_row, reject_unclaimed_enrollments,
+};
 use crate::{BEGIN_WRITE, StoreError};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -407,6 +409,7 @@ impl JoinTokens {
                 Some(row) => {
                     let old = node_from_row(&row)?;
                     reject_unclaimed_enrollments(&mut tx, &old.id).await?;
+                    forget_rejections(&mut tx, &old.id).await?;
                     Some(old)
                 }
                 None => None,

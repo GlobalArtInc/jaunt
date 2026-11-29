@@ -41,6 +41,8 @@ struct RevisionBody {
     address_hint: Option<String>,
     decided_by: Option<String>,
     decided_at: Option<i64>,
+    closed_by: Option<String>,
+    closed_at: Option<i64>,
     outcome: Option<&'static str>,
     created_at: i64,
 }
@@ -72,8 +74,10 @@ fn revision_body(service: Service) -> Result<RevisionBody, StoreError> {
         settings,
         address_hint: service.address_hint,
         outcome: service.outcome.map(RevisionOutcome::as_str),
-        decided_by: service.approved_by.or(service.decided_by),
-        decided_at: service.approved_at.or(service.decided_at),
+        decided_by: service.approved_by,
+        decided_at: service.approved_at,
+        closed_by: service.decided_by,
+        closed_at: service.decided_at,
         created_at: service.created_at,
     })
 }

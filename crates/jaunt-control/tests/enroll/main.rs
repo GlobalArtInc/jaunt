@@ -41,6 +41,7 @@ mod web_nodes;
 mod web_recordings;
 mod web_resource_guard;
 mod web_resources;
+mod web_service_rejections;
 mod web_sessions;
 mod web_signed;
 mod web_support;

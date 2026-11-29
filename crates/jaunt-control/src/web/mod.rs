@@ -22,6 +22,7 @@ mod resources;
 mod revocations;
 mod route_limits;
 mod service_pages;
+mod service_rejections;
 mod services;
 mod session;
 mod signed;
@@ -163,6 +164,14 @@ pub(crate) fn mount(
             get(service_pages::revisions),
         )
         .route("/v1/admin/services/{id}/access", get(access::service))
+        .route(
+            "/v1/admin/service-rejections",
+            get(service_rejections::list),
+        )
+        .route(
+            "/v1/admin/service-rejections/{id}",
+            delete(service_rejections::forget),
+        )
         .route("/v1/admin/access/preview", post(access::preview))
         .route("/v1/admin/pending", get(resources::pending))
         .route(

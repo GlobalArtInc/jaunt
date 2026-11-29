@@ -20,6 +20,8 @@ const CHIEF_ROLE: &str = "apiVersion: jaunt/v1\nkind: Role\nmetadata: { name: ch
 
 const TEST_BOUND: Duration = Duration::from_secs(120);
 
+const UNKNOWN_REJECTION: &str = "/v1/admin/service-rejections/67e55044-10b1-426f-9247-bb680e5fe0c8";
+
 pub async fn bounded<T>(work: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(TEST_BOUND, work)
         .await
@@ -130,6 +132,13 @@ async fn every_new_route_decides_the_same_for_cookies_tokens_and_signed_requests
             Route {
                 method: Method::GET,
                 path: format!("/v1/admin/services/{service_id}/revisions"),
+                needs: Needs::Right("nodes.approve"),
+                body: None,
+                allowed: StatusCode::OK,
+            },
+            Route {
+                method: Method::GET,
+                path: format!("/v1/admin/service-rejections?node_id={node_id}"),
                 needs: Needs::Right("nodes.approve"),
                 body: None,
                 allowed: StatusCode::OK,
@@ -522,7 +531,7 @@ async fn every_limited_route_answers_429_one_call_past_its_rate_and_only_for_tha
             .id;
         let preview = json!({"kind": "tcp", "name": "grafana"});
         let create = json!({"scope": {"prefix": "web-"}});
-        let routes: [(Method, String, Option<&Value>, usize); 15] = [
+        let routes: [(Method, String, Option<&Value>, usize); 17] = [
             (Method::GET, "/v1/web/resources".to_owned(), None, 30),
             (Method::GET, "/v1/admin/resources".to_owned(), None, 30),
             (Method::GET, "/v1/admin/pending".to_owned(), None, 30),
@@ -556,6 +565,13 @@ async fn every_limited_route_answers_429_one_call_past_its_rate_and_only_for_tha
                 None,
                 60,
             ),
+            (
+                Method::GET,
+                format!("/v1/admin/service-rejections?node_id={node_id}"),
+                None,
+                60,
+            ),
+            (Method::DELETE, UNKNOWN_REJECTION.to_owned(), None, 60),
             (Method::GET, "/v1/admin/join-tokens".to_owned(), None, 60),
             (
                 Method::GET,
@@ -597,8 +613,9 @@ async fn every_limited_route_answers_429_one_call_past_its_rate_and_only_for_tha
                     *body,
                 )
                 .await;
+                let unknown = path == UNKNOWN_REJECTION && reply.status == StatusCode::NOT_FOUND;
                 assert!(
-                    reply.status.is_success() || reply.status == StatusCode::CONFLICT,
+                    reply.status.is_success() || reply.status == StatusCode::CONFLICT || unknown,
                     "{label} #{attempt}: {} {}",
                     reply.status,
                     reply.text()

@@ -6,9 +6,9 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::Response;
 use jaunt_store::{
-    ApprovedHolder, ApprovedService, Node, NodeState, Service, ServiceApproval,
+    ApprovedHolder, ApprovedService, Node, NodeState, RejectedService, Service, ServiceApproval,
     ServiceApproveOutcome, ServiceCursor, ServiceDecision, ServiceDecisionOutcome, ServiceQuery,
-    ServiceState, StoreError,
+    ServiceRejectOutcome, ServiceState, StoreError,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -382,21 +382,43 @@ async fn decide(
             decided_by: &actor,
             now: now.secs,
         };
-        let outcome = match decision {
-            Decision::Reject => services.reject(&closing).await,
-            Decision::Remove => services.remove(&closing).await,
+        let decided = match decision {
+            Decision::Reject => services
+                .reject(&closing)
+                .await
+                .map(|outcome| match outcome {
+                    ServiceRejectOutcome::Rejected(rejected) => {
+                        let RejectedService {
+                            service,
+                            rejection,
+                            evicted,
+                        } = *rejected;
+                        service_audit::rejected(&service, &actor, &rejection);
+                        for gone in &evicted {
+                            service_audit::rejection_evicted(gone, &actor);
+                        }
+                        Decided::Done(Box::new(service))
+                    }
+                    ServiceRejectOutcome::NotFound => Decided::Refused(not_found()),
+                    ServiceRejectOutcome::WrongState(state) => Decided::Refused(wrong_state(state)),
+                    ServiceRejectOutcome::NodeNotActive => {
+                        Decided::Refused(conflict("node_not_active"))
+                    }
+                }),
+            Decision::Remove => services
+                .remove(&closing)
+                .await
+                .map(|outcome| match outcome {
+                    ServiceDecisionOutcome::Done(service) => {
+                        service_audit::removed(&service, &actor);
+                        Decided::Done(service)
+                    }
+                    ServiceDecisionOutcome::NotFound => Decided::Refused(not_found()),
+                    ServiceDecisionOutcome::WrongState(state) => {
+                        Decided::Refused(wrong_state(state))
+                    }
+                }),
         };
-        let decided = outcome.map(|outcome| match outcome {
-            ServiceDecisionOutcome::Done(service) => {
-                match decision {
-                    Decision::Reject => service_audit::rejected(&service, &actor),
-                    Decision::Remove => service_audit::removed(&service, &actor),
-                }
-                Decided::Done(service)
-            }
-            ServiceDecisionOutcome::NotFound => Decided::Refused(not_found()),
-            ServiceDecisionOutcome::WrongState(state) => Decided::Refused(wrong_state(state)),
-        });
         answer(&control, decided).await
     })
     .await;

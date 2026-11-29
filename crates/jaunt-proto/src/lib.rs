@@ -17,6 +17,7 @@ mod plane;
 mod recording;
 mod service;
 mod service_allowance;
+mod service_rejection;
 mod service_session;
 mod session;
 mod session_child;
@@ -99,6 +100,10 @@ pub use service::{
 pub use service_allowance::{
     MAX_JOIN_TOKEN_SERVICES, MAX_JOIN_TOKEN_SERVICES_TEXT, ServiceAllowance,
     service_allowances_text,
+};
+pub use service_rejection::{
+    SERVICE_REJECTIONS_PATH, ServiceRejectionForgotten, ServiceRejectionList, ServiceRejectionView,
+    service_rejection_path,
 };
 pub use service_session::{
     AGENT_SERVICE_AUTHORIZE_PATH, AGENT_SERVICE_END_PATH, DbAccess, DbAccessRequest,

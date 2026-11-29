@@ -5,7 +5,9 @@ use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool, Transaction};
 use uuid::Uuid;
 
 use crate::StoreError;
-use crate::nodes::{Node, node_columns, node_from_row, reject_unclaimed_enrollments};
+use crate::nodes::{
+    Node, forget_rejections, node_columns, node_from_row, reject_unclaimed_enrollments,
+};
 
 pub const MAX_REVOCATION_PAGE: u32 = 500;
 
@@ -399,6 +401,7 @@ async fn remove_node(
     };
     let node = node_from_row(&row)?;
     reject_unclaimed_enrollments(tx, &node.id).await?;
+    forget_rejections(tx, &node.id).await?;
     Ok(Some(Box::new(node)))
 }
 

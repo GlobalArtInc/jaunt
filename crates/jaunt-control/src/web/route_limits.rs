@@ -21,6 +21,8 @@ pub(crate) enum LimitedRoute {
     AccessPreview,
     ServiceDetail,
     ServiceRevisions,
+    ServiceRejections,
+    ServiceRejectionForget,
     JoinTokenList,
     JoinTokenDetail,
     JoinTokenCreate,
@@ -110,6 +112,8 @@ mod tests {
         for route in [
             LimitedRoute::ServiceDetail,
             LimitedRoute::ServiceRevisions,
+            LimitedRoute::ServiceRejections,
+            LimitedRoute::ServiceRejectionForget,
             LimitedRoute::JoinTokenList,
             LimitedRoute::JoinTokenDetail,
             LimitedRoute::JoinTokenCreate,

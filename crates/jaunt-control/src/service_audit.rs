@@ -1,4 +1,4 @@
-use jaunt_store::{Labels, Service, ServiceChange};
+use jaunt_store::{Labels, RevisionChange, Service, ServiceChange, ServiceRejection};
 
 fn labels_text(labels: &Labels) -> String {
     labels
@@ -28,20 +28,7 @@ pub(crate) fn announce_refused(node_id: &str, reason: &'static str) {
 
 pub(crate) fn changed(change: &ServiceChange) {
     match change {
-        ServiceChange::Requested { service, change } => {
-            let labels = labels_text(&service.announced_labels);
-            tracing::info!(
-                target: "jaunt::audit",
-                event = "service.requested",
-                node_id = service.node_id.as_str(),
-                service_id = service.id.as_str(),
-                kind = service.kind.as_str(),
-                name = service.name.as_str(),
-                revision = service.revision,
-                labels = labels.as_str(),
-                change = change.as_str()
-            );
-        }
+        ServiceChange::Requested { service, change } => requested(service, *change),
         ServiceChange::PreApproved {
             service,
             approved_by,
@@ -96,6 +83,21 @@ pub(crate) fn changed(change: &ServiceChange) {
     }
 }
 
+pub(crate) fn requested(service: &Service, change: RevisionChange) {
+    let labels = labels_text(&service.announced_labels);
+    tracing::info!(
+        target: "jaunt::audit",
+        event = "service.requested",
+        node_id = service.node_id.as_str(),
+        service_id = service.id.as_str(),
+        kind = service.kind.as_str(),
+        name = service.name.as_str(),
+        revision = service.revision,
+        labels = labels.as_str(),
+        change = change.as_str()
+    );
+}
+
 pub(crate) fn approved(
     service: &Service,
     approved_by: &str,
@@ -120,7 +122,7 @@ pub(crate) fn approved(
     );
 }
 
-pub(crate) fn rejected(service: &Service, rejected_by: &str) {
+pub(crate) fn rejected(service: &Service, rejected_by: &str, rejection: &ServiceRejection) {
     tracing::info!(
         target: "jaunt::audit",
         event = "service.rejected",
@@ -131,7 +133,41 @@ pub(crate) fn rejected(service: &Service, rejected_by: &str) {
         name = service.name.as_str(),
         revision = service.revision,
         address = service.address_hint.as_deref(),
-        settings = service.settings.as_str()
+        settings = service.settings.as_str(),
+        rejection_id = rejection.id.as_str(),
+        fingerprint = rejection.fingerprint.as_str()
+    );
+}
+
+pub(crate) fn rejection_evicted(rejection: &ServiceRejection, evicted_by: &str) {
+    tracing::info!(
+        target: "jaunt::audit",
+        event = "service.rejection_evicted",
+        node_id = rejection.node_id.as_str(),
+        evicted_by,
+        rejection_id = rejection.id.as_str(),
+        kind = rejection.kind.as_str(),
+        name = rejection.name.as_str(),
+        fingerprint = rejection.fingerprint.as_str(),
+        rejected_at = rejection.rejected_at
+    );
+}
+
+pub(crate) fn rejection_forgotten(
+    rejection: &ServiceRejection,
+    forgotten_by: &str,
+    requested: Option<&Service>,
+) {
+    tracing::info!(
+        target: "jaunt::audit",
+        event = "service.rejection_forgotten",
+        node_id = rejection.node_id.as_str(),
+        forgotten_by,
+        rejection_id = rejection.id.as_str(),
+        kind = rejection.kind.as_str(),
+        name = rejection.name.as_str(),
+        fingerprint = rejection.fingerprint.as_str(),
+        requested = requested.map(|service| service.id.as_str())
     );
 }
 

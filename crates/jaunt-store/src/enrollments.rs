@@ -6,8 +6,8 @@ use uuid::Uuid;
 
 use crate::StoreError;
 use crate::nodes::{
-    Labels, NewNodeCertificate, Node, insert_certificates, labels_to_text, node_columns,
-    node_from_row, reject_unclaimed_enrollments,
+    Labels, NewNodeCertificate, Node, forget_rejections, insert_certificates, labels_to_text,
+    node_columns, node_from_row, reject_unclaimed_enrollments,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -382,6 +382,7 @@ impl Enrollments {
                 Some(row) => {
                     let old = node_from_row(&row)?;
                     reject_unclaimed_enrollments(&mut tx, &old.id).await?;
+                    forget_rejections(&mut tx, &old.id).await?;
                     Some(old)
                 }
                 None => None,

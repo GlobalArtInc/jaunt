@@ -11,6 +11,7 @@ mod nodes;
 mod recordings;
 mod revocations;
 mod service_certificates;
+mod service_rejections;
 mod service_sessions;
 mod services;
 mod sessions;
@@ -62,6 +63,11 @@ pub use revocations::{
     RevocationPage, Revocations, RevokeOutcome, Subjects,
 };
 pub use service_certificates::{NewServiceCertificate, ServiceCertificate, ServiceCertificates};
+pub use service_rejections::{
+    ForgetOutcome, ForgottenRejection, MAX_REJECTION_PAGE, MAX_REJECTIONS_PER_NODE,
+    RejectedService, RejectionCursor, RejectionPage, RejectionQuery, RequestedRevision,
+    ServiceRejectOutcome, ServiceRejection, service_fingerprint,
+};
 pub use service_sessions::{
     ABANDONED_OUTCOME, ActivateService, ChildOpened, CurrentService, EndService, KubeOpened,
     LiveEntry, LiveServiceSession, LiveSshSession, MAX_AUDIT_LOOKUP, MAX_SESSION_LIST_BYTES,
