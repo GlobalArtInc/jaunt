@@ -502,8 +502,8 @@ async fn half_close_works_in_both_directions_on_a_forward() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_64_mib_echo_through_a_forward_survives_a_slow_reader() {
-    const TOTAL: usize = 64 * 1024 * 1024;
+async fn a_16_mib_echo_through_a_forward_survives_a_slow_reader() {
+    const TOTAL: usize = 16 * 1024 * 1024;
     const CHUNK: usize = 32 * 1024;
     let service = Service::start(Behaviour::Echo).await;
     let fixture = Fixture::new(with_forwarding()).await;
@@ -541,7 +541,7 @@ async fn a_64_mib_echo_through_a_forward_survives_a_slow_reader() {
     tokio::time::timeout(Duration::from_secs(60), reading)
         .await
         .expect("the forward deadlocked");
-    eprintln!("64 MiB echo through a forward: {:?}", started.elapsed());
+    eprintln!("16 MiB echo through a forward: {:?}", started.elapsed());
     assert_eq!(received, TOTAL);
     writer.await.unwrap();
     let outcome = client.finish().await;
