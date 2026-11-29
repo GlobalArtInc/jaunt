@@ -256,3 +256,35 @@ export function allowFor(kind, overrides = {}) {
 export function reachAnswer(kind, allows, denies = []) {
   return { kind, name: "x", labels: {}, policy_hash: "a1b2c3d", policy_loaded_at: NOW - 60, allows, denies };
 }
+
+export const TOKEN_ID = "5b0c0a3e-8d4f-4b1a-9c27-3f6e1d2a7b90";
+export const SECRET = "jt1.QWERTYUIOPasdfghjklZXCVBNM0123456789_-abcde";
+export const PIN = "sha256:" + "4f1c0b6e".repeat(8);
+
+export const ADD_CONFIG = { server: "https://jaunt.example.com", ca_pin: PIN, services_domain: null, apt_repo: null };
+
+export function joinToken(overrides = {}) {
+  return {
+    id: TOKEN_ID,
+    scope: { prefix: "web-" },
+    labels: { env: "prod", role: "web" },
+    state: "active",
+    max_uses: 3,
+    uses_left: 3,
+    expires_at: NOW + 3600,
+    allow_replace: false,
+    services: [],
+    created_by: "web:u-alice",
+    created_at: NOW - 60,
+    revoked_at: null,
+    ...overrides,
+  };
+}
+
+export function joinTokenCreated(overrides = {}) {
+  return { ...joinToken(overrides), secret: SECRET };
+}
+
+export function joinTokenDetail(overrides = {}, nodes = []) {
+  return { ...joinToken(overrides), nodes, nodes_truncated: false };
+}

@@ -1,5 +1,5 @@
 import { createServer } from "node:http";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { extname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -92,6 +92,34 @@ function seedServices() {
   ];
 }
 
+function seedTokens() {
+  const t = now();
+  const make = (id, scope, labels, extra = {}) => ({
+    id,
+    scope,
+    labels,
+    state: "active",
+    max_uses: 3,
+    uses_left: 3,
+    expires_at: t + 3600,
+    allow_replace: false,
+    services: [],
+    created_by: "web:u-alice",
+    created_at: t - 3000,
+    revoked_at: null,
+    nodes: [],
+    ...extra,
+  });
+  return [
+    make("7f3a0000-1111-4222-8333-444455556666", { prefix: "web-" }, { env: "prod", role: "web" }, { uses_left: 2, expires_at: t + 52 * 60, nodes: [{ id: "n-1", name: "web-01", state: "active", created_at: t - 1200 }] }),
+    make("81c30000-1111-4222-8333-444455556666", { exact: "kube-staging" }, { }, { max_uses: 1, uses_left: 1, expires_at: t + 6 * 86400, created_by: "web:u-bob", created_at: t - 86400, services: [{ kind: "kubernetes", name: "staging", labels: { env: "staging" } }] }),
+    make("90aa0000-1111-4222-8333-444455556666", { exact: "build-02" }, { env: "ci" }, { max_uses: 1, uses_left: 1, expires_at: t + 20 * 60, allow_replace: true }),
+    make("5e000000-1111-4222-8333-444455556666", { prefix: "db-" }, { env: "prod" }, { state: "spent", max_uses: 1, uses_left: 0, expires_at: t + 600, created_at: t - 7200 }),
+    make("6a000000-1111-4222-8333-444455556666", { exact: "old-box" }, { env: "dev" }, { max_uses: 1, uses_left: 1, state: "revoked", revoked_at: t - 3600, created_at: t - 90000 }),
+    make("7b000000-1111-4222-8333-444455556666", { prefix: '<img src=x onerror="window.__pwned=1">' }, { '"><script>1</script>': "‮txt.exe" }, { created_by: "web:‮evil" }),
+  ];
+}
+
 function seedSessions() {
   const t = now();
   const row = (index, state, extra = {}) => ({
@@ -120,6 +148,7 @@ export async function startStub({ permissions }) {
   const state = {
     nodes: seedNodes(),
     services: seedServices(),
+    tokens: seedTokens(),
     sessions: seedSessions(),
     revocations: [{ id: "r-1", kind: "user", subject: "u-mallory", reason: "Left the company", created_at: now() - 86400, created_by: "web:u-alice" }],
     enrolments: new Map(),
@@ -131,6 +160,8 @@ export async function startStub({ permissions }) {
     recordingRequests: [],
     terminations: [],
     failResources: false,
+    tokenFailure: null,
+    secrets: [],
     log: [],
   };
   const origin = { value: "" };
@@ -176,6 +207,16 @@ export async function startStub({ permissions }) {
 
   const KINDS = ["server", "kubernetes", "postgres", "tcp"];
 
+  function tokenState(token) {
+    if (token.state === "revoked") return "revoked";
+    return token.uses_left === 0 || token.expires_at <= now() || token.state === "spent" ? "spent" : "active";
+  }
+
+  function tokenView(token) {
+    const { nodes: _nodes, ...view } = token;
+    return { ...view, state: tokenState(token) };
+  }
+
   function revisionState(record) {
     if (record.state === "pending") return "pending";
     if (record.state === "approved") return "approved";
@@ -210,9 +251,14 @@ export async function startStub({ permissions }) {
       approved_at: record.approved_at,
       created_at: record.created_at,
       last_seen_at: record.last_seen_at,
-      replaces: null,
+      replaces: record.state === "pending" ? replacement(record) : null,
       conflict,
     };
+  }
+
+  function replacement(record) {
+    const holder = state.services.find((other) => other.state === "approved" && other.kind === record.kind && other.name === record.name && other.node_id === record.node_id);
+    return holder ? { id: holder.id, revision: holder.revision, labels: holder.labels } : null;
   }
 
   function sameSlot(record) {
@@ -353,6 +399,45 @@ export async function startStub({ permissions }) {
       }
       return true;
     };
+    if (path === "/v1/web/add-config" && method === "GET") {
+      return send(response, 200, { server: "https://jaunt.example.com", ca_pin: "sha256:" + "4f1c0b6e".repeat(8), services_domain: null, apt_repo: null });
+    }
+    if (path === "/v1/admin/ca/db-client.pem" && method === "GET") {
+      if (!need("nodes.approve")) return;
+      response.writeHead(200, { "Content-Type": "application/x-pem-file", "Content-Disposition": 'attachment; filename="jaunt-db-client-ca.pem"', "Content-Security-Policy": CSP, "Cache-Control": "no-store" });
+      response.end("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n");
+      return;
+    }
+    if (path === "/v1/admin/join-tokens" && method === "GET") {
+      if (!need("nodes.approve")) return;
+      const wanted = url.searchParams.get("state");
+      const items = state.tokens.filter((token) => tokenState(token) === wanted).map(tokenView);
+      return send(response, 200, { join_tokens: items, next: null });
+    }
+    if (path === "/v1/admin/join-tokens" && method === "POST") {
+      if (!need("nodes.approve")) return;
+      const input = await body(request);
+      if (state.tokenFailure) return send(response, state.tokenFailure.status, state.tokenFailure.body);
+      const scope = input && input.scope;
+      if (!scope || (typeof scope.exact !== "string" && typeof scope.prefix !== "string")) return send(response, 422, { error: "invalid_name" });
+      const token = { id: randomUUID(), scope, labels: input.labels || {}, state: "active", max_uses: input.uses, uses_left: input.uses, expires_at: now() + input.ttl_secs, allow_replace: Boolean(input.allow_replace), services: input.services || [], created_by: "web:u-alice", created_at: now(), revoked_at: null, nodes: [] };
+      state.tokens.unshift(token);
+      state.secrets.push(token.id);
+      return send(response, 201, { ...tokenView(token), secret: "jt1." + randomBytes(32).toString("base64url").slice(0, 43) });
+    }
+    if ((match = /^\/v1\/admin\/join-tokens\/([^/]+)$/.exec(path))) {
+      if (!need("nodes.approve")) return;
+      const token = state.tokens.find((entry) => entry.id === decodeURIComponent(match[1]));
+      if (!token) return send(response, 404, { error: "not_found" });
+      if (method === "GET") return send(response, 200, { ...tokenView(token), nodes: token.nodes, nodes_truncated: false });
+      if (method === "DELETE") {
+        if (token.state !== "revoked") {
+          token.state = "revoked";
+          token.revoked_at = now();
+        }
+        return send(response, 204, undefined);
+      }
+    }
     if (path === "/v1/web/resources" && method === "GET") {
       if (state.failResources) return send(response, 500, { error: "internal" });
       const admin = permissions.includes("nodes.approve");
@@ -627,6 +712,23 @@ export async function startStub({ permissions }) {
     },
     failResources(value) {
       state.failResources = value;
+    },
+    resetTokens() {
+      state.tokens = seedTokens();
+    },
+    failTokens(failure) {
+      state.tokenFailure = failure;
+    },
+    enrolWithToken(id, name, connected = true) {
+      const token = state.tokens.find((entry) => entry.id === id);
+      const node = { ...seedNodes()[0], id: "n-tok-" + name, name, labels: token.labels, connected, connected_since: connected ? now() : null, approved_by: "join-token:" + id };
+      state.nodes.push(node);
+      token.nodes.push({ id: node.id, name, state: "active", created_at: now() });
+      token.uses_left = Math.max(0, token.uses_left - 1);
+    },
+    lastTokenId: () => state.tokens[0].id,
+    removeTokenNodes() {
+      state.nodes = state.nodes.filter((node) => !node.id.startsWith("n-tok-"));
     },
     resetServices() {
       state.services = seedServices();

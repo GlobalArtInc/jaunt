@@ -10,7 +10,13 @@ import { createShell } from "./shell.js";
 import { createWorkspace } from "./terminal/workspace.js";
 import { button } from "./ui.js";
 import { auditView } from "./views/audit.js";
+import { addView } from "./views/add.js";
+import { addKubernetesView } from "./views/add-kubernetes.js";
+import { addDatabaseView, addTcpView } from "./views/add-service.js";
+import { addServerView } from "./views/add-server.js";
+import { approvalsView } from "./views/approvals.js";
 import { approveView } from "./views/approve.js";
+import { joinTokenView, joinTokensView } from "./views/join-tokens.js";
 import { serverView } from "./views/server.js";
 import { resourcesView } from "./views/resources.js";
 import { serviceView } from "./views/service.js";
@@ -47,7 +53,15 @@ const ROUTES = [
   { pattern: /^\/resources\/service\/([^/]+)$/, view: serviceView, permission: "nodes.approve", area: "resources", page: () => "resources", title: S.titles.resources },
   { pattern: /^\/nodes$/, redirect: nodesRedirect, area: "resources", page: () => "resources", title: S.titles.resources },
   { pattern: /^\/nodes\/([^/]+)$/, redirect: nodeRedirect, area: "resources", page: () => "resources", title: S.titles.resources },
-  { pattern: /^\/approve$/, view: approveView, permission: "nodes.approve", area: "resources", page: () => "approvals", title: S.titles.approve },
+  { pattern: /^\/approvals$/, view: approvalsView, permission: "nodes.approve", area: "resources", page: () => "approvals", title: S.titles.approvals },
+  { pattern: /^\/join-tokens$/, view: joinTokensView, permission: "nodes.approve", area: "resources", page: () => "joinTokens", title: S.titles.joinTokens },
+  { pattern: /^\/join-tokens\/([^/]+)$/, view: joinTokenView, permission: "nodes.approve", area: "resources", page: () => "joinTokens", title: S.titles.joinToken },
+  { pattern: /^\/add$/, view: addView, permission: "nodes.approve", area: "add", page: () => "choose", title: S.titles.add },
+  { pattern: /^\/add\/server$/, view: addServerView, permission: "nodes.approve", area: "add", page: () => "server", title: S.titles.addServer },
+  { pattern: /^\/add\/kubernetes$/, view: addKubernetesView, permission: "nodes.approve", area: "add", page: () => "kubernetes", title: S.titles.addKubernetes },
+  { pattern: /^\/add\/database$/, view: addDatabaseView, permission: "nodes.approve", area: "add", page: () => "database", title: S.titles.addDatabase },
+  { pattern: /^\/add\/tcp$/, view: addTcpView, permission: "nodes.approve", area: "add", page: () => "tcp", title: S.titles.addTcp },
+  { pattern: /^\/approve$/, view: approveView, permission: "nodes.approve", area: "add", page: () => "code", title: S.titles.approve },
   { pattern: /^\/sessions$/, view: sessionsView, permission: "sessions.read", area: "sessions", page: () => "sessions", title: S.titles.sessions },
   { pattern: /^\/sessions\/([^/]+)$/, view: sessionView, permission: "sessions.read", area: "sessions", page: () => "sessions", title: S.titles.sessions },
   { pattern: /^\/revocations$/, view: revocationsView, permission: "sessions.read", area: "access", page: () => "revocations", title: S.titles.revocations },

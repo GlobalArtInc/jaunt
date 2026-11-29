@@ -369,7 +369,8 @@ async function runMatrix(browser, stub, width, theme) {
   page.on("console", (message) => {
     const optional = /\/v1\/(web\/terminal\/(targets|recent|limits)|client-config)$/.test(message.location().url || "") && /status of 404/.test(message.text());
     const refused = /\/v1\/web\/resources/.test(message.location().url || "") && /status of 500/.test(message.text());
-    if (message.type() === "error" && !optional && !refused && !/status of (401|429)/.test(message.text())) problems.push("console: " + message.text());
+    const tokenLimit = /\/v1\/admin\/join-tokens$/.test(message.location().url || "") && /status of 409/.test(message.text());
+    if (message.type() === "error" && !optional && !refused && !tokenLimit && !/status of (401|429)/.test(message.text())) problems.push("console: " + message.text());
   });
   page.on("pageerror", (error) => problems.push("pageerror: " + error.message));
   if (process.env.SMOKE_VERBOSE_ICONS) page.on("response", (reply) => /brand|favicon/.test(reply.url()) && console.log(`${context} network ${reply.status()} ${reply.url()} ${reply.headers()["content-type"]}`));
@@ -568,6 +569,10 @@ async function runMatrix(browser, stub, width, theme) {
   if (!page.url().endsWith("#/resources")) fail(context, "removing a service left the address at " + page.url());
   stub.resetServices();
 
+  await addScreens(page, stub, context, width);
+  await approvalScreens(page, stub, context);
+  await tokenScreens(page, stub, context);
+
   const original = stub.state.nodes;
   const originalServices = stub.state.services;
   stub.setNodes([]);
@@ -612,6 +617,158 @@ async function runMatrix(browser, stub, width, theme) {
   await browserContext.close();
 }
 
+
+const SECRET_SHAPE = /jt1\.[A-Za-z0-9_-]{43}/;
+
+async function secretInPage(page) {
+  return page.evaluate((source) => {
+    const pattern = new RegExp(source);
+    return pattern.test(document.documentElement.outerHTML) || pattern.test(location.href) || pattern.test(JSON.stringify(Object.entries(localStorage))) || pattern.test(JSON.stringify(Object.entries(sessionStorage)));
+  }, SECRET_SHAPE.source);
+}
+
+async function addLabel(page, key, value) {
+  const inputs = page.locator(".label-rows + .label-row input");
+  await inputs.nth(0).fill(key);
+  await inputs.nth(1).fill(value);
+  await page.click(".label-rows + .label-row button");
+}
+
+async function chooseAgent(page, id) {
+  await page.waitForFunction((value) => Array.from(document.querySelectorAll("main select option")).some((option) => option.value === value), id);
+  await page.selectOption("main select >> nth=0", id);
+}
+
+async function addScreens(page, stub, context, width) {
+  stub.resetTokens();
+  const hold = width !== 900;
+  await page.goto(stub.origin + "/#/add");
+  await page.waitForSelector("a.choice");
+  await shot(page, "add", context, { pair: "3-add" });
+  const railAdd = await page.evaluate(() => document.querySelector(".rail-foot [aria-current]") !== null);
+  if (!railAdd) fail(context, "the Add new rail item is not marked on the chooser");
+
+  await page.goto(stub.origin + "/#/add/server");
+  await page.waitForSelector(".radio-list");
+  await page.fill("[aria-label='Name prefix']", "web-");
+  await addLabel(page, "env", "prod");
+  await addLabel(page, "role", "web");
+  await page.fill("input[type=number]", "3");
+  await shot(page, "add-server", context, { pair: "3a-add-server" });
+  stub.failTokens({ status: 409, body: { error: "too_many_tokens" } });
+  await page.click("button:has-text('Create token')");
+  await page.waitForSelector("text=You already hold 50 live join tokens");
+  await shot(page, "add-server-error", context);
+  stub.failTokens(null);
+  await page.click("button:has-text('Create token')");
+  await page.waitForSelector(".secret-box");
+  if (!/^jt1\.•+$/.test(await page.textContent(".secret"))) fail(context, "the token is not masked after creation");
+  if (await secretInPage(page)) fail(context, "the token is in the page before it was revealed");
+  await shot(page, "add-server-command", context, { pair: "3a2-add-server-command" });
+  await page.click("button:has-text('Show the token')");
+  if (!SECRET_SHAPE.test(await page.textContent(".secret"))) fail(context, "Show the token did not show the token");
+  await shot(page, "add-server-secret", context, { focus: false });
+  const tokenId = stub.lastTokenId();
+  if (hold) {
+    const enrolled = "tok-" + context;
+    stub.enrolWithToken(tokenId, enrolled, false);
+    await page.waitForSelector(".wait.stuck", { timeout: 20000 });
+    await shot(page, "add-server-enrolled", context);
+    stub.state.nodes.find((node) => node.name === enrolled).connected = true;
+    await page.waitForSelector(".wait.found", { timeout: 20000 });
+    await shot(page, "add-server-found", context);
+  }
+  await page.goto(stub.origin + "/#/join-tokens");
+  await page.waitForSelector("table.data tbody tr");
+  if (await secretInPage(page)) fail(context, "the token is still in the page, the address or the storage after leaving the step");
+  await page.goBack();
+  await page.waitForSelector(".radio-list");
+  if (await secretInPage(page)) fail(context, "the token came back with the Back button");
+
+  await page.goto(stub.origin + "/#/add/kubernetes");
+  await page.waitForSelector("form");
+  await page.fill("input[maxlength='58']", "prod-eu");
+  await addLabel(page, "env", "prod");
+  await addLabel(page, "region", "eu");
+  await page.click("button:has-text('Create token')");
+  await page.waitForSelector(".secret-box");
+  const kubeToken = stub.state.tokens[0];
+  if (JSON.stringify(kubeToken.services) !== JSON.stringify([{ kind: "kubernetes", name: "prod-eu", labels: { env: "prod", region: "eu" } }]) || kubeToken.scope.exact !== "kube-prod-eu") fail(context, "the cluster token does not pin the service: " + JSON.stringify(kubeToken));
+  await shot(page, "add-kubernetes", context, { pair: "3b-add-kubernetes" });
+  if (hold) {
+    stub.enrolWithToken(kubeToken.id, "kube-prod-eu", true);
+    await page.waitForSelector(".wait.found", { timeout: 20000 });
+    await shot(page, "add-kubernetes-found", context);
+  }
+
+  await page.goto(stub.origin + "/#/add/database");
+  await page.waitForSelector("main select");
+  await chooseAgent(page, "n-3");
+  await page.getByLabel("Agent address as the database sees it", { exact: true }).fill("192.0.2.25");
+  await page.getByLabel("Name people will use", { exact: true }).fill("lk-ru-prod");
+  await page.getByLabel("Database address", { exact: true }).fill("192.0.2.15:5432");
+  await page.getByLabel("Name on the database certificate", { exact: true }).fill("lk-ru-prod-01");
+  await page.getByLabel("CA file on the agent's server that signs it", { exact: true }).fill("/etc/jaunt/pg-ca.pem");
+  await addLabel(page, "env", "prod");
+  await page.click("button:has-text('I restarted the agent, start watching')");
+  await page.waitForSelector(".wait.found");
+  await shot(page, "add-database", context, { pair: "3c-add-database" });
+  const download = await page.getAttribute("a[download]", "href");
+  if (download !== "/v1/admin/ca/db-client.pem") fail(context, "the CA download points at " + download);
+  const pem = await page.evaluate(async () => (await fetch("/v1/admin/ca/db-client.pem")).headers.get("content-disposition"));
+  if (!/attachment/.test(pem || "")) fail(context, "the CA download is not an attachment");
+
+  await page.goto(stub.origin + "/#/add/tcp");
+  await page.waitForSelector("main select");
+  await chooseAgent(page, "n-1");
+  await page.getByLabel("Name people will use", { exact: true }).fill("grafana");
+  await page.getByLabel("Address the agent connects to", { exact: true }).fill("192.0.2.40:3000");
+  await addLabel(page, "team", "ops");
+  await page.click("button:has-text('I restarted the agent, start watching')");
+  await page.waitForSelector(".wait.found");
+  await shot(page, "add-tcp", context, { pair: "3d-add-tcp" });
+  stub.removeTokenNodes();
+}
+
+async function approvalScreens(page, stub, context) {
+  await page.goto(stub.origin + "/#/approvals");
+  await page.waitForSelector("table.data tbody tr");
+  await page.check("tr:has(th a:text-is('metabase')) input[type=checkbox]");
+  await shot(page, "approvals", context, { pair: "4-approvals" });
+  await page.click("button:has-text('Reject selected…')");
+  await page.waitForSelector("[role=dialog]");
+  await shot(page, "approvals-reject-dialog", context, { focus: false });
+  await page.keyboard.press("Escape");
+}
+
+async function tokenScreens(page, stub, context) {
+  stub.resetTokens();
+  await page.goto(stub.origin + "/#/join-tokens");
+  await page.waitForSelector("table.data tbody tr");
+  await shot(page, "join-tokens", context, { pair: "5-join-tokens" });
+  await page.click("tr:has(th a:text-is('jt-7f3a0000')) button:has-text('Revoke…')");
+  await page.waitForSelector("[role=dialog]");
+  await shot(page, "join-token-revoke", context, { focus: false, pair: "5b-join-token-revoke" });
+  await page.keyboard.press("Escape");
+  await page.click("tr:has(th a:text-is('jt-90aa0000')) button:has-text('Revoke…')");
+  await page.waitForSelector("[role=dialog]");
+  await page.click("[role=dialog] button:has-text('Revoke jt-90aa0000')");
+  await page.waitForSelector("text=jt-90aa0000 was revoked");
+  if (stub.state.tokens.find((token) => token.id.startsWith("90aa0000")).state !== "revoked") fail(context, "the revoke did not reach the server");
+  await page.click(".tabs a:has-text('Revoked')");
+  await page.waitForSelector("table.data tbody tr");
+  await shot(page, "join-tokens-revoked", context);
+  await page.click(".tabs a:has-text('Used up or expired')");
+  await page.waitForSelector("table.data tbody tr");
+  await shot(page, "join-tokens-spent", context);
+  await page.goto(stub.origin + "/#/join-tokens/" + stub.state.tokens[0].id);
+  await page.waitForSelector(".facts-wide");
+  await shot(page, "join-token-detail", context);
+  await page.goto(stub.origin + "/#/join-tokens?state=active");
+  await page.waitForSelector("table.data tbody tr");
+  await shot(page, "join-tokens-hostile", context);
+}
+
 async function runForbidden(browser, width, theme) {
   const context = `${theme}-${width}`;
   const stub = await startStub({ permissions: ["sessions.read"] });
@@ -625,6 +782,13 @@ async function runForbidden(browser, width, theme) {
   const links = await page.$$eval(".rail a", (nodes) => nodes.map((node) => node.getAttribute("href")));
   if (links.join() !== "#/resources,#/sessions,#/terminal,#/revocations") fail(context, "navigation shows " + links.join());
   await shot(page, "forbidden", context);
+  const admin = [];
+  page.on("request", (request) => /\/v1\/(admin|web\/add-config)/.test(request.url()) && admin.push(request.url()));
+  for (const hash of ["#/add", "#/add/server", "#/add/kubernetes", "#/add/database", "#/add/tcp", "#/approvals", "#/join-tokens", "#/join-tokens/7f3a0000-1111-4222-8333-444455556666"]) {
+    await page.goto(stub.origin + "/" + hash);
+    await page.waitForSelector("text=Not allowed");
+  }
+  if (admin.length > 0) fail(context, "the not-allowed pages called the admin API: " + admin.join(", "));
   await browserContext.close();
   await stub.close();
 }

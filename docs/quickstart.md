@@ -165,7 +165,7 @@ An administrator must run `jauntd node approve WXYZ-2345` on the server and chec
 waiting up to 900 seconds for an administrator to approve the request
 ```
 
-Approve it in another terminal. In the console, open Resources, choose Add new, type the code and check the fingerprints. Or on the control host, set `ENROLL_CODE` to the code that `enroll` printed in its first line and approve:
+Approve it in another terminal. In the console, open Resources, choose Add new, then Enter a server's code in the Add new menu (the Server page has the same link, "I already ran enroll on the server"), type the code and check the fingerprints. The pending servers are not listed on purpose: the code proves that you approve the machine in front of you. The bell and Pending approvals count them. Or on the control host, set `ENROLL_CODE` to the code that `enroll` printed in its first line and approve:
 
 ```sh quickstart-vars
 export ENROLL_CODE=WXYZ-2345
@@ -194,7 +194,7 @@ web-01  active  delivered  env=eval  cli:jauntd   2026-11-26T18:39:22Z
 {"v":1,"id":"...","type":"agent.connected","time":"2026-11-26T18:39:25.338Z","actor":"node:...","fields":{"alpn":"jaunt-tunnel/1",...}}
 ```
 
-To enrol many hosts without typing codes, see [Enrol many nodes with join tokens](operations.md#enrol-many-nodes-with-join-tokens).
+To enrol many hosts without typing codes, see [Enrol many nodes with join tokens](operations.md#enrol-many-nodes-with-join-tokens). In the console, Add new, then Server creates a join token and shows the commands for the server.
 
 ## 5. Sign in and connect
 

@@ -51,7 +51,7 @@ test("an administrator sees one table for every kind: kind as icon and word, add
   assert.equal(rowFor("build-01").querySelector("td[data-label='Last seen']").textContent, "now");
   assert.equal(rowFor("edge-01").querySelector("td[data-label='Last seen']").textContent, "3 h ago");
   assert.equal(ui.root.querySelector(".page-head .sub").textContent, "5 shown");
-  assert.equal(byText(ui.root, "a.btn", "Add new").getAttribute("href"), "#/approve");
+  assert.equal(byText(ui.root, "a.btn", "Add new").getAttribute("href"), "#/add");
 });
 
 test("the list has no destructive action: no Remove, Revoke or Reject button on any row", async () => {
@@ -327,7 +327,7 @@ test("the empty states: first run, each kind, filters that match nothing, and th
   const empty = (counts) => json(200, { resources: [], counts: { all: 0, server: 0, kubernetes: 0, postgres: 0, tcp: 0, ...counts }, next: null, truncated: false });
   ui = await mount({ ...signedIn(), ...config, ...pending, [LIST]: empty({}) }, "#/resources");
   assert.match(ui.main().textContent, /Nothing to reach yet/);
-  assert.equal(ui.root.querySelector(".empty a").getAttribute("href"), "#/approve");
+  assert.equal(ui.root.querySelector(".empty a").getAttribute("href"), "#/add");
   ui.stop();
   for (const [kind, heading] of [["server", "No servers yet"], ["kubernetes", "No Kubernetes clusters yet"], ["postgres", "No databases yet"], ["tcp", "No TCP apps yet"]]) {
     ui = await mount({ ...signedIn(), ...config, ...pending, [LIST]: empty({ all: 3, server: kind === "server" ? 0 : 3 }) }, "#/resources?kind=" + kind);
@@ -380,7 +380,7 @@ test("the banner counts servers waiting for a code and service requests and link
   assert.match(banner.textContent, /6 waiting for approval/);
   assert.match(banner.textContent, /2 servers asked to join with a code and 4 service requests\./);
   assert.equal(byText(banner, "a", "Enter code").getAttribute("href"), "#/approve");
-  assert.equal(byText(banner, "a", "Show waiting services").getAttribute("href"), "#/resources?state=pending");
+  assert.equal(byText(banner, "a", "Show waiting services").getAttribute("href"), "#/approvals");
 });
 
 test("the banner says each number once: a breakdown when both kinds wait, one plain sentence when only one does", async () => {

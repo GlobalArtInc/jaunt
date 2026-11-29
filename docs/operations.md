@@ -919,6 +919,16 @@ Details the console has to follow:
 - The remove dialog of a service takes the number of open sessions from `sessions.open` of `GET /v1/admin/services/{id}`; `DELETE /v1/admin/services/{id}` does not return it.
 - `GET /v1/admin/pending` is limited to 30 calls a minute per caller, shared by every tab of that caller: poll it at most every 10 seconds.
 
+### Adding things from the console
+
+Add new opens a page with four choices. Each one is a guide that ends with a step that waits until the new thing shows up (a check every 5 seconds while the tab is visible, for at most 15 minutes):
+
+- Server: a form for a join token (an exact name or a prefix, labels, uses, lifetime, replace), then the commands for the server. The token is shown once, hidden until you ask for it, and never put into a command line: the guide writes it into a file that only root can read with `cat`, as [Enrol many nodes with join tokens](#enrol-many-nodes-with-join-tokens) requires. The server address and the CA pin in the commands come from `GET /v1/web/add-config`. The guide waits on `GET /v1/admin/join-tokens/{id}`.
+- Kubernetes cluster: a join token for the node `kube-<name>` that also approves the cluster's Kubernetes service with the labels you give (`services` in the create request), the commands of the chart README (the token goes into a Secret from a file, not into `joinToken.value`) and the rights the chart creates. If the cluster shows up waiting, its labels differ from the token's.
+- Database and TCP app: a form that writes the `services:` block for `/etc/jaunt/agent.yaml` of the agent you choose, validated with the rules of [configuration.md](configuration.md#databases-and-tcp-services). For a database it also offers `GET /v1/admin/ca/db-client.pem` for `ssl_ca_file` and the `pg_hba.conf` line for the agent's address. The agent reads its services only when it starts, so the guide says to restart it, which ends the open SSH sessions on that node. The guide waits on `GET /v1/admin/services?state=pending&node_id=` and links the review page; approval takes effect within about a minute.
+
+Enter a server's code (`#/approve`) stays under Add new for a server that ran `jaunt-agent enroll` without a token. Pending approvals (`#/approvals`, the bell and the sidebar) count the servers waiting for a code and list the pending service revisions from `GET /v1/admin/services?state=pending`: servers are never listed, and the only bulk action is Reject. Join tokens (`#/join-tokens`) lists tokens by state (active, used up or expired, revoked), shows the nodes enrolled with each one and revokes with `DELETE /v1/admin/join-tokens/{id}`; revoking stops new enrolments and leaves the nodes and services that already enrolled alone. All of these pages need `nodes.approve`.
+
 A server's `last_seen_at` is the last minute the sweep (every 60 seconds) saw its agent connected, so an offline node shows when it went away to within a minute; a connected one shows the current time. A service shows the time of its node, or of its last announcement when the agent no longer announces it. The time is kept in `nodes.last_seen_at` (migration 0022).
 
 ## Administering from the command line

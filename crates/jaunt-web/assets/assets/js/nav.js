@@ -14,7 +14,8 @@ export const AREAS = [
     icon: "layers",
     pages: [
       { id: "resources", label: S.nav.pages.resources, href: "#/resources", icon: "layers", permission: null, landing: "nodes.approve" },
-      { id: "approvals", label: S.nav.pages.approvals, href: "#/approve", icon: "clock", permission: "nodes.approve", count: "pending" },
+      { id: "approvals", label: S.nav.pages.approvals, href: "#/approvals", icon: "clock", permission: "nodes.approve", count: "pending" },
+      { id: "joinTokens", label: S.nav.pages.joinTokens, href: "#/join-tokens", icon: "key", permission: "nodes.approve" },
     ],
   },
   {
@@ -43,7 +44,21 @@ export const AREAS = [
   },
 ];
 
-export const ADD_NEW = { id: "add", label: S.nav.areas.add, href: "#/approve", icon: "add", permission: "nodes.approve" };
+export const ADD_NEW = { id: "add", label: S.nav.areas.add, href: "#/add", icon: "add", permission: "nodes.approve" };
+
+export const ADD_AREA = {
+  id: "add",
+  label: S.nav.areas.add,
+  icon: "add",
+  pages: [
+    { id: "choose", label: S.nav.add.choose, href: "#/add", icon: "add", permission: "nodes.approve" },
+    { id: "server", label: S.nav.add.server, href: "#/add/server", icon: "server", permission: "nodes.approve" },
+    { id: "kubernetes", label: S.nav.add.kubernetes, href: "#/add/kubernetes", icon: "kubernetes", permission: "nodes.approve" },
+    { id: "database", label: S.nav.add.database, href: "#/add/database", icon: "database", permission: "nodes.approve" },
+    { id: "tcp", label: S.nav.add.tcp, href: "#/add/tcp", icon: "plug", permission: "nodes.approve" },
+    { id: "code", label: S.nav.add.code, href: "#/approve", icon: "key", permission: "nodes.approve" },
+  ],
+};
 
 export function visiblePages(area, session) {
   return area.pages.filter((page) => hasPermission(session, page.permission));

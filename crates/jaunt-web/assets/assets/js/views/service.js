@@ -74,7 +74,7 @@ function markedLabel(sign, key, value, word, tag) {
   return el(tag, { class: "chg" }, el("span", { class: "visually-hidden", text: word }), sign + " " + clean(key) + ": " + clean(value));
 }
 
-function labelDiffCell(before, after) {
+export function labelDiffCell(before, after) {
   const { kept, removed, added } = labelDiff(before, after);
   if (removed.length === 0 && added.length === 0) {
     return el("span", { class: "same", text: S.service.same });

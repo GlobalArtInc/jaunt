@@ -2,7 +2,7 @@ import { el, replace } from "./dom.js";
 import { clean } from "./format.js";
 import { icon, svg } from "./icons.js";
 import { menuButton } from "./menu.js";
-import { ADD_NEW, hasPermission, visibleAreas } from "./nav.js";
+import { ADD_AREA, ADD_NEW, hasPermission, visibleAreas, visiblePages } from "./nav.js";
 import { S } from "./strings.js";
 import { currentTheme, setTheme } from "./theme.js";
 
@@ -206,7 +206,7 @@ export function createShell({ root, onSignOut }) {
       bellSlot,
       el(
         "a",
-        { class: "icon-btn bell", href: "#/approve", "aria-label": S.shell.notifications(count) },
+        { class: "icon-btn bell", href: "#/approvals", "aria-label": S.shell.notifications(count) },
         icon("bell"),
         count > 0 ? el("span", { class: "bell-count", "aria-hidden": "true", text: count > 99 ? "99+" : String(count) }) : null,
       ),
@@ -245,8 +245,9 @@ export function createShell({ root, onSignOut }) {
       railList,
       entries.map(({ area, pages }) => railItem({ href: pages[0].href, icon: area.icon, label: area.label }, area.id === current.area, area.id === "terminal" ? model.terminals : 0)),
     );
-    replace(railFoot, hasPermission(session, ADD_NEW.permission) ? railItem(ADD_NEW, false) : null);
-    const active = entries.find(({ area }) => area.id === current.area) || null;
+    const addActive = current.area === ADD_AREA.id && hasPermission(session, ADD_NEW.permission);
+    replace(railFoot, hasPermission(session, ADD_NEW.permission) ? railItem(ADD_NEW, addActive) : null);
+    const active = addActive ? { area: ADD_AREA, pages: visiblePages(ADD_AREA, session) } : entries.find(({ area }) => area.id === current.area) || null;
     subnav.hidden = active === null;
     if (active === null) {
       app.classList.add("nav-single");

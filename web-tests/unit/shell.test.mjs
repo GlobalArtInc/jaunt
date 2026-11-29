@@ -31,16 +31,19 @@ test("the shell has a header, one navigation landmark and a main region, with th
 test("the rail and the secondary panel show what the session may use and mark the current area and page", async () => {
   ui = await mount({ ...signedIn(), [LIST]: EMPTY, "GET /v1/admin/pending": pendingAnswer(1, 3) }, "#/resources");
   assert.deepEqual(hrefs(ui.root.querySelector(".rail-list")), ["#/resources", "#/sessions", "#/terminal", "#/revocations", "#/audit"]);
-  assert.deepEqual(hrefs(ui.root.querySelector(".rail-foot")), ["#/approve"]);
+  assert.deepEqual(hrefs(ui.root.querySelector(".rail-foot")), ["#/add"]);
   assert.equal(ui.root.querySelector(".rail [aria-current]").textContent, "Resources");
   assert.equal(ui.root.querySelector(".subnav-title").textContent, "Resources");
-  assert.deepEqual(hrefs(ui.root.querySelector(".subnav-list")), ["#/resources", "#/approve"]);
+  assert.deepEqual(hrefs(ui.root.querySelector(".subnav-list")), ["#/resources", "#/approvals", "#/join-tokens"]);
   assert.equal(ui.root.querySelector(".subnav [aria-current]").textContent, "All resources");
-  assert.equal(ui.root.querySelector(".subnav-list a[href='#/approve'] .nav-count").textContent, "4");
-  window.location.hash = "#/approve";
+  assert.equal(ui.root.querySelector(".subnav-list a[href='#/approvals'] .nav-count").textContent, "4");
+  window.location.hash = "#/approvals";
   await settle();
   assert.match(ui.root.querySelector(".subnav [aria-current]").textContent, /^Pending approvals/);
   assert.equal(ui.root.querySelector(".rail [aria-current]").textContent, "Resources");
+  window.location.hash = "#/join-tokens";
+  await settle();
+  assert.match(ui.root.querySelector(".subnav [aria-current]").textContent, /^Join tokens/);
 });
 
 test("a session with fewer permissions sees fewer areas and no add new item, but still the Resources area", async () => {
@@ -60,7 +63,7 @@ test("the terminal area opens for any signed-in user without any admin permissio
 test("the bell counts servers waiting for a code and pending services from any page, links to Approve and hides at zero", async () => {
   ui = await mount({ ...signedIn(), "GET /v1/admin/sessions": sessionsPage, "GET /v1/admin/pending": pendingAnswer(100, 20) }, "#/sessions");
   const bell = ui.root.querySelector(".bell");
-  assert.equal(bell.getAttribute("href"), "#/approve");
+  assert.equal(bell.getAttribute("href"), "#/approvals");
   assert.equal(bell.querySelector(".bell-count").textContent, "99+");
   assert.equal(bell.getAttribute("aria-label"), "120 pending approvals");
   assert.equal(ui.server.calls.filter((call) => call.path === "/v1/admin/nodes").length, 0);

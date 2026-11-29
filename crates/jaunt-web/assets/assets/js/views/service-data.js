@@ -31,6 +31,7 @@ export function readService(raw) {
   }
   const node = object(raw.node);
   const conflict = raw.conflict && typeof raw.conflict === "object" ? { nodeId: text(raw.conflict.node_id), nodeName: text(raw.conflict.node_name) } : null;
+  const replaces = raw.replaces && typeof raw.replaces === "object" && Number.isInteger(raw.replaces.revision) ? { id: text(raw.replaces.id), revision: raw.replaces.revision, labels: readLabelMap(raw.replaces.labels) } : null;
   const counts = raw.sessions && typeof raw.sessions === "object" ? { open: whole(raw.sessions.open), day: whole(raw.sessions.last_24h) } : null;
   return {
     id: raw.id,
@@ -47,6 +48,7 @@ export function readService(raw) {
     createdAt: typeof raw.created_at === "number" && Number.isFinite(raw.created_at) ? raw.created_at : null,
     lastSeenAt: typeof raw.last_seen_at === "number" && Number.isFinite(raw.last_seen_at) ? raw.last_seen_at : null,
     node: { id: text(node.id), name: text(node.name), active: node.active === true, connected: node.connected === true },
+    replaces,
     conflict,
     counts,
   };

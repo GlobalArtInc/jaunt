@@ -77,6 +77,133 @@ async function approvePending(page, context, code, name) {
   await shot(page, context, "approve-done");
 }
 
+
+const SECRET_SHAPE = /^jt1\.[A-Za-z0-9_-]{43}$/;
+
+async function leaked(page, secret) {
+  return page.evaluate(
+    (value) => document.documentElement.outerHTML.includes(value) || location.href.includes(value) || JSON.stringify(Object.entries(localStorage)).includes(value) || JSON.stringify(Object.entries(sessionStorage)).includes(value),
+    secret,
+  );
+}
+
+async function addLabel(page, key, value) {
+  const inputs = page.locator(".label-rows + .label-row input");
+  await inputs.nth(0).fill(key);
+  await inputs.nth(1).fill(value);
+  await page.click(".label-rows + .label-row button");
+}
+
+async function pendingQueue(page, context) {
+  await page.goto(`${ORIGIN}/#/approvals`);
+  await page.waitForSelector("text=Servers that asked to join with a code");
+  const text = await page.innerText("main");
+  if (!/\d+ servers? ran jaunt-agent enroll/.test(text)) {
+    fail(context, `the approvals page does not count the servers waiting for a code: ${text.slice(0, 300)}`);
+  }
+  if (text.includes("web-pending")) {
+    fail(context, "the approvals page lists a pending server by name");
+  }
+  await shot(page, context, "approvals");
+  await page.goto(`${ORIGIN}/#/add`);
+  await page.waitForSelector("a.choice");
+  const cards = await page.$$eval("a.choice", (links) => links.map((link) => link.getAttribute("href")));
+  if (cards.join() !== "#/add/server,#/add/kubernetes,#/add/database,#/add/tcp") {
+    fail(context, `the Add new page offers ${cards.join()}`);
+  }
+  await shot(page, context, "add-new");
+}
+
+async function serverToken(page, context, prefix) {
+  await page.goto(`${ORIGIN}/#/add/server`);
+  await page.waitForSelector(".radio-list");
+  await page.fill("[aria-label='Name prefix']", prefix);
+  await addLabel(page, "env", "e2e");
+  await page.fill("input[type=number]", "2");
+  await page.click("button:has-text('Create token')");
+  await page.waitForSelector(".secret-box .secret");
+  const masked = await page.textContent(".secret");
+  if (!/^jt1\.•+$/.test(masked)) {
+    fail(context, `the token is not masked after creation: ${masked}`);
+  }
+  const commands = await page.$$eval(".snippet code", (nodes) => nodes.map((node) => node.textContent));
+  const enrol = commands.find((text) => text.includes("jaunt-agent enroll")) || "";
+  if (!enrol.includes("--server https://jaunt.e2e.test") || !/--ca-pin sha256:[0-9a-f]{64}/.test(enrol) || !enrol.includes(`--name ${prefix}01`) || !enrol.includes("--labels env=e2e")) {
+    fail(context, `the enrol commands are wrong: ${enrol}`);
+  }
+  await page.click("button:has-text('Show the token')");
+  const secret = await page.textContent(".secret");
+  if (!SECRET_SHAPE.test(secret)) {
+    fail(context, `the shown token has an unexpected shape: ${secret.length} characters`);
+    return;
+  }
+  if (commands.some((text) => text.includes(secret))) {
+    fail(context, "a command contains the token");
+  }
+  await shot(page, context, "add-server-token");
+  await page.goto(`${ORIGIN}/#/join-tokens`);
+  await page.waitForSelector("table.data tbody tr");
+  if (await leaked(page, secret)) {
+    fail(context, "the token is still in the page, the address or the storage after the user left the step");
+  }
+  const text = (await page.innerText("table.data")).replace(/\s+/g, " ");
+  if (!text.includes(`Names starting with ${prefix}`) || !text.includes("env: e2e")) {
+    fail(context, `the new token is not in the list: ${text.slice(0, 300)}`);
+  }
+  await shot(page, context, "join-tokens");
+  const row = page.locator(`tr:has-text("Names starting with ${prefix}")`);
+  await row.locator("a.name").click();
+  await page.waitForSelector(".facts-wide");
+  const detail = (await page.innerText(".facts-wide")).replace(/\s+/g, " ");
+  if (!/Uses left 2 of 2/.test(detail)) {
+    fail(context, `the token page shows ${detail.slice(0, 300)}`);
+  }
+  await shot(page, context, "join-token-detail");
+  await page.goto(`${ORIGIN}/#/join-tokens`);
+  await page.waitForSelector("table.data tbody tr");
+  await page.locator(`tr:has-text("Names starting with ${prefix}") button:has-text("Revoke")`).click();
+  await page.waitForSelector("[role=dialog]");
+  await shot(page, context, "join-token-revoke");
+  await page.click("[role=dialog] button:has-text('Revoke jt-')");
+  await page.waitForSelector("text=was revoked");
+  if ((await page.locator(`tr:has-text("Names starting with ${prefix}")`).count()) !== 0) {
+    fail(context, "the revoked token is still in the active list");
+  }
+  await page.click(".tabs a:has-text('Revoked')");
+  await page.waitForSelector("table.data tbody tr");
+  if ((await page.locator(`tr:has-text("Names starting with ${prefix}")`).count()) !== 1) {
+    fail(context, "the revoked token is not in the Revoked tab");
+  }
+  await shot(page, context, "join-tokens-revoked");
+}
+
+async function clusterToken(page, context, name) {
+  await page.goto(`${ORIGIN}/#/add/kubernetes`);
+  await page.waitForSelector("form");
+  await page.fill("input[maxlength='58']", name);
+  await addLabel(page, "env", "e2e");
+  await page.click("button:has-text('Create token')");
+  await page.waitForSelector(".secret-box .secret");
+  const commands = await page.$$eval(".snippet code", (nodes) => nodes.map((node) => node.textContent));
+  const helm = commands.find((text) => text.startsWith("helm install")) || "";
+  if (!helm.includes(`--set-string cluster.name=${name}`) || !helm.includes("--set-string cluster.labels.env=e2e") || !/--set-string caPin=sha256:[0-9a-f]{64}/.test(helm) || helm.includes("joinToken.value")) {
+    fail(context, `the Helm command is wrong: ${helm}`);
+  }
+  await shot(page, context, "add-kubernetes");
+  await page.goto(`${ORIGIN}/#/join-tokens`);
+  await page.waitForSelector("table.data tbody tr");
+  const row = page.locator(`tr:has-text("Exactly kube-${name}")`);
+  const text = (await row.innerText()).replace(/\s+/g, " ");
+  if (!text.includes(`kubernetes:${name}@env=e2e`)) {
+    fail(context, `the token of the cluster does not pre-approve it: ${text}`);
+  }
+  await shot(page, context, "join-tokens-cluster");
+  await row.locator("button:has-text('Revoke')").click();
+  await page.waitForSelector("[role=dialog]");
+  await page.click("[role=dialog] button:has-text('Revoke jt-')");
+  await page.waitForSelector("text=was revoked");
+}
+
 async function sessionsShow(page, context, expectState) {
   await page.goto(`${ORIGIN}/#/sessions`);
   await page.waitForSelector("tbody tr");
@@ -293,6 +420,9 @@ async function run(browser, width, index) {
   watch(page, problems);
   await signIn(page, context);
   await listNodes(page, context);
+  await pendingQueue(page, context);
+  await serverToken(page, context, `e2e${index}-`);
+  await clusterToken(page, context, `e2e-kube-${index}`);
   const [code, name] = PENDING[index];
   await approvePending(page, context, code, name);
   await sessionsShow(page, context, index === 0 ? "live" : null);

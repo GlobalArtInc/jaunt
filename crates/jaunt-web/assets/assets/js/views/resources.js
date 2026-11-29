@@ -259,7 +259,7 @@ export async function resourcesView(ctx) {
       headSlot,
       pageHead(S.resources.heading, {
         sub: items.length === 0 && counts.all === null ? null : sub,
-        actions: admin ? [el("a", { class: "btn btn-primary", href: "#/approve" }, icon("plus", { size: "sm" }), el("span", { text: S.resources.addNew }))] : null,
+        actions: admin ? [el("a", { class: "btn btn-primary", href: "#/add" }, icon("plus", { size: "sm" }), el("span", { text: S.resources.addNew }))] : null,
       }),
     );
   }
@@ -284,7 +284,7 @@ export async function resourcesView(ctx) {
       actions.push(linkButton(text.enterCode, "#/approve", { kind: "primary", small: true }));
     }
     if (pending.services > 0) {
-      actions.push(linkButton(text.showServices, "#/resources?state=pending", { small: true }));
+      actions.push(linkButton(text.showServices, "#/approvals", { small: true }));
     }
     const title = parts.length === 2 ? text.title(total) : pending.enrolments > 0 ? text.titleServers(pending.enrolments) : text.titleServices(pending.services);
     replace(bannerSlot, banner("info", title, parts.length === 2 ? text.body(parts) : null, ...actions));
@@ -310,7 +310,7 @@ export async function resourcesView(ctx) {
       }
       content = emptyState(text.filteredHeading, lines.join(" · "), el("div", { class: "actions center" }, button(text.clear, { onClick: () => ctx.navigate("/resources", {}) })), "search");
     } else if (admin && (counts.all === 0 || counts.all === null) && kind === "") {
-      content = emptyState(text.adminHeading, text.adminBody, el("div", { class: "actions center" }, linkButton(S.resources.addNew, "#/approve", { kind: "primary" })), "layers");
+      content = emptyState(text.adminHeading, text.adminBody, el("div", { class: "actions center" }, linkButton(S.resources.addNew, "#/add", { kind: "primary" })), "layers");
     } else if (admin && kind !== "") {
       content = emptyState(text.kindHeading[kind], text.kindBody[kind], kind === "server" ? el("div", { class: "actions center" }, linkButton(text.enterCode, "#/approve", { kind: "primary" })) : null, "layers");
     } else if (!admin && kind !== "" && counts.all > 0) {
@@ -392,7 +392,7 @@ export async function resourcesView(ctx) {
   });
 
   paintChips();
-  replace(headSlot, pageHead(S.resources.heading, { actions: admin ? [el("a", { class: "btn btn-primary", href: "#/approve" }, icon("plus", { size: "sm" }), el("span", { text: S.resources.addNew }))] : null }));
+  replace(headSlot, pageHead(S.resources.heading, { actions: admin ? [el("a", { class: "btn btn-primary", href: "#/add" }, icon("plus", { size: "sm" }), el("span", { text: S.resources.addNew }))] : null }));
   replace(
     ctx.main,
     takeFlash(),
