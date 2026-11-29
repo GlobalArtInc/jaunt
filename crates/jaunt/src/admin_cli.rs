@@ -32,6 +32,20 @@ use crate::profile::ProfileName;
 use crate::secret::Secret;
 use crate::store::ProfileStore;
 
+mod audit;
+mod inspect;
+mod rejections;
+mod revocations;
+mod sessions;
+
+pub use audit::{AuditCommand, AuditExportArgs, AuditFilterArgs, AuditQueryArgs};
+pub use inspect::{AccessCheckArgs, AccessCommand, CaCommand, CaStatusArgs};
+pub use rejections::{RejectionForgetArgs, RejectionsCommand, RejectionsLsArgs};
+pub use revocations::{RevocationsCommand, RevocationsLsArgs, RevokeArgs, UnrevokeArgs};
+pub use sessions::{
+    SessionKindArg, SessionStateArg, SessionTerminateArgs, SessionsCommand, SessionsLsArgs,
+};
+
 const EXIT_FAILED: u8 = 1;
 const EXIT_USAGE: u8 = 2;
 const EXIT_NOT_SIGNED_IN: u8 = 3;
@@ -294,6 +308,11 @@ pub enum ServicesCommand {
     Reject(RemoveArgs),
     #[command(about = "Remove a service")]
     Rm(RemoveArgs),
+    #[command(about = "List and forget the rejections the server remembers")]
+    Rejections {
+        #[command(subcommand)]
+        command: RejectionsCommand,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -497,6 +516,38 @@ pub enum AdminOperation {
         about = "Print the server address, the CA pin and the services domain for enrolling nodes"
     )]
     AddConfig(AddConfigArgs),
+    #[command(about = "List the revocations")]
+    Revocations {
+        #[command(subcommand)]
+        command: RevocationsCommand,
+    },
+    #[command(
+        about = "Revoke a user, a certificate or a node",
+        long_about = "Revoke a user (every certificate of the user, now and until the revocation is removed), one certificate by its serial, or a node. The live connections of the subject are cut at once. The command asks on a terminal; without one it stops with exit status 2 unless --yes is given. It prints the id of the revocation, which `jaunt admin unrevoke` takes."
+    )]
+    Revoke(RevokeArgs),
+    #[command(about = "Remove a revocation")]
+    Unrevoke(UnrevokeArgs),
+    #[command(about = "List, show and end sessions")]
+    Sessions {
+        #[command(subcommand)]
+        command: SessionsCommand,
+    },
+    #[command(about = "Read and export the audit trail")]
+    Audit {
+        #[command(subcommand)]
+        command: AuditCommand,
+    },
+    #[command(about = "Ask who would reach a resource")]
+    Access {
+        #[command(subcommand)]
+        command: AccessCommand,
+    },
+    #[command(about = "Show the certificate authorities")]
+    Ca {
+        #[command(subcommand)]
+        command: CaCommand,
+    },
 }
 
 impl AdminOperation {
@@ -521,6 +572,10 @@ impl AdminOperation {
                 | ServicesCommand::Access(args) => &args.common.profile,
                 ServicesCommand::Approve(args) => &args.common.profile,
                 ServicesCommand::Reject(args) | ServicesCommand::Rm(args) => &args.common.profile,
+                ServicesCommand::Rejections { command } => match command {
+                    RejectionsCommand::Ls(args) => &args.common.profile,
+                    RejectionsCommand::Forget(args) => &args.common.profile,
+                },
             },
             AdminOperation::JoinTokens { command } => match command {
                 JoinTokensCommand::Create(args) => &args.common.profile,
@@ -532,6 +587,26 @@ impl AdminOperation {
                 ResourcesCommand::Ls(args) => &args.common.profile,
             },
             AdminOperation::AddConfig(args) => &args.common.profile,
+            AdminOperation::Revocations { command } => match command {
+                RevocationsCommand::Ls(args) => &args.common.profile,
+            },
+            AdminOperation::Revoke(args) => &args.common.profile,
+            AdminOperation::Unrevoke(args) => &args.common.profile,
+            AdminOperation::Sessions { command } => match command {
+                SessionsCommand::Ls(args) => &args.common.profile,
+                SessionsCommand::Show(args) => &args.common.profile,
+                SessionsCommand::Terminate(args) => &args.common.profile,
+            },
+            AdminOperation::Audit { command } => match command {
+                AuditCommand::Query(args) => &args.common.profile,
+                AuditCommand::Export(args) => &args.common.profile,
+            },
+            AdminOperation::Access { command } => match command {
+                AccessCommand::Check(args) => &args.common.profile,
+            },
+            AdminOperation::Ca { command } => match command {
+                CaCommand::Status(args) => &args.common.profile,
+            },
         }
     }
 }
@@ -613,6 +688,34 @@ fn pick_id(value: &Value, key: &str) -> Result<String, Stop> {
         .filter(|id| is_id(id))
         .map(str::to_owned)
         .ok_or_else(Stop::bad_answer)
+}
+
+fn explained(err: AdminError, meanings: &[(u16, &str, &str)]) -> Stop {
+    let AdminError::Server {
+        status,
+        code: Some(code),
+        ..
+    } = &err
+    else {
+        return Stop::from(err);
+    };
+    match meanings
+        .iter()
+        .find(|(known, name, _)| known == status && name == code)
+    {
+        Some((_, _, meaning)) => Stop::Failed(format!(
+            "the server refused the request: HTTP {status} {code} ({meaning})"
+        )),
+        None => Stop::from(err),
+    }
+}
+
+fn pick_text_id(text: &str) -> Result<&str, Stop> {
+    if is_id(text) {
+        Ok(text)
+    } else {
+        Err(Stop::bad_answer())
+    }
 }
 
 fn require_consent_possible(prompt: &dyn ConsentPrompt, yes: bool) -> Outcome {
@@ -722,6 +825,10 @@ fn dispatch(
             ServicesCommand::Approve(args) => run_service_approve(context, args),
             ServicesCommand::Reject(args) => run_service_decision(context, args, prompt, false),
             ServicesCommand::Rm(args) => run_service_decision(context, args, prompt, true),
+            ServicesCommand::Rejections { command } => match command {
+                RejectionsCommand::Ls(args) => rejections::run_ls(context, args),
+                RejectionsCommand::Forget(args) => rejections::run_forget(context, args, prompt),
+            },
         },
         AdminOperation::JoinTokens { command } => match command {
             JoinTokensCommand::Create(args) => run_join_token_create(context, args),
@@ -733,6 +840,26 @@ fn dispatch(
             ResourcesCommand::Ls(args) => run_resources_ls(context, args),
         },
         AdminOperation::AddConfig(args) => run_add_config(context, args),
+        AdminOperation::Revocations { command } => match command {
+            RevocationsCommand::Ls(args) => revocations::run_ls(context, args),
+        },
+        AdminOperation::Revoke(args) => revocations::run_revoke(context, args, prompt),
+        AdminOperation::Unrevoke(args) => revocations::run_unrevoke(context, args, prompt),
+        AdminOperation::Sessions { command } => match command {
+            SessionsCommand::Ls(args) => sessions::run_ls(context, args),
+            SessionsCommand::Show(args) => sessions::run_show(context, args),
+            SessionsCommand::Terminate(args) => sessions::run_terminate(context, args, prompt),
+        },
+        AdminOperation::Audit { command } => match command {
+            AuditCommand::Query(args) => audit::run_query(context, args),
+            AuditCommand::Export(args) => audit::run_export(context, args),
+        },
+        AdminOperation::Access { command } => match command {
+            AccessCommand::Check(args) => inspect::run_access_check(context, args),
+        },
+        AdminOperation::Ca { command } => match command {
+            CaCommand::Status(args) => inspect::run_ca_status(context, args),
+        },
     }
 }
 
@@ -949,6 +1076,7 @@ fn run_enrolment_decision(
         AdminError::Server {
             status: 422,
             code: Some(code),
+            ..
         } if code == "invalid_intent" => Stop::Failed(INTENT_GONE.to_owned()),
         other => Stop::from(other),
     })?;

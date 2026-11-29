@@ -29,6 +29,41 @@ pub const JOIN_VIEW: &str = r#""id":"j-1","scope":{"prefix":"web-"},"labels":{"e
 pub const RESOURCES: &str = r#"{"resources":[{"kind":"server","name":"web-01","labels":{},"state":"connected","connect":null,"id":"n-1","hostname":"h","flags":[]}],"counts":{"all":1,"server":1,"kubernetes":0,"postgres":0,"tcp":0},"next":null,"truncated":false}"#;
 pub const ADD_CONFIG: &str = r#"{"server":"https://jaunt.example","ca_pin":"sha256:abcd","services_domain":"svc.example","apt_repo":null}"#;
 
+pub const REVOCATION: &str = r#""id":"r-1","kind":"user","subject":"u-1","reason":"left the company","created_at":1700000000,"created_by":"signed:u-9""#;
+pub const SESSION_FIELDS: &str = r#""id":"s-1","state":"active","user_id":"u-1","user_email":"ann@example.com","node_id":"n-1","node_name":"web-01","login":"root","created_at":1700000000,"authorized_at":1700000001,"ended_at":null,"end_reason":null,"exit_status":null,"bytes_in":10,"bytes_out":20,"recording":"complete","origin":"ssh","audit_incomplete":false,"target":null,"parent_session_id":null,"kind":"ssh","service_id":null,"service":null,"db_user":null,"db_name":null"#;
+pub const AUDIT_EVENT: &str = r#"{"v":1,"id":"e-1","type":"session.start","time":"2023-11-14T22:13:20.000Z","actor":"u-1","node":"n-1","session_id":"s-1","fields":{"login":"root","serial":7}}"#;
+pub const PREVIEW: &str = r#"{"kind":"kubernetes","name":"prod-eu","labels":{"env":"prod"},"policy_hash":"abc","policy_loaded_at":1700000000,"allows":[{"role":"ops","users":["ann@example.com"],"groups":["ops"],"admin":[],"kube_users":["view"],"kube_groups":[],"record_exec":false,"record_input":false}],"denies":[{"role":"no-prod","users":[],"groups":["contractors"],"kube_users":null,"kube_groups":["admins"]}]}"#;
+pub const CA: &str = r#"{"version":1,"user":{"keys":[{"state":"active","fingerprint":"aa11"},{"state":"next","fingerprint":"bb22"}],"trust_id":"t-1","nodes":{"current":3,"behind":1,"offline":0,"behind_names":["web-02"],"offline_names":[]},"old_certificates":{"count":2,"nearest_valid_before":1700000000,"farthest_valid_before":1700003600},"steps":[{"step":"promote","allowed":false,"reasons":["1 node behind"],"line":"promote: blocked: 1 node behind"}]},"host":{"keys":[{"state":"active","fingerprint":"cc33"}],"trust_id":"t-2","old_host_trust_certificates":{"count":0,"nearest_valid_before":null,"farthest_valid_before":null},"nodes_on_previous_host_keys":{"count":0,"names":[]},"steps":[]}}"#;
+pub const REJECTIONS: &str = r#"{"rejections":[{"id":"x-1","kind":"kubernetes","name":"prod-eu","labels":{"env":"prod"},"address_hint":null,"settings":{},"rejected_by":"signed:u-9","rejected_at":1700000000,"last_announced_at":1700000100,"current":true}],"next":null}"#;
+
+pub fn revocations() -> String {
+    format!(r#"{{"revocations":[{{{REVOCATION}}}],"next":null}}"#)
+}
+
+pub fn revoked(created: bool, terminated: u32) -> String {
+    format!(
+        r#"{{"revocation":{{{REVOCATION}}},"created":{created},"terminated_sessions":{terminated}}}"#
+    )
+}
+
+pub fn sessions() -> String {
+    format!(r#"{{"sessions":[{{{SESSION_FIELDS}}}],"next":null}}"#)
+}
+
+pub fn session_detail() -> String {
+    format!(
+        r#"{{{SESSION_FIELDS},"serial":7,"expires_at":1700040000,"max_duration_secs":43200,"client_addr":"203.0.113.9"}}"#
+    )
+}
+
+pub fn audit_page(events: &[String], next: Option<&str>) -> String {
+    let next = next.map_or_else(|| "null".to_owned(), |cursor| format!("\"{cursor}\""));
+    format!(
+        r#"{{"events":[{}],"next_cursor":{next}}}"#,
+        events.join(",")
+    )
+}
+
 pub fn service_list() -> String {
     format!(r#"{{"services":[{{{SERVICE_FIELDS}}}],"next":null}}"#)
 }
@@ -98,6 +133,25 @@ pub fn standard_replies() -> Vec<AdminReply> {
         AdminReply::new("DELETE", "/v1/admin/join-tokens/j-1", 204, ""),
         ok("GET", "/v1/admin/resources", RESOURCES),
         ok("GET", "/v1/admin/add-config", ADD_CONFIG),
+        ok("GET", "/v1/admin/revocations", &revocations()),
+        AdminReply::new("POST", "/v1/admin/revocations", 201, &revoked(true, 2)),
+        AdminReply::new("DELETE", "/v1/admin/revocations/r-1", 204, ""),
+        ok("GET", "/v1/admin/sessions", &sessions()),
+        ok("GET", "/v1/admin/sessions/s-1", &session_detail()),
+        AdminReply::new("POST", "/v1/admin/sessions/s-1/terminate", 204, ""),
+        ok(
+            "GET",
+            "/v1/admin/audit",
+            &audit_page(&[AUDIT_EVENT.to_owned()], None),
+        ),
+        ok("POST", "/v1/admin/access/preview", PREVIEW),
+        ok("GET", "/v1/admin/ca", CA),
+        ok("GET", "/v1/admin/service-rejections", REJECTIONS),
+        ok(
+            "DELETE",
+            "/v1/admin/service-rejections/x-1",
+            r#"{"requested":"s-1"}"#,
+        ),
     ]
 }
 

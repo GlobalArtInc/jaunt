@@ -56,6 +56,23 @@ impl Listing {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct Paging<'a> {
+    pub rows_key: &'a str,
+    pub next_key: &'a str,
+    pub cursor_param: &'static str,
+}
+
+impl<'a> Paging<'a> {
+    pub const fn standard(rows_key: &'a str) -> Paging<'a> {
+        Paging {
+            rows_key,
+            next_key: "next",
+            cursor_param: "cursor",
+        }
+    }
+}
+
 pub fn list(
     context: &AdminContext<'_>,
     path: &str,
@@ -64,6 +81,18 @@ pub fn list(
     page_max: usize,
     limit: usize,
 ) -> Result<Listing, AdminError> {
+    list_paged(context, path, query, Paging::standard(key), page_max, limit)
+}
+
+pub fn list_paged(
+    context: &AdminContext<'_>,
+    path: &str,
+    query: &Query,
+    paging: Paging<'_>,
+    page_max: usize,
+    limit: usize,
+) -> Result<Listing, AdminError> {
+    let key = paging.rows_key;
     let bad = || AdminError::Api(ApiError::BadResponse);
     let mut rows: Vec<Value> = Vec::new();
     let mut first: Option<(Value, Body)> = None;
@@ -79,7 +108,7 @@ pub fn list(
         let page_query = query
             .clone()
             .with("limit", size.to_string())
-            .with_some("cursor", cursor.clone());
+            .with_some(paging.cursor_param, cursor.clone());
         let target = format!("{path}{}", page_query.suffix());
         let body = get(context, &target)?;
         let value = parse_json(&body)?;
@@ -88,7 +117,7 @@ pub fn list(
             .and_then(Value::as_array)
             .ok_or_else(bad)?
             .clone();
-        let next = match value.get("next") {
+        let next = match value.get(paging.next_key) {
             None | Some(Value::Null) => None,
             Some(Value::String(text)) if is_cursor(text) => {
                 if seen.contains(text) {
@@ -137,7 +166,7 @@ pub fn list(
     if let Some(object) = value.as_object_mut() {
         object.insert(key.to_owned(), Value::Array(rows));
         object.insert(
-            "next".to_owned(),
+            paging.next_key.to_owned(),
             last_next.map_or(Value::Null, Value::String),
         );
     }

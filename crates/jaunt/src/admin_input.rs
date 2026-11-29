@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::display::printable;
+use chrono::{DateTime, SecondsFormat, Timelike, Utc};
 use jaunt_proto::{
     MAX_JOIN_TOKEN_SERVICES, MAX_JOIN_TOKEN_SERVICES_TEXT, ServiceAllowance, ServiceKind,
     service_allowances_text,
@@ -22,6 +24,15 @@ const MAX_QUERY_PREFIX_CHARS: usize = 128;
 const MAX_CREATED_BY_LEN: usize = 128;
 const MAX_CURSOR_LEN: usize = 512;
 const RESERVED_LABEL_KEY: &str = "name";
+const MAX_REVOKE_REASON_CHARS: usize = 256;
+const MAX_TERMINATE_REASON_CHARS: usize = 200;
+const MAX_SESSION_FILTER_CHARS: usize = 256;
+const MAX_AUDIT_TEXT_CHARS: usize = 128;
+const MAX_AUDIT_TYPE_CHARS: usize = 64;
+const MAX_SERIAL_DIGITS: usize = 19;
+const LAST_AUDIT_SECOND: i64 = 253_402_300_799;
+const LAST_AUDIT_NANOS: u32 = 999_000_000;
+pub const MAX_EXPORT_EVENTS: usize = 10_000;
 const TTL_USAGE: &str = "use a whole number followed by s, m, h or d, for example 30m or 2d";
 
 pub fn is_id(text: &str) -> bool {
@@ -137,6 +148,17 @@ pub fn parse_node_name(text: &str) -> Result<String, String> {
     } else {
         Err(
             "a node name is 1 to 63 lowercase letters, digits or -, starting and ending with a letter or digit"
+                .to_owned(),
+        )
+    }
+}
+
+pub fn parse_resource_name(text: &str) -> Result<String, String> {
+    if is_dns_label(text) {
+        Ok(text.to_owned())
+    } else {
+        Err(
+            "a resource name is 1 to 63 lowercase letters, digits or -, starting and ending with a letter or digit"
                 .to_owned(),
         )
     }
@@ -297,6 +319,117 @@ pub fn parse_created_by(text: &str) -> Result<String, String> {
     }
 }
 
+pub fn parse_serial(text: &str) -> Result<String, String> {
+    let canonical = !text.is_empty()
+        && text.len() <= MAX_SERIAL_DIGITS
+        && text.bytes().all(|byte| byte.is_ascii_digit())
+        && !text.starts_with('0')
+        && text.parse::<i64>().is_ok_and(|serial| serial > 0);
+    if canonical {
+        Ok(text.to_owned())
+    } else {
+        Err("a certificate serial is a positive whole number without leading zeros".to_owned())
+    }
+}
+
+pub fn parse_revoke_reason(text: &str) -> Result<String, String> {
+    if text.trim().is_empty()
+        || text.chars().count() > MAX_REVOKE_REASON_CHARS
+        || text.chars().any(char::is_control)
+    {
+        Err(format!(
+            "the reason is 1 to {MAX_REVOKE_REASON_CHARS} characters without control characters"
+        ))
+    } else {
+        Ok(text.to_owned())
+    }
+}
+
+pub fn parse_terminate_reason(text: &str) -> Result<String, String> {
+    if text.trim().is_empty()
+        || text.chars().count() > MAX_TERMINATE_REASON_CHARS
+        || printable(text) != text
+    {
+        Err(format!(
+            "the reason is 1 to {MAX_TERMINATE_REASON_CHARS} printable characters, without control or invisible characters"
+        ))
+    } else {
+        Ok(text.to_owned())
+    }
+}
+
+pub fn parse_session_filter(text: &str) -> Result<String, String> {
+    if text.is_empty()
+        || text.chars().count() > MAX_SESSION_FILTER_CHARS
+        || text.chars().any(char::is_control)
+    {
+        Err(format!(
+            "the filter is 1 to {MAX_SESSION_FILTER_CHARS} characters without control characters"
+        ))
+    } else {
+        Ok(text.to_owned())
+    }
+}
+
+pub fn parse_audit_type(text: &str) -> Result<String, String> {
+    let well_formed = !text.is_empty()
+        && text.chars().count() <= MAX_AUDIT_TYPE_CHARS
+        && text
+            .chars()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '.' | '_'));
+    if well_formed {
+        Ok(text.to_owned())
+    } else {
+        Err(format!(
+            "an event type or prefix is 1 to {MAX_AUDIT_TYPE_CHARS} lower-case letters, digits, . or _, for example session."
+        ))
+    }
+}
+
+pub fn parse_audit_text(text: &str) -> Result<String, String> {
+    if text.is_empty()
+        || text.chars().count() > MAX_AUDIT_TEXT_CHARS
+        || text.chars().any(char::is_control)
+    {
+        Err(format!(
+            "the filter is 1 to {MAX_AUDIT_TEXT_CHARS} characters without control characters"
+        ))
+    } else {
+        Ok(text.to_owned())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditTime {
+    pub text: String,
+    pub millis: i64,
+}
+
+pub fn parse_audit_time(text: &str) -> Result<AuditTime, String> {
+    let malformed = || {
+        "give a time as RFC 3339, for example 2026-11-29T10:00:00Z or 2026-11-29T13:00:00+03:00"
+            .to_owned()
+    };
+    let parsed = DateTime::parse_from_rfc3339(text).map_err(|_| malformed())?;
+    let utc = parsed.with_timezone(&Utc);
+    if utc.nanosecond() >= 1_000_000_000 {
+        return Err(malformed());
+    }
+    let secs = utc.timestamp();
+    let in_range = secs >= 0
+        && (secs < LAST_AUDIT_SECOND
+            || (secs == LAST_AUDIT_SECOND && utc.nanosecond() <= LAST_AUDIT_NANOS));
+    if !in_range {
+        return Err(
+            "the time must be between 1970-01-01T00:00:00Z and 9999-12-31T23:59:59.999Z".to_owned(),
+        );
+    }
+    Ok(AuditTime {
+        text: utc.to_rfc3339_opts(SecondsFormat::AutoSi, true),
+        millis: utc.timestamp_millis(),
+    })
+}
+
 pub fn percent_encode(text: &str) -> String {
     let mut encoded = String::with_capacity(text.len());
     for byte in text.bytes() {
@@ -452,9 +585,11 @@ mod tests {
     ];
 
     use super::{
-        Query, collect_labels, collect_services, is_cursor, is_id, is_join_secret, parse_code,
-        parse_created_by, parse_join_ttl, parse_join_uses, parse_label, parse_label_filter,
-        parse_limit, parse_node_name, parse_node_prefix, parse_service, percent_encode,
+        Query, collect_labels, collect_services, is_cursor, is_id, is_join_secret,
+        parse_audit_text, parse_audit_time, parse_audit_type, parse_code, parse_created_by,
+        parse_join_ttl, parse_join_uses, parse_label, parse_label_filter, parse_limit,
+        parse_node_name, parse_node_prefix, parse_resource_name, parse_revoke_reason, parse_serial,
+        parse_service, parse_session_filter, parse_terminate_reason, percent_encode,
     };
 
     #[test]
@@ -686,6 +821,111 @@ mod tests {
                 }
             };
             assert_eq!(outcome, *accepted, "{kind} {inputs:?}");
+        }
+    }
+
+    #[test]
+    fn serials_reasons_and_filters_follow_the_routes() {
+        for good in ["1", "42", "9223372036854775807"] {
+            assert!(parse_serial(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "",
+            "0",
+            "007",
+            "-1",
+            "+1",
+            "1.0",
+            "x",
+            "9223372036854775808",
+        ] {
+            assert!(parse_serial(bad).is_err(), "{bad}");
+        }
+        let longest = "\u{e9}".repeat(256);
+        assert!(parse_revoke_reason("left the company").is_ok());
+        assert!(parse_revoke_reason(&longest).is_ok());
+        assert!(parse_revoke_reason("zero\u{200b}width").is_ok());
+        for bad in ["", "  ", "a\nb", "bell\u{7}", &"x".repeat(257)] {
+            assert!(parse_revoke_reason(bad).is_err(), "{bad:?}");
+        }
+        assert!(parse_terminate_reason(&"\u{e9}".repeat(200)).is_ok());
+        for bad in [
+            "",
+            "  ",
+            "a\nb",
+            "zero\u{200b}width",
+            "right\u{202e}left",
+            &"x".repeat(201),
+        ] {
+            assert!(parse_terminate_reason(bad).is_err(), "{bad:?}");
+        }
+        assert!(parse_session_filter("ann@example.com").is_ok());
+        for bad in ["", "a\nb", &"x".repeat(257)] {
+            assert!(parse_session_filter(bad).is_err(), "{bad:?}");
+        }
+        assert!(parse_resource_name("prod-eu").is_ok());
+        for bad in ["", "Prod", "-a", "a-", "a.b", &"a".repeat(64)] {
+            assert!(parse_resource_name(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn audit_filters_follow_the_route() {
+        for good in ["session.", "login.started", "a_b", &"a".repeat(64)] {
+            assert!(parse_audit_type(good).is_ok(), "{good}");
+        }
+        for bad in ["", "Session.", "a%", "a b", "a-b", &"a".repeat(65)] {
+            assert!(parse_audit_type(bad).is_err(), "{bad}");
+        }
+        assert!(parse_audit_text("node:n-1").is_ok());
+        assert!(parse_audit_text(&"a".repeat(128)).is_ok());
+        for bad in ["", "a\nb", &"a".repeat(129)] {
+            assert!(parse_audit_text(bad).is_err(), "{bad:?}");
+        }
+        for (given, sent, millis) in [
+            (
+                "2023-11-14T22:13:20Z",
+                "2023-11-14T22:13:20Z",
+                1_700_000_000_000,
+            ),
+            (
+                "2023-11-14T22:13:20.5Z",
+                "2023-11-14T22:13:20.500Z",
+                1_700_000_000_500,
+            ),
+            (
+                "2023-11-14T23:13:20+01:00",
+                "2023-11-14T22:13:20Z",
+                1_700_000_000_000,
+            ),
+            (
+                "2023-11-14t22:13:20z",
+                "2023-11-14T22:13:20Z",
+                1_700_000_000_000,
+            ),
+        ] {
+            let parsed = parse_audit_time(given).unwrap();
+            assert_eq!(
+                (parsed.text.as_str(), parsed.millis),
+                (sent, millis),
+                "{given}"
+            );
+        }
+        for bad in [
+            "",
+            "yesterday",
+            "2023-11-14",
+            "2023-11-14T22:13:20",
+            "2023-13-14T22:13:20Z",
+            "2023-11-14T22:13:60Z",
+            "1700000000",
+            "1969-12-31T23:59:59Z",
+            "1970-01-01T00:00:00+01:00",
+            "0000-01-01T00:00:00Z",
+            "9999-12-31T23:59:59-01:00",
+            "9999-12-31T23:59:59.9991Z",
+        ] {
+            assert!(parse_audit_time(bad).is_err(), "{bad}");
         }
     }
 }

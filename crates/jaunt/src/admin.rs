@@ -121,11 +121,17 @@ pub enum AdminError {
     InvalidToken(&'static str),
     #[error("the server's pages repeat a cursor it already gave, so the list is not shown")]
     CursorLoop,
-    #[error("{}", describe_server_refusal(*.status, .code.as_deref()))]
-    Server { status: u16, code: Option<String> },
+    #[error("{}", describe_server_refusal(*.status, .code.as_deref(), *.retry_after))]
+    Server {
+        status: u16,
+        code: Option<String>,
+        retry_after: Option<u64>,
+    },
 }
 
-fn describe_server_refusal(status: u16, code: Option<&str>) -> String {
+const MAX_RETRY_AFTER_SECS: u64 = 86_400;
+
+fn describe_server_refusal(status: u16, code: Option<&str>, retry_after: Option<u64>) -> String {
     let mut text = format!("the server refused the request: HTTP {status}");
     if let Some(code) = code {
         text.push(' ');
@@ -135,7 +141,12 @@ fn describe_server_refusal(status: u16, code: Option<&str>) -> String {
         FORBIDDEN => {
             text.push_str(" (your roles do not grant the administrator right this command needs)")
         }
-        TOO_MANY => text.push_str(" (too many signed requests, retry later)"),
+        TOO_MANY => match retry_after {
+            Some(secs) => text.push_str(&format!(
+                " (too many signed requests, retry after {secs} s)"
+            )),
+            None => text.push_str(" (too many signed requests, retry later)"),
+        },
         _ => {}
     }
     text
@@ -151,12 +162,28 @@ pub fn server_error_code(body: &[u8]) -> Option<String> {
     well_formed.then_some(code)
 }
 
+fn retry_after_secs(body: &[u8]) -> Option<u64> {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()?
+        .get("retry_after")?
+        .as_u64()
+        .filter(|secs| (1..=MAX_RETRY_AFTER_SECS).contains(secs))
+}
+
 pub fn command_refusal(status: u16, body: &[u8]) -> AdminError {
     let code = server_error_code(body);
     match (status, code) {
         (UNAUTHORIZED, _) => AdminError::Refused,
         (NOT_FOUND, None) => AdminError::NotFound,
-        (status, code) => AdminError::Server { status, code },
+        (status, code) => AdminError::Server {
+            status,
+            code,
+            retry_after: if status == TOO_MANY {
+                retry_after_secs(body)
+            } else {
+                None
+            },
+        },
     }
 }
 
@@ -804,6 +831,46 @@ mod tests {
         assert!(forbidden.contains("do not grant"), "{forbidden}");
         let busy = command_refusal(429, br#"{"error":"too_many_requests"}"#).to_string();
         assert!(busy.contains("retry later"), "{busy}");
+        for (body, shown) in [
+            (
+                &br#"{"error":"too_many_requests","retry_after":7}"#[..],
+                "retry after 7 s",
+            ),
+            (
+                &br#"{"error":"too_many_requests","retry_after":86400}"#[..],
+                "retry after 86400 s",
+            ),
+            (
+                &br#"{"error":"too_many_requests","retry_after":86401}"#[..],
+                "retry later",
+            ),
+            (
+                &br#"{"error":"too_many_requests","retry_after":0}"#[..],
+                "retry later",
+            ),
+            (
+                &br#"{"error":"too_many_requests","retry_after":-3}"#[..],
+                "retry later",
+            ),
+            (
+                &br#"{"error":"too_many_requests","retry_after":99999999999999999999}"#[..],
+                "retry later",
+            ),
+            (
+                &br#"{"error":"too_many_requests","retry_after":"7\u001b"}"#[..],
+                "retry later",
+            ),
+            (
+                &br#"{"error":"too_many_requests","retry_after":2.5}"#[..],
+                "retry later",
+            ),
+        ] {
+            let text = command_refusal(429, body).to_string();
+            assert!(text.contains(shown), "{text}");
+            assert!(!text.contains('\u{1b}'), "{text:?}");
+        }
+        let other = command_refusal(503, br#"{"error":"unavailable","retry_after":7}"#).to_string();
+        assert!(!other.contains("retry"), "{other}");
         let other = command_refusal(409, br#"{"error":"service_approved"}"#).to_string();
         assert!(other.ends_with("HTTP 409 service_approved"), "{other}");
         assert!(matches!(command_refusal(404, b""), AdminError::NotFound));

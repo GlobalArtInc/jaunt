@@ -309,7 +309,11 @@ impl ConsentPrompt for Declining {
     }
 }
 
-fn decline(harness: &Harness, args: &[&str]) -> ExitCode {
+pub(crate) fn decline(harness: &Harness, args: &[&str]) -> ExitCode {
+    decide(harness, args, &Declining)
+}
+
+pub(crate) fn decide(harness: &Harness, args: &[&str], prompt: &dyn ConsentPrompt) -> ExitCode {
     let parsed =
         Wrapper::try_parse_from(std::iter::once("admin").chain(args.iter().copied())).unwrap();
     let AdminCommand::Operation(operation) = parsed.command else {
@@ -320,7 +324,7 @@ fn decline(harness: &Harness, args: &[&str]) -> ExitCode {
         user_home: Some(harness.home.parent().unwrap().join("userhome")),
         ssh_auth_sock: None,
     };
-    run_with(&operation, &environment, &Declining)
+    run_with(&operation, &environment, prompt)
 }
 
 #[test]

@@ -6,6 +6,13 @@ use serde_json::Value;
 use crate::admin_api::{Cut, MAX_PAGES};
 use crate::display::{format_local, printable};
 
+mod records;
+
+pub use records::{
+    forgotten_text, render_audit, render_ca, render_preview, render_rejections, render_revocations,
+    render_revoked, render_session_detail, render_sessions,
+};
+
 const NONE_SHOWN: &str = "-";
 const COLUMN_GAP: usize = 2;
 const LIMIT_NOTE: &str = "The list is cut: more rows exist. Raise --limit to see them.";
