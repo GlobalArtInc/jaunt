@@ -97,6 +97,32 @@ pub enum UpstreamError {
     Closed,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum DialError {
+    #[error("connecting to the database failed: {0}")]
+    Connect(std::io::ErrorKind),
+    #[error("the database did not accept the connection in time")]
+    Timeout,
+    #[error("the database refused TLS")]
+    TlsRefused,
+    #[error("the TLS handshake with the database failed: {0}")]
+    Handshake(&'static str),
+    #[error("the connection to the database failed: {0}")]
+    Io(std::io::ErrorKind),
+}
+
+impl From<DialError> for UpstreamError {
+    fn from(error: DialError) -> Self {
+        match error {
+            DialError::Connect(kind) => Self::Connect(kind),
+            DialError::Timeout => Self::Timeout,
+            DialError::TlsRefused => Self::TlsRefused,
+            DialError::Handshake(reason) => Self::Handshake(reason),
+            DialError::Io(kind) => Self::Io(kind),
+        }
+    }
+}
+
 pub enum LoginError {
     Password,
     Refused(Notice),
@@ -203,12 +229,12 @@ pub fn cancel_config(
 async fn bounded<T>(
     clock: &Arc<dyn Clock>,
     deadline: SystemTime,
-    work: impl Future<Output = Result<T, UpstreamError>>,
-) -> Result<T, UpstreamError> {
+    work: impl Future<Output = Result<T, DialError>>,
+) -> Result<T, DialError> {
     tokio::select! {
         biased;
         result = work => result,
-        () = clock.sleep_until(deadline) => Err(UpstreamError::Timeout),
+        () = clock.sleep_until(deadline) => Err(DialError::Timeout),
     }
 }
 
@@ -223,28 +249,28 @@ pub async fn open(
     config: Arc<ClientConfig>,
     clock: &Arc<dyn Clock>,
     timeout: Duration,
-) -> Result<Upstream, UpstreamError> {
+) -> Result<Upstream, DialError> {
     let deadline = deadline(clock, timeout);
     bounded(clock, deadline, async {
         let mut tcp = TcpStream::connect(address)
             .await
-            .map_err(|error| UpstreamError::Connect(error.kind()))?;
+            .map_err(|error| DialError::Connect(error.kind()))?;
         tcp.set_nodelay(true)
-            .map_err(|error| UpstreamError::Io(error.kind()))?;
+            .map_err(|error| DialError::Io(error.kind()))?;
         tcp.write_all(&SSL_REQUEST)
             .await
-            .map_err(|error| UpstreamError::Io(error.kind()))?;
+            .map_err(|error| DialError::Io(error.kind()))?;
         let mut answer = [0_u8; 1];
         tcp.read_exact(&mut answer)
             .await
-            .map_err(|error| UpstreamError::Io(error.kind()))?;
+            .map_err(|error| DialError::Io(error.kind()))?;
         if answer[0] != SSL_ACCEPTED {
-            return Err(UpstreamError::TlsRefused);
+            return Err(DialError::TlsRefused);
         }
         TlsConnector::from(config)
             .connect(server_name.clone(), tcp)
             .await
-            .map_err(|error| UpstreamError::Handshake(handshake_reason(&error)))
+            .map_err(|error| DialError::Handshake(handshake_reason(&error)))
     })
     .await
 }
@@ -388,7 +414,7 @@ pub async fn send_cancel(
     key: &BackendKeyData,
     clock: &Arc<dyn Clock>,
     timeout: Duration,
-) -> Result<(), UpstreamError> {
+) -> Result<(), DialError> {
     let deadline = deadline(clock, timeout);
     let mut upstream = open(
         &target.address,
@@ -403,11 +429,11 @@ pub async fn send_cancel(
         upstream
             .write_all(&request)
             .await
-            .map_err(|error| UpstreamError::Io(error.kind()))?;
+            .map_err(|error| DialError::Io(error.kind()))?;
         upstream
             .flush()
             .await
-            .map_err(|error| UpstreamError::Io(error.kind()))?;
+            .map_err(|error| DialError::Io(error.kind()))?;
         let mut sink = [0_u8; 64];
         while let Ok(read) = upstream.read(&mut sink).await {
             if read == 0 {

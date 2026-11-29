@@ -14,7 +14,7 @@ use rustls::{RootCertStore, ServerConfig};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinHandle};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 use x509_parser::parse_x509_certificate;
@@ -98,6 +98,16 @@ pub enum Mode {
     Greeting(usize),
     ScsOff,
     Encoding(&'static str),
+    NoKey,
+    Hangup,
+    BadTls,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mark {
+    Cancel,
+    Terminate,
+    Closed,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -111,6 +121,7 @@ pub struct Seen {
     pub closed: usize,
     pub query_bytes: usize,
     pub copied: Vec<u8>,
+    pub timeline: Vec<Mark>,
 }
 
 struct Shared {
@@ -119,6 +130,7 @@ struct Shared {
     config: Arc<ServerConfig>,
     changes: watch::Sender<u64>,
     key_bytes: usize,
+    sessions: Mutex<Vec<AbortHandle>>,
 }
 
 impl Shared {
@@ -131,12 +143,17 @@ impl Shared {
 pub struct FakePg {
     pub address: String,
     shared: Arc<Shared>,
-    task: JoinHandle<()>,
+    task: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Drop for FakePg {
     fn drop(&mut self) {
-        self.task.abort();
+        if let Some(task) = self.task.lock().unwrap().take() {
+            task.abort();
+        }
+        for session in self.shared.sessions.lock().unwrap().drain(..) {
+            session.abort();
+        }
     }
 }
 
@@ -178,21 +195,34 @@ impl FakePg {
             config: Arc::new(config),
             changes: watch::Sender::new(0),
             key_bytes: options.key_bytes,
+            sessions: Mutex::new(Vec::new()),
         });
         let accepting = shared.clone();
         let task = tokio::spawn(async move {
             let mut index = 0_usize;
-            let mut sessions = tokio::task::JoinSet::new();
             while let Ok((tcp, _)) = listener.accept().await {
                 index += 1;
                 accepting.record(|seen| seen.connections += 1);
-                sessions.spawn(serve(tcp, accepting.clone(), index));
+                let session = tokio::spawn(serve(tcp, accepting.clone(), index));
+                accepting
+                    .sessions
+                    .lock()
+                    .unwrap()
+                    .push(session.abort_handle());
             }
         });
         Self {
             address,
             shared,
-            task,
+            task: Mutex::new(Some(task)),
+        }
+    }
+
+    pub async fn stop_listening(&self) {
+        let task = self.task.lock().unwrap().take();
+        if let Some(task) = task {
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
         }
     }
 
@@ -318,12 +348,20 @@ async fn serve(mut tcp: TcpStream, shared: Arc<Shared>, index: usize) {
             shared.record(|seen| seen.closed += 1);
             return;
         }
+        Mode::Hangup => return,
+        Mode::BadTls => {
+            drop(tcp.write_all(b"Snot tls at all").await);
+            let mut rest = Vec::new();
+            drop(tcp.read_to_end(&mut rest).await);
+            return;
+        }
         Mode::Normal
         | Mode::Password(_)
         | Mode::Refuse(_)
         | Mode::Greeting(_)
         | Mode::ScsOff
-        | Mode::Encoding(_) => {}
+        | Mode::Encoding(_)
+        | Mode::NoKey => {}
     }
     if tcp.write_all(b"S").await.is_err() {
         return;
@@ -339,7 +377,10 @@ async fn serve(mut tcp: TcpStream, shared: Arc<Shared>, index: usize) {
     if code == CANCEL_CODE {
         let process_id = i32::from_be_bytes([packet[4], packet[5], packet[6], packet[7]]);
         let key = packet[8..].to_vec();
-        shared.record(|seen| seen.cancels.push((process_id, key)));
+        shared.record(|seen| {
+            seen.cancels.push((process_id, key));
+            seen.timeline.push(Mark::Cancel);
+        });
         return;
     }
     let startup = parameters(&packet[4..]);
@@ -391,7 +432,10 @@ async fn serve(mut tcp: TcpStream, shared: Arc<Shared>, index: usize) {
         | Mode::NoTls
         | Mode::Greeting(_)
         | Mode::ScsOff
-        | Mode::Encoding(_) => {}
+        | Mode::Encoding(_)
+        | Mode::NoKey
+        | Mode::Hangup
+        | Mode::BadTls => {}
     }
     out.extend(message(b'R', &0_i32.to_be_bytes()));
     out.extend(parameter("server_version", "17.2"));
@@ -418,13 +462,18 @@ async fn serve(mut tcp: TcpStream, shared: Arc<Shared>, index: usize) {
         body.extend_from_slice(b"\0\0");
         out.extend(message(b'N', &body));
     }
-    out.extend(key);
+    if mode != Mode::NoKey {
+        out.extend(key);
+    }
     out.extend(ready());
     if tls.write_all(&out).await.is_err() {
         return;
     }
     queries(&mut tls, &shared, index).await;
-    shared.record(|seen| seen.closed += 1);
+    shared.record(|seen| {
+        seen.closed += 1;
+        seen.timeline.push(Mark::Closed);
+    });
 }
 
 async fn read_message(tls: &mut TlsStream<TcpStream>, shared: &Shared) -> Option<(u8, Vec<u8>)> {
@@ -448,7 +497,12 @@ async fn read_message(tls: &mut TlsStream<TcpStream>, shared: &Shared) -> Option
             shared.record(|seen| seen.query_bytes += read);
         }
     }
-    shared.record(|seen| seen.messages.push((head[0], body.clone())));
+    shared.record(|seen| {
+        seen.messages.push((head[0], body.clone()));
+        if head[0] == b'X' {
+            seen.timeline.push(Mark::Terminate);
+        }
+    });
     Some((head[0], body))
 }
 
@@ -525,6 +579,17 @@ async fn queries(tls: &mut TlsStream<TcpStream>, shared: &Arc<Shared>, index: us
                         b'E',
                         &notice("ERROR", "57014", "canceling statement due to user request"),
                     ));
+                } else if text == "BYE" {
+                    drop(tls.shutdown().await);
+                    return;
+                } else if text == "DROP" {
+                    return;
+                } else if text == "FLOOD" {
+                    let row = message(b'D', &[7; 8 * 1024]);
+                    for _ in 0..128 {
+                        out.extend_from_slice(&row);
+                    }
+                    out.extend(complete("SELECT 128"));
                 } else if text == "WRONG STATE" {
                     out.extend(message(b'R', &0_i32.to_be_bytes()));
                 } else if text == "SEND K" {

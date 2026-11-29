@@ -1,4 +1,5 @@
 mod cancel;
+mod end_cancel;
 mod events;
 mod fake_pg;
 mod harness;

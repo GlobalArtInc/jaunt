@@ -12,6 +12,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
 use super::audit::{ProtocolProblem, QueryCapture, SessionAudit, cut};
+use super::cancel::{EndCancels, Found};
 use super::upstream::{CLIENT_ENCODING, deadline, is_safe_parameter, is_utf8, server_problem};
 use super::wire::{ENCODING_REFUSED, FUNCTION_CALLS, TERMINATE, error_response};
 use crate::clock::Clock;
@@ -421,6 +422,8 @@ pub struct RelayContext<'a> {
     pub close_timeout: Duration,
     pub cancel_close_timeout: Duration,
     pub session_id: &'a str,
+    pub end_cancels: &'a EndCancels,
+    pub backend: Option<Found>,
 }
 
 pub async fn relay<C, U>(relay: Relay<C, U>, context: RelayContext<'_>) -> ServiceOutcome
@@ -463,6 +466,11 @@ where
             ending = pumps => ending,
         }
     };
+    if ending == Ending::Cancelled {
+        context
+            .end_cancels
+            .send(context.session_id, context.backend);
+    }
     if let Ending::Client(problem) | Ending::Server(problem) = ending {
         context.audit.protocol_error(problem);
     }

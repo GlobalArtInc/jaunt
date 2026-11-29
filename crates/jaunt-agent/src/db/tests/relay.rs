@@ -15,6 +15,7 @@ use super::harness::{default_startup, query, startup};
 use crate::clock::Clock;
 use crate::db::DB_LIMITS;
 use crate::db::audit::{QuerySettings, SessionAudit, SessionStart};
+use crate::db::cancel::EndCancels;
 use crate::db::relay::{Relay, RelayContext, relay};
 use crate::db::wire::{FUNCTION_CALLS, TERMINATE, error_response};
 use crate::run::api::{ApiError, EventsAnswer};
@@ -119,6 +120,12 @@ where
                 server: "127.0.0.1:5432",
             },
         );
+        let end_cancels = EndCancels::new(
+            DB_LIMITS.end_cancels_at_once,
+            DB_LIMITS.end_cancel_addresses,
+            DB_LIMITS.end_cancel_timeout,
+            clock.clone(),
+        );
         relay(
             Relay {
                 client: client_end,
@@ -133,6 +140,8 @@ where
                 close_timeout: DB_LIMITS.close_timeout,
                 cancel_close_timeout: DB_LIMITS.cancel_close_timeout,
                 session_id: "s-relay",
+                end_cancels: &end_cancels,
+                backend: None,
             },
         )
         .await

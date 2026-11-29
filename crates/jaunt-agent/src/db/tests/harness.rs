@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::fake_pg::{Authority, FakePg, FakePgOptions, SERVER_NAME, cstr, message};
 use crate::clock::{Clock, unix_secs};
-use crate::db::{DB_LIMITS, DbHandler};
+use crate::db::{DB_LIMITS, DbHandler, DbLimits};
 use crate::run::api::{ApiError, EventsAnswer};
 use crate::runtime::certs::{SERVICE_CERTIFICATE_BACKOFF, ServiceCertificates};
 use crate::runtime::control::ServiceControl;
@@ -191,6 +191,7 @@ pub struct DbOptions {
     pub sink: SinkLimits,
     pub address: Option<String>,
     pub ca_file_bytes: Option<usize>,
+    pub limits: DbLimits,
 }
 
 impl Default for DbOptions {
@@ -206,6 +207,7 @@ impl Default for DbOptions {
             sink: SINK_LIMITS,
             address: None,
             ca_file_bytes: None,
+            limits: DB_LIMITS,
         }
     }
 }
@@ -221,6 +223,7 @@ pub struct DbHarness {
     pub events: EventSink,
     pub now: i64,
     pub local: ServiceAnnouncement,
+    server_ca: Authority,
     service: ApprovedService,
     stop: CancellationToken,
     _ca_dir: tempfile::TempDir,
@@ -301,7 +304,7 @@ impl DbHarness {
         });
         let user_x509 = Arc::new(UserX509Trust::default());
         user_x509.install(UserCa::roots(&[(&users, TrustRole::Active)]));
-        let handler = Arc::new(DbHandler::with_limits(clock.clone(), DB_LIMITS));
+        let handler = Arc::new(DbHandler::with_limits(clock.clone(), options.limits));
         let mut handlers = HandlerRegistry::default();
         handlers.register(StreamKind::Db, handler.clone()).unwrap();
         let (directory, directory_changes) =
@@ -336,6 +339,7 @@ impl DbHarness {
             events,
             now,
             local,
+            server_ca: trusted,
             service,
             stop,
             _ca_dir: ca_dir,
@@ -346,6 +350,23 @@ impl DbHarness {
     pub fn serve_as(&self, local: &ServiceAnnouncement) {
         self.directory
             .send_replace(served(local, std::slice::from_ref(&self.service)));
+    }
+
+    pub async fn another_database(&self) -> FakePg {
+        FakePg::start(FakePgOptions {
+            server: &self.server_ca,
+            names: &[SERVER_NAME],
+            clients: &self.control.clients,
+            tls12_only: false,
+            key_bytes: 4,
+        })
+        .await
+    }
+
+    pub fn declared_at(&self, address: &str) -> ServiceAnnouncement {
+        let mut local = self.local.clone();
+        local.services[0].address = Some(address.to_owned());
+        local
     }
 
     pub fn user(&self) -> UserCert {

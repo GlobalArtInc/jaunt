@@ -1,12 +1,15 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
-use jaunt_limits::{Rate, RateLimiter};
+use jaunt_limits::{LogThrottle, Rate, RateLimiter};
 use jaunt_pgwire::{BackendKeyData, CancelRequest};
 use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
+use tokio::sync::Semaphore;
 
+use super::upstream::{DialError, send_cancel};
 use crate::clock::Clock;
 
 const CANCELS_PER_MINUTE: u32 = 10;
@@ -139,6 +142,131 @@ impl CancelMap {
     }
 }
 
+const FAILURE_LOG_EVERY: Duration = Duration::from_secs(60);
+
+struct Lane {
+    permits: Semaphore,
+    failures: LogThrottle,
+}
+
+impl Lane {
+    fn new(at_once: usize) -> Self {
+        Self {
+            permits: Semaphore::new(at_once.min(Semaphore::MAX_PERMITS)),
+            failures: LogThrottle::new(FAILURE_LOG_EVERY),
+        }
+    }
+}
+
+pub struct EndCancels {
+    lanes: Mutex<HashMap<String, Arc<Lane>>>,
+    overflow: Arc<Lane>,
+    addresses: usize,
+    at_once: usize,
+    clock: Arc<dyn Clock>,
+    timeout: Duration,
+    requested: AtomicUsize,
+}
+
+fn failure_reason(error: &DialError) -> &'static str {
+    match error {
+        DialError::Connect(_) => "connect",
+        DialError::Timeout => "timeout",
+        DialError::TlsRefused => "tls_refused",
+        DialError::Handshake(_) => "tls_handshake",
+        DialError::Io(_) => "io",
+    }
+}
+
+impl EndCancels {
+    pub fn new(at_once: usize, addresses: usize, timeout: Duration, clock: Arc<dyn Clock>) -> Self {
+        Self {
+            lanes: Mutex::new(HashMap::new()),
+            overflow: Arc::new(Lane::new(at_once)),
+            addresses,
+            at_once,
+            clock,
+            timeout,
+            requested: AtomicUsize::new(0),
+        }
+    }
+
+    fn lane(&self, address: &str) -> Arc<Lane> {
+        let mut lanes = self.lanes.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(found) = lanes.get(address) {
+            return Arc::clone(found);
+        }
+        if lanes.len() >= self.addresses {
+            return Arc::clone(&self.overflow);
+        }
+        let made = Arc::new(Lane::new(self.at_once));
+        lanes.insert(address.to_owned(), Arc::clone(&made));
+        made
+    }
+
+    #[cfg(test)]
+    pub fn requested(&self) -> usize {
+        self.requested.load(Ordering::SeqCst)
+    }
+
+    pub fn send(&self, session_id: &str, backend: Option<Found>) {
+        self.requested.fetch_add(1, Ordering::SeqCst);
+        let Some(backend) = backend else {
+            tracing::debug!(
+                target: "jaunt::agent",
+                event = "agent.db.cancel_on_end",
+                session_id,
+                outcome = "skipped",
+                "the database session ended before the database named its backend; closing the connection is all that is left"
+            );
+            return;
+        };
+        let lane = self.lane(&backend.target.address);
+        let clock = Arc::clone(&self.clock);
+        let timeout = self.timeout;
+        let session_id = session_id.to_owned();
+        tokio::spawn(async move {
+            let permit = lane.permits.acquire().await.ok();
+            let sent = send_cancel(&backend.target, &backend.key, &clock, timeout).await;
+            drop(permit);
+            let error = match sent {
+                Ok(()) => {
+                    tracing::debug!(
+                        target: "jaunt::agent",
+                        event = "agent.db.cancel_on_end",
+                        session_id = session_id.as_str(),
+                        outcome = "sent",
+                        "the statement of the ended database session was cancelled"
+                    );
+                    return;
+                }
+                Err(error) => error,
+            };
+            let reason = failure_reason(&error);
+            tracing::debug!(
+                target: "jaunt::agent",
+                event = "agent.db.cancel_on_end",
+                session_id = session_id.as_str(),
+                outcome = "failed",
+                reason,
+                "the statement of the ended database session could not be cancelled"
+            );
+            let now = clock.now().duration_since(UNIX_EPOCH).unwrap_or_default();
+            if let Some(suppressed) = lane.failures.admit(now) {
+                tracing::warn!(
+                    target: "jaunt::agent",
+                    event = "agent.db.cancel_on_end_failed",
+                    session_id = session_id.as_str(),
+                    reason,
+                    error = %error,
+                    suppressed,
+                    "cancelling the statement of an ended database session failed; the connection to the database is closed without it"
+                );
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -151,7 +279,7 @@ mod tests {
     use rustls::RootCertStore;
     use rustls::pki_types::ServerName;
 
-    use super::{CancelMap, CancelTarget};
+    use super::{CancelMap, CancelTarget, EndCancels};
     use crate::db::upstream::cancel_config;
     use crate::testkit::ManualClock;
 
@@ -234,5 +362,23 @@ mod tests {
         clock.advance(Duration::from_secs(1));
         assert!(map.admit("u-1"));
         assert!(!map.admit("u-1"));
+    }
+
+    #[test]
+    fn each_database_address_has_its_own_lane_up_to_the_cap_and_the_rest_share_one() {
+        let cancels = EndCancels::new(
+            16,
+            2,
+            Duration::from_secs(2),
+            ManualClock::new(SystemTime::now()),
+        );
+        let first = cancels.lane("db-a:5432");
+        let second = cancels.lane("db-b:5432");
+        let third = cancels.lane("db-c:5432");
+        assert!(Arc::ptr_eq(&first, &cancels.lane("db-a:5432")));
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(!Arc::ptr_eq(&third, &first) && !Arc::ptr_eq(&third, &second));
+        assert!(Arc::ptr_eq(&third, &cancels.lane("db-d:5432")));
+        assert_eq!(third.permits.available_permits(), 16);
     }
 }

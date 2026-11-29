@@ -32,7 +32,7 @@ use crate::runtime::handler::{
 };
 use crate::runtime::limits::SERVICE_LIMITS;
 use audit::{ProtocolProblem, QuerySettings, SessionAudit, SessionStart};
-use cancel::{CancelMap, CancelTarget};
+use cancel::{CancelMap, CancelTarget, EndCancels, Found};
 use relay::{Relay, RelayContext};
 use upstream::{LoginError, UpstreamError};
 use wire::{
@@ -51,6 +51,9 @@ pub struct DbLimits {
     pub close_timeout: Duration,
     pub cancel_close_timeout: Duration,
     pub cancel_entries: usize,
+    pub end_cancel_timeout: Duration,
+    pub end_cancels_at_once: usize,
+    pub end_cancel_addresses: usize,
     pub frontend: Limits,
 }
 
@@ -60,6 +63,9 @@ pub const DB_LIMITS: DbLimits = DbLimits {
     close_timeout: Duration::from_secs(5),
     cancel_close_timeout: Duration::from_millis(500),
     cancel_entries: SERVICE_LIMITS.connections_per_service * MAX_SERVICES_PER_AGENT,
+    end_cancel_timeout: Duration::from_secs(2),
+    end_cancels_at_once: 16,
+    end_cancel_addresses: MAX_SERVICES_PER_AGENT,
     frontend: Limits {
         max_data_message: DEFAULT_MAX_DATA_MESSAGE,
         max_statement_message: DEFAULT_MAX_STATEMENT_MESSAGE,
@@ -77,6 +83,7 @@ struct Target {
 
 struct Inner {
     cancels: Arc<CancelMap>,
+    end_cancels: EndCancels,
     clock: Arc<dyn Clock>,
     provider: Arc<CryptoProvider>,
     policy: StartupPolicy,
@@ -141,6 +148,12 @@ impl DbHandler {
         Self {
             inner: Arc::new(Inner {
                 cancels: Arc::new(CancelMap::new(limits.cancel_entries, Arc::clone(&clock))),
+                end_cancels: EndCancels::new(
+                    limits.end_cancels_at_once,
+                    limits.end_cancel_addresses,
+                    limits.end_cancel_timeout,
+                    Arc::clone(&clock),
+                ),
                 clock,
                 provider: Arc::new(rustls::crypto::ring::default_provider()),
                 policy: StartupPolicy::default(),
@@ -152,6 +165,11 @@ impl DbHandler {
     #[cfg(test)]
     fn cancels(&self) -> &Arc<CancelMap> {
         &self.inner.cancels
+    }
+
+    #[cfg(test)]
+    fn end_cancels(&self) -> &EndCancels {
+        &self.inner.end_cancels
     }
 }
 
@@ -428,7 +446,7 @@ impl Inner {
                 self.limits.connect_timeout,
             )
             .await
-            .map_err(LoginError::Upstream)?;
+            .map_err(|error| LoginError::Upstream(error.into()))?;
             let login = upstream::login(
                 &mut connection,
                 &forwarded,
@@ -440,7 +458,10 @@ impl Inner {
         };
         let started = tokio::select! {
             biased;
-            () = session.cancel.cancelled() => return Ok(ServiceOutcome::Closed),
+            () = session.cancel.cancelled() => {
+                self.end_cancels.send(session_id, None);
+                return Ok(ServiceOutcome::Closed);
+            }
             started = starting => started,
         };
         drop(key);
@@ -499,13 +520,15 @@ impl Inner {
                 return Ok(ServiceOutcome::UpstreamError);
             }
         };
+        let cancel_target = Arc::new(CancelTarget {
+            address: target.address.clone(),
+            server_name,
+            config: cancel_config,
+        });
         let _registration = login.key_data.clone().and_then(|key| {
-            let target = Arc::new(CancelTarget {
-                address: target.address.clone(),
-                server_name: server_name.clone(),
-                config: cancel_config,
-            });
-            let registered = self.cancels.register(&user_id, key, target);
+            let registered = self
+                .cancels
+                .register(&user_id, key, Arc::clone(&cancel_target));
             if registered.is_none() {
                 tracing::warn!(
                     target: "jaunt::agent",
@@ -514,6 +537,10 @@ impl Inner {
                 );
             }
             registered
+        });
+        let backend = login.key_data.map(|key| Found {
+            key,
+            target: cancel_target,
         });
         if client.write_all(&login.client_bytes).await.is_err() || client.flush().await.is_err() {
             return Ok(ServiceOutcome::Closed);
@@ -538,6 +565,8 @@ impl Inner {
                 close_timeout: self.limits.close_timeout,
                 cancel_close_timeout: self.limits.cancel_close_timeout,
                 session_id,
+                end_cancels: &self.end_cancels,
+                backend,
             },
         )
         .await)
