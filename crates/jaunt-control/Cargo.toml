@@ -29,7 +29,7 @@ form_urlencoded = "1.2.3"
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 http-body-util = "0.1.5"
 ipnet = "2.12.2"
-hyper = { version = "1.13.0", default-features = false, features = ["http1", "server"] }
+hyper = { version = "1.13.0", default-features = false, features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 serde = { workspace = true }

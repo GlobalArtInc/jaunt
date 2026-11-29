@@ -2,9 +2,11 @@
 
 pub(crate) mod dial;
 mod key;
+pub(crate) mod listing;
 mod serials;
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -60,6 +62,8 @@ pub(crate) struct KubeTerminals {
     gate: Mutex<Option<Arc<dyn KubeTerminalGate>>>,
     seeds: Mutex<SeedSource>,
     dial_timeout: Mutex<Duration>,
+    enabled: AtomicBool,
+    pub(crate) listings: listing::Listings,
 }
 
 impl Default for KubeTerminals {
@@ -68,6 +72,8 @@ impl Default for KubeTerminals {
             gate: Mutex::new(None),
             seeds: Mutex::new(key::os_seeds()),
             dial_timeout: Mutex::new(dial::KUBE_DIAL_TIMEOUT),
+            enabled: AtomicBool::new(true),
+            listings: listing::Listings::default(),
         }
     }
 }
@@ -92,6 +98,15 @@ impl KubeTerminals {
 
     pub(crate) fn dial_timeout(&self) -> Duration {
         *locked(&self.dial_timeout)
+    }
+
+    pub(crate) fn switched_on(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn switch(&self, on: bool) {
+        self.enabled.store(on, Ordering::Relaxed);
     }
 
     #[cfg(feature = "test-support")]

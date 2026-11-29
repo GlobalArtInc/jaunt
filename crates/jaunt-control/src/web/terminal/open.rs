@@ -271,7 +271,7 @@ impl TerminalQuery {
     }
 }
 
-fn client_address(parts: &Parts) -> Option<SocketAddr> {
+pub(crate) fn client_address(parts: &Parts) -> Option<SocketAddr> {
     let peer = parts
         .extensions
         .get::<ConnectInfo<SocketAddr>>()

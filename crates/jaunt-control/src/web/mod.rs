@@ -213,6 +213,15 @@ pub(crate) fn mount(
             "/v1/web/pins/{node}",
             put(terminal::pin).delete(terminal::unpin),
         )
+        .route(
+            "/v1/web/kube/clusters",
+            get(terminal::kube::listing::clusters),
+        )
+        .route(
+            "/v1/web/kube/namespaces",
+            post(terminal::kube::listing::namespaces),
+        )
+        .route("/v1/web/kube/pods", post(terminal::kube::listing::pods))
         .merge(extra)
         .fallback(assets::serve)
         .layer(middleware::from_fn_with_state(

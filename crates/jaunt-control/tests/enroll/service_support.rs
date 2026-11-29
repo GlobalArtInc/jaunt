@@ -128,6 +128,10 @@ pub async fn recording_stand(roles: &[String]) -> Stand {
     stand_built(roles, Some(RecordingOptions::default()), false).await
 }
 
+pub async fn web_stand(roles: &[String]) -> Stand {
+    stand_built(roles, None, true).await
+}
+
 pub async fn web_recording_stand(roles: &[String]) -> Stand {
     stand_built(roles, Some(RecordingOptions::default()), true).await
 }

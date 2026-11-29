@@ -398,7 +398,26 @@ impl Control {
         .await
     }
 
+    pub fn web_kube_enabled(&self) -> bool {
+        self.web.terminals.kube.switched_on()
+            && self.web.terminals.installed().is_some()
+            && self.web.terminals.kube.gate().is_some()
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn set_web_kube_enabled(&self, on: bool) {
+        self.web.terminals.kube.switch(on);
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn set_web_kube_listing_timeout(&self, bound: Duration) {
+        self.web.terminals.kube.listings.set_timeout(bound);
+    }
+
     pub async fn close_web_terminals(&self, grace: Duration) -> usize {
+        self.web.terminals.kube.listings.close();
         let closing = self.web.terminals.live.stop_all(End::Shutdown);
         let deadline = tokio::time::Instant::now() + grace;
         while self.web.terminals.live.open() > 0 && tokio::time::Instant::now() < deadline {
