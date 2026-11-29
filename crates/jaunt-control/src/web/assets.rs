@@ -63,6 +63,8 @@ fn is_reserved(path: &str) -> bool {
         None => (trimmed, None),
     };
     first.eq_ignore_ascii_case("v1")
+        || first.eq_ignore_ascii_case("v2")
+        || first.eq_ignore_ascii_case("v3")
         || first.eq_ignore_ascii_case("static")
         || (first.eq_ignore_ascii_case("login") && rest.is_some())
 }
@@ -183,6 +185,10 @@ mod tests {
             "/v1/web/session",
             "/V1/web/session",
             "/V1",
+            "/v2/client/config",
+            "/v2/agent/services",
+            "/V2/anything",
+            "/v3/agent/trust",
             "/static",
             "/static/login.css",
             "/STATIC/x",
