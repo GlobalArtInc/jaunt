@@ -40,6 +40,8 @@ mod web_guard;
 mod web_join_tokens;
 mod web_kube_dial;
 mod web_kube_listing;
+mod web_kube_support;
+mod web_kube_terminal;
 mod web_nodes;
 mod web_recordings;
 mod web_resource_guard;

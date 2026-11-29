@@ -1,24 +1,20 @@
 use std::fmt;
-use std::net::Ipv6Addr;
-use std::str::FromStr;
 
 use http::header::{
     CONNECTION, HeaderMap, HeaderName, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_EXTENSIONS, UPGRADE,
 };
-use http::uri::{Authority, PathAndQuery};
 use http::{HeaderValue, StatusCode};
 use jaunt_proto::{is_kube_container_name, is_kube_namespace, is_kube_pod_name};
 use serde::Serialize;
 use thiserror::Error;
 
-use crate::accept::{accept_key, websocket_key};
+use crate::accept::accept_key;
 use crate::channel::{
     ChannelError, ChannelFrame, ChannelProtocol, RESIZE, STATUS, STDERR, STDIN, STDOUT,
-    V5_PROTOCOL, build_channel_message, parse_channel_message,
+    build_channel_message, parse_channel_message,
 };
 use crate::exec_cast::{ExecStatus, MAX_STATUS_BYTES, decode_status};
 use crate::handshake::{SubprotocolError, protocol_from_response};
-use crate::impersonation::KubeUser;
 use crate::websocket::{
     Direction, MAX_CONTROL_PAYLOAD_BYTES, Opcode, WsError, WsMessage, WsReader, encode_frame,
 };
@@ -27,7 +23,6 @@ pub const MAX_STDIN_BYTES: usize = 64 * 1024;
 pub const MAX_SERVER_MESSAGE_BYTES: usize = 1024 * 1024;
 pub const MAX_EXEC_ARGUMENTS: usize = 32;
 pub const MAX_EXEC_ARGUMENT_BYTES: usize = 4096;
-pub const MAX_UPGRADE_BODY_BYTES: usize = 4 * 1024;
 pub const MAX_EXEC_PATH_BYTES: usize = 16 * 1024;
 pub const UPGRADE_KEY_BYTES: usize = 16;
 
@@ -58,7 +53,7 @@ pub enum ExecPathError {
 pub fn exec_path(
     namespace: &str,
     pod: &str,
-    container: &str,
+    container: Option<&str>,
     command: &[&str],
 ) -> Result<String, ExecPathError> {
     if !is_kube_namespace(namespace) {
@@ -67,7 +62,7 @@ pub fn exec_path(
     if !is_kube_pod_name(pod) {
         return Err(ExecPathError::InvalidPod);
     }
-    if container.is_empty() || !is_kube_container_name(container) {
+    if container.is_some_and(|name| name.is_empty() || !is_kube_container_name(name)) {
         return Err(ExecPathError::InvalidContainer);
     }
     if command.is_empty() {
@@ -88,13 +83,22 @@ pub fn exec_path(
     percent_encode(namespace, &mut path);
     path.push_str("/pods/");
     percent_encode(pod, &mut path);
-    path.push_str("/exec?container=");
-    percent_encode(container, &mut path);
-    for argument in command {
-        path.push_str("&command=");
-        percent_encode(argument, &mut path);
+    path.push_str("/exec");
+    let mut separator = '?';
+    if let Some(container) = container {
+        path.push(separator);
+        path.push_str("container=");
+        percent_encode(container, &mut path);
+        separator = '&';
     }
-    path.push_str("&stdin=true&stdout=true&tty=true");
+    for argument in command {
+        path.push(separator);
+        path.push_str("command=");
+        percent_encode(argument, &mut path);
+        separator = '&';
+    }
+    path.push(separator);
+    path.push_str("stdin=true&stdout=true&tty=true");
     if path.len() > MAX_EXEC_PATH_BYTES {
         return Err(ExecPathError::PathTooLong);
     }
@@ -114,113 +118,6 @@ fn percent_encode(component: &str, out: &mut String) {
             }
         }
     }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct UpgradeRequest<'a> {
-    pub host: &'a str,
-    pub user_agent: &'a str,
-    pub path: &'a str,
-    pub key: [u8; UPGRADE_KEY_BYTES],
-    pub impersonate_user: Option<&'a KubeUser>,
-}
-
-#[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
-pub enum UpgradeRequestError {
-    #[error("upgrade request host is not a valid authority")]
-    InvalidHost,
-    #[error("upgrade request user agent is not a valid header value")]
-    InvalidUserAgent,
-    #[error("upgrade request path is not a valid request target")]
-    InvalidPath,
-}
-
-pub fn upgrade_request(request: &UpgradeRequest<'_>) -> Result<Vec<u8>, UpgradeRequestError> {
-    if !is_host(request.host) {
-        return Err(UpgradeRequestError::InvalidHost);
-    }
-    if !is_user_agent(request.user_agent) {
-        return Err(UpgradeRequestError::InvalidUserAgent);
-    }
-    if !is_request_target(request.path) {
-        return Err(UpgradeRequestError::InvalidPath);
-    }
-    let mut head = format!(
-        "GET {path} HTTP/1.1\r\n\
-         Host: {host}\r\n\
-         User-Agent: {agent}\r\n\
-         Upgrade: websocket\r\n\
-         Connection: Upgrade\r\n\
-         Sec-WebSocket-Version: 13\r\n\
-         Sec-WebSocket-Key: {key}\r\n\
-         Sec-WebSocket-Protocol: {V5_PROTOCOL}\r\n",
-        path = request.path,
-        host = request.host,
-        agent = request.user_agent,
-        key = websocket_key(&request.key),
-    );
-    if let Some(user) = request.impersonate_user {
-        head.push_str("Impersonate-User: ");
-        head.push_str(user.as_str());
-        head.push_str("\r\n");
-    }
-    head.push_str("\r\n");
-    Ok(head.into_bytes())
-}
-
-fn is_host(host: &str) -> bool {
-    let (name_ok, port) = match host.strip_prefix('[') {
-        Some(rest) => match rest.split_once(']') {
-            Some((address, after)) => (
-                Ipv6Addr::from_str(address).is_ok(),
-                match after {
-                    "" => None,
-                    other => match other.strip_prefix(':') {
-                        Some(port) => Some(port),
-                        None => return false,
-                    },
-                },
-            ),
-            None => return false,
-        },
-        None => {
-            let (name, port) = match host.rsplit_once(':') {
-                Some((name, port)) => (name, Some(port)),
-                None => (host, None),
-            };
-            (is_host_name(name), port)
-        }
-    };
-    name_ok && port.is_none_or(is_port) && Authority::from_str(host).is_ok()
-}
-
-fn is_host_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.'))
-}
-
-fn is_port(port: &str) -> bool {
-    !port.is_empty()
-        && port.bytes().all(|byte| byte.is_ascii_digit())
-        && port.parse::<u16>().is_ok_and(|number| number != 0)
-}
-
-fn is_user_agent(agent: &str) -> bool {
-    !agent.is_empty()
-        && agent
-            .bytes()
-            .all(|byte| byte.is_ascii_graphic() || byte == b' ')
-        && !agent.starts_with(' ')
-        && !agent.ends_with(' ')
-}
-
-fn is_request_target(path: &str) -> bool {
-    path.starts_with('/')
-        && path.bytes().all(|byte| byte.is_ascii_graphic())
-        && !path.contains('#')
-        && PathAndQuery::from_str(path).is_ok_and(|parsed| parsed.as_str() == path)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

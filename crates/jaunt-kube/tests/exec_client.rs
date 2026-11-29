@@ -1,16 +1,16 @@
+use std::str::FromStr;
 use std::time::Duration;
 
 use http::header::{HeaderMap, HeaderName, HeaderValue};
 use http::{Method, StatusCode};
 use jaunt_kube::{
     ApiRequest, ChannelError, ChannelProtocol, Direction, EXEC_CHANNELS, ExecCast, ExecClient,
-    ExecClientError, ExecEvent, ExecFrameError, ExecPathError, ExecStatus, ExecViolation, KubeUser,
+    ExecClientError, ExecEvent, ExecFrameError, ExecPathError, ExecStatus, ExecViolation,
     MAX_EXEC_ARGUMENT_BYTES, MAX_EXEC_ARGUMENTS, MAX_EXEC_PATH_BYTES, MAX_SERVER_MESSAGE_BYTES,
-    MAX_STATUS_BYTES, MAX_STDIN_BYTES, MAX_UPGRADE_BODY_BYTES, Opcode, RECEIVER_MAX_PAYLOAD_BYTES,
-    Received, ReceiverEnd, ReceiverReader, SubprotocolError, UpgradeError, UpgradeRefusal,
-    UpgradeRequest, UpgradeRequestError, Verb, WsError, WsMessage, WsReader, check_upgrade,
-    classify, close_frame, encode_frame, exec_path, exec_status, pong_frame, query_values,
-    resize_frame, stdin_frame, upgrade_request,
+    MAX_STATUS_BYTES, MAX_STDIN_BYTES, Opcode, RECEIVER_MAX_PAYLOAD_BYTES, Received, ReceiverEnd,
+    ReceiverReader, SubprotocolError, UpgradeError, UpgradeRefusal, Verb, WsError, WsMessage,
+    WsReader, check_upgrade, classify, close_frame, encode_frame, exec_path, exec_status,
+    pong_frame, query_values, resize_frame, stdin_frame,
 };
 use jaunt_record::{Chunk, Clock, Recorder, RecorderConfig, SessionKind};
 
@@ -50,14 +50,10 @@ fn feed_all(stream: &[u8], step: usize) -> Fed {
 }
 
 fn requestable(path: &str) -> bool {
-    let request = UpgradeRequest {
-        host: "api.cluster.local:6443",
-        user_agent: "jaunt/0.1",
-        path,
-        key: KEY,
-        impersonate_user: None,
-    };
-    upgrade_request(&request).is_ok()
+    path.starts_with('/')
+        && path.bytes().all(|byte| byte.is_ascii_graphic())
+        && !path.contains('#')
+        && http::uri::PathAndQuery::from_str(path).is_ok_and(|parsed| parsed.as_str() == path)
 }
 
 type ClientFrame = (Vec<u8>, Option<(u8, Vec<u8>)>);
@@ -145,7 +141,6 @@ fn limits_are_pinned() {
     assert_eq!(MAX_STDIN_BYTES, 64 * 1024);
     assert_eq!(MAX_SERVER_MESSAGE_BYTES, 1024 * 1024);
     assert_eq!(MAX_STATUS_BYTES, 64 * 1024);
-    assert_eq!(MAX_UPGRADE_BODY_BYTES, 4 * 1024);
     assert_eq!(MAX_EXEC_PATH_BYTES, 16 * 1024);
 }
 
@@ -601,58 +596,11 @@ fn a_refused_upgrade_is_classified_by_status_alone() {
 }
 
 #[test]
-fn the_upgrade_request_offers_only_v5_and_optional_impersonation() {
-    let path = exec_path("default", "web-0", "app", &SHELL).unwrap();
-    let alice = KubeUser::new("alice@example.com").unwrap();
-    let mut request = UpgradeRequest {
-        host: "10.0.0.1:6443",
-        user_agent: "jaunt/0.1",
-        path: &path,
-        key: KEY,
-        impersonate_user: None,
-    };
-    let plain = String::from_utf8(upgrade_request(&request).unwrap()).unwrap();
-    let expected = format!(
-        "GET {path} HTTP/1.1\r\nHost: 10.0.0.1:6443\r\nUser-Agent: jaunt/0.1\r\n\
-         Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
-         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: v5.channel.k8s.io\r\n\r\n"
-    );
-    assert_eq!(plain, expected);
-    request.impersonate_user = Some(&alice);
-    let impersonating = String::from_utf8(upgrade_request(&request).unwrap()).unwrap();
-    assert_eq!(
-        impersonating,
-        expected.replace(
-            "\r\n\r\n",
-            "\r\nImpersonate-User: alice@example.com\r\n\r\n"
-        )
-    );
-    let lowered = impersonating.to_ascii_lowercase();
-    for absent in [
-        "authorization",
-        "origin",
-        "sec-websocket-extensions",
-        "impersonate-group",
-    ] {
-        assert!(!lowered.contains(absent), "{absent}");
-    }
-}
-
-#[test]
-fn a_key_using_every_base64_symbol_is_offered_and_accepted() {
+fn a_key_using_every_base64_symbol_is_accepted() {
     let key = [
         0xfb, 0xff, 0xbf, 0xfb, 0xef, 0xbe, 0xff, 0xff, 0xfb, 0xff, 0xbf, 0xfb, 0xef, 0xbe, 0xff,
         0xff,
     ];
-    let request = UpgradeRequest {
-        host: "api.cluster.local",
-        user_agent: "jaunt/0.1",
-        path: "/api/v1/namespaces/a/pods/b/exec?container=c&command=sh",
-        key,
-        impersonate_user: None,
-    };
-    let head = String::from_utf8(upgrade_request(&request).unwrap()).unwrap();
-    assert!(head.contains("\r\nSec-WebSocket-Key: +/+/++++///7/7/7777//w==\r\n"));
     let headers = response(&[
         ("upgrade", "websocket"),
         ("connection", "Upgrade"),
@@ -666,107 +614,9 @@ fn a_key_using_every_base64_symbol_is_offered_and_accepted() {
 }
 
 #[test]
-fn hostile_upgrade_request_fields_are_refused() {
-    let base = UpgradeRequest {
-        host: "api.cluster.local",
-        user_agent: "jaunt/0.1",
-        path: "/api/v1/namespaces/a/pods/b/exec?container=c&command=sh",
-        key: KEY,
-        impersonate_user: None,
-    };
-    for (host, agent, path, error) in [
-        (
-            "a\r\nAuthorization: x",
-            base.user_agent,
-            base.path,
-            UpgradeRequestError::InvalidHost,
-        ),
-        (
-            "user@api",
-            base.user_agent,
-            base.path,
-            UpgradeRequestError::InvalidHost,
-        ),
-        (
-            "",
-            base.user_agent,
-            base.path,
-            UpgradeRequestError::InvalidHost,
-        ),
-        (
-            base.host,
-            "x\r\nOrigin: y",
-            base.path,
-            UpgradeRequestError::InvalidUserAgent,
-        ),
-        (
-            base.host,
-            "",
-            base.path,
-            UpgradeRequestError::InvalidUserAgent,
-        ),
-        (
-            base.host,
-            base.user_agent,
-            "/x y",
-            UpgradeRequestError::InvalidPath,
-        ),
-        (
-            base.host,
-            base.user_agent,
-            "/x\r\nOrigin: y",
-            UpgradeRequestError::InvalidPath,
-        ),
-        (
-            base.host,
-            base.user_agent,
-            "relative",
-            UpgradeRequestError::InvalidPath,
-        ),
-        (
-            base.host,
-            base.user_agent,
-            "/x#y",
-            UpgradeRequestError::InvalidPath,
-        ),
-    ]
-    .into_iter()
-    .chain(
-        [
-            ":80", "a,b", "h:0", "h:65536", "h:", "h:8x", "h:+80", "[::1", "[zz]:1", "[::1]x",
-            "h:80:81",
-        ]
-        .map(|host| {
-            (
-                host,
-                base.user_agent,
-                base.path,
-                UpgradeRequestError::InvalidHost,
-            )
-        }),
-    ) {
-        let request = UpgradeRequest {
-            host,
-            user_agent: agent,
-            path,
-            ..base
-        };
-        assert_eq!(
-            upgrade_request(&request),
-            Err(error),
-            "{host:?} {agent:?} {path:?}"
-        );
-    }
-    for host in ["h:1", "h:65535", "10.0.0.1:6443", "[::1]:6443", "[fd00::1]"] {
-        let request = UpgradeRequest { host, ..base };
-        assert!(upgrade_request(&request).is_ok(), "{host}");
-    }
-}
-
-#[test]
 fn exec_path_percent_encodes_every_argument_and_reads_back_at_the_agent() {
     assert_eq!(
-        exec_path("default", "web-0", "app", &SHELL).unwrap(),
+        exec_path("default", "web-0", Some("app"), &SHELL).unwrap(),
         "/api/v1/namespaces/default/pods/web-0/exec?container=app\
          &command=%2Fbin%2Fsh&command=-c\
          &command=if%20command%20-v%20bash%20%3E%2Fdev%2Fnull%202%3E%261%3B%20then%20exec%20bash%3B%20fi%3B%20exec%20sh\
@@ -778,7 +628,7 @@ fn exec_path_percent_encodes_every_argument_and_reads_back_at_the_agent() {
         "/../../secrets?x=1#frag",
         "caf\u{e9} \u{1f600}+%41;",
     ];
-    let path = exec_path("team-a", "web-0.blue", "app", &command).unwrap();
+    let path = exec_path("team-a", "web-0.blue", Some("app"), &command).unwrap();
     assert!(requestable(&path));
     let (route, query) = path.split_once('?').unwrap();
     assert_eq!(route, "/api/v1/namespaces/team-a/pods/web-0.blue/exec");
@@ -809,19 +659,19 @@ fn exec_path_refuses_hostile_names() {
     use ExecPathError::{InvalidContainer, InvalidNamespace, InvalidPod};
     let long_label = "a".repeat(64);
     for (namespace, pod, container, error) in [
-        ("../kube-system", "web", "app", InvalidNamespace),
-        ("Default", "web", "app", InvalidNamespace),
-        ("a/b", "web", "app", InvalidNamespace),
-        ("a%2Fb", "web", "app", InvalidNamespace),
-        ("", "web", "app", InvalidNamespace),
-        (long_label.as_str(), "web", "app", InvalidNamespace),
-        ("default", "a/b", "app", InvalidPod),
-        ("default", "..", "app", InvalidPod),
-        ("default", "web 0", "app", InvalidPod),
-        ("default", "web?x=1", "app", InvalidPod),
-        ("default", "web", "", InvalidContainer),
-        ("default", "web", "a&command=x", InvalidContainer),
-        ("default", "web", "App", InvalidContainer),
+        ("../kube-system", "web", Some("app"), InvalidNamespace),
+        ("Default", "web", Some("app"), InvalidNamespace),
+        ("a/b", "web", None, InvalidNamespace),
+        ("a%2Fb", "web", Some("app"), InvalidNamespace),
+        ("", "web", Some("app"), InvalidNamespace),
+        (long_label.as_str(), "web", Some("app"), InvalidNamespace),
+        ("default", "a/b", Some("app"), InvalidPod),
+        ("default", "..", None, InvalidPod),
+        ("default", "web 0", Some("app"), InvalidPod),
+        ("default", "web?x=1", Some("app"), InvalidPod),
+        ("default", "web", Some(""), InvalidContainer),
+        ("default", "web", Some("a&command=x"), InvalidContainer),
+        ("default", "web", Some("App"), InvalidContainer),
     ] {
         assert_eq!(
             exec_path(namespace, pod, container, &SHELL),
@@ -833,46 +683,75 @@ fn exec_path_refuses_hostile_names() {
 
 #[test]
 fn exec_command_arguments_and_the_encoded_path_are_bounded() {
-    let longest = "a".repeat(MAX_EXEC_ARGUMENT_BYTES);
-    let too_long = "a".repeat(MAX_EXEC_ARGUMENT_BYTES + 1);
-    let spaces = " ".repeat(MAX_EXEC_ARGUMENT_BYTES);
-    let separator = "&command=".len();
-    let arguments = MAX_EXEC_PATH_BYTES.div_ceil(MAX_EXEC_ARGUMENT_BYTES) + 1;
-    let base = exec_path("default", "web", "app", &[""]).unwrap().len();
-    let mut letters = MAX_EXEC_PATH_BYTES - base - (arguments - 1) * separator;
-    let filling: Vec<String> = (0..arguments)
-        .map(|_| {
-            let take = letters.min(MAX_EXEC_ARGUMENT_BYTES);
-            letters -= take;
-            "a".repeat(take)
-        })
-        .collect();
-    assert_eq!(letters, 0);
-    let fullest: Vec<&str> = filling.iter().map(String::as_str).collect();
-    let one_more = format!("{}a", filling[arguments - 1]);
-    let mut overfull = fullest.clone();
-    overfull[arguments - 1] = &one_more;
-    let most = vec!["a"; MAX_EXEC_ARGUMENTS];
-    let too_many = vec!["a"; MAX_EXEC_ARGUMENTS + 1];
-    assert_eq!(
-        exec_path("default", "web", "app", &fullest).map(|path| path.len()),
-        Ok(MAX_EXEC_PATH_BYTES)
-    );
-    for (command, expected) in [
-        (vec![longest.as_str()], Ok(())),
-        (most, Ok(())),
-        (fullest, Ok(())),
-        (overfull, Err(ExecPathError::PathTooLong)),
-        (vec![spaces.as_str(); 6], Err(ExecPathError::PathTooLong)),
-        (vec![too_long.as_str()], Err(ExecPathError::ArgumentTooLong)),
-        (too_many, Err(ExecPathError::TooManyArguments)),
-        (vec![], Err(ExecPathError::NoCommand)),
-        (vec!["a\0b"], Err(ExecPathError::ArgumentHasNul)),
-    ] {
-        let path = exec_path("default", "web", "app", &command);
-        if let Ok(path) = &path {
-            assert!(requestable(path));
+    for container in [Some("app"), None] {
+        let longest = "a".repeat(MAX_EXEC_ARGUMENT_BYTES);
+        let too_long = "a".repeat(MAX_EXEC_ARGUMENT_BYTES + 1);
+        let spaces = " ".repeat(MAX_EXEC_ARGUMENT_BYTES);
+        let separator = "&command=".len();
+        let arguments = MAX_EXEC_PATH_BYTES.div_ceil(MAX_EXEC_ARGUMENT_BYTES) + 1;
+        let base = exec_path("default", "web", container, &[""]).unwrap().len();
+        let mut letters = MAX_EXEC_PATH_BYTES - base - (arguments - 1) * separator;
+        let filling: Vec<String> = (0..arguments)
+            .map(|_| {
+                let take = letters.min(MAX_EXEC_ARGUMENT_BYTES);
+                letters -= take;
+                "a".repeat(take)
+            })
+            .collect();
+        assert_eq!(letters, 0);
+        let fullest: Vec<&str> = filling.iter().map(String::as_str).collect();
+        let one_more = format!("{}a", filling[arguments - 1]);
+        let mut overfull = fullest.clone();
+        overfull[arguments - 1] = &one_more;
+        let most = vec!["a"; MAX_EXEC_ARGUMENTS];
+        let too_many = vec!["a"; MAX_EXEC_ARGUMENTS + 1];
+        assert_eq!(
+            exec_path("default", "web", container, &fullest).map(|path| path.len()),
+            Ok(MAX_EXEC_PATH_BYTES),
+            "{container:?}"
+        );
+        for (command, expected) in [
+            (vec![longest.as_str()], Ok(())),
+            (most, Ok(())),
+            (fullest, Ok(())),
+            (overfull, Err(ExecPathError::PathTooLong)),
+            (vec![spaces.as_str(); 6], Err(ExecPathError::PathTooLong)),
+            (vec![too_long.as_str()], Err(ExecPathError::ArgumentTooLong)),
+            (too_many, Err(ExecPathError::TooManyArguments)),
+            (vec![], Err(ExecPathError::NoCommand)),
+            (vec!["a\0b"], Err(ExecPathError::ArgumentHasNul)),
+        ] {
+            let path = exec_path("default", "web", container, &command);
+            if let Ok(path) = &path {
+                assert!(requestable(path), "{container:?}");
+            }
+            assert_eq!(path.map(|_| ()), expected, "{container:?}");
         }
-        assert_eq!(path.map(|_| ()), expected);
     }
+}
+
+#[test]
+fn exec_path_without_a_container_leaves_the_parameter_out() {
+    let path = exec_path("default", "web-0", None, &SHELL).unwrap();
+    assert_eq!(
+        path,
+        "/api/v1/namespaces/default/pods/web-0/exec\
+         ?command=%2Fbin%2Fsh&command=-c\
+         &command=if%20command%20-v%20bash%20%3E%2Fdev%2Fnull%202%3E%261%3B%20then%20exec%20bash%3B%20fi%3B%20exec%20sh\
+         &stdin=true&stdout=true&tty=true"
+    );
+    assert!(requestable(&path));
+    let (route, query) = path.split_once('?').unwrap();
+    let ApiRequest::Resource(resource) = classify(&Method::GET, route, Some(query)) else {
+        panic!("not a resource request");
+    };
+    assert_eq!(resource.verb(), Verb::Exec);
+    assert!(!path.contains("container"));
+    assert_eq!(query_values(Some(query), "container"), Some(Vec::new()));
+    let expected: Vec<Vec<u8>> = SHELL.iter().map(|arg| arg.as_bytes().to_vec()).collect();
+    assert_eq!(query_values(Some(query), "command"), Some(expected));
+    assert_eq!(
+        exec_path("default", "web-0", Some(""), &SHELL),
+        Err(ExecPathError::InvalidContainer)
+    );
 }

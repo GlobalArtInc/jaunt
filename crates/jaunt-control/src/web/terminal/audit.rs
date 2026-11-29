@@ -32,19 +32,21 @@ pub(crate) struct Denial<'a> {
 }
 
 impl DenialLog {
-    pub(crate) fn record(&self, denial: &Denial<'_>, now: Duration) -> Option<String> {
-        if !self
-            .per_user
-            .check(&denial.user_id.to_owned(), now)
-            .is_allowed()
-        {
+    pub(crate) fn admit(&self, user_id: &str, now: Duration) -> Option<u64> {
+        if !self.per_user.check(&user_id.to_owned(), now).is_allowed() {
             self.held_back.fetch_add(1, Ordering::Relaxed);
-            return denial.reference.map(str::to_owned);
+            return None;
         }
+        Some(self.held_back.swap(0, Ordering::Relaxed))
+    }
+
+    pub(crate) fn record(&self, denial: &Denial<'_>, now: Duration) -> Option<String> {
+        let Some(suppressed) = self.admit(denial.user_id, now) else {
+            return denial.reference.map(str::to_owned);
+        };
         let reference = denial
             .reference
             .map_or_else(new_denial_reference, str::to_owned);
-        let suppressed = self.held_back.swap(0, Ordering::Relaxed);
         let client_addr = denial
             .client_addr
             .map(|addr| addr.to_string())

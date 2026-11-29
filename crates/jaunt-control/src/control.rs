@@ -366,6 +366,12 @@ impl Control {
 
     #[cfg(feature = "test-support")]
     #[doc(hidden)]
+    pub fn set_web_kube_upgrade_timeout(&self, bound: Duration) {
+        self.web.terminals.kube.set_upgrade_timeout(bound);
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
     pub fn hold_web_kube_serial(&self, user_id: &str, serial: i64) {
         self.web.kube_serials.register(user_id, serial, self.tick());
     }
@@ -404,8 +410,6 @@ impl Control {
             && self.web.terminals.kube.gate().is_some()
     }
 
-    #[cfg(feature = "test-support")]
-    #[doc(hidden)]
     pub fn set_web_kube_enabled(&self, on: bool) {
         self.web.terminals.kube.switch(on);
     }

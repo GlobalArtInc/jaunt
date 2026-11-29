@@ -21,9 +21,8 @@ pub use exec_cast::{
 pub use exec_client::{
     ExecClient, ExecClientError, ExecEvent, ExecFrameError, ExecPathError, ExecViolation,
     MAX_EXEC_ARGUMENT_BYTES, MAX_EXEC_ARGUMENTS, MAX_EXEC_PATH_BYTES, MAX_SERVER_MESSAGE_BYTES,
-    MAX_STDIN_BYTES, MAX_UPGRADE_BODY_BYTES, UPGRADE_KEY_BYTES, UpgradeError, UpgradeRefusal,
-    UpgradeRequest, UpgradeRequestError, check_upgrade, close_frame, exec_path, exec_status,
-    pong_frame, resize_frame, stdin_frame, upgrade_request,
+    MAX_STDIN_BYTES, UPGRADE_KEY_BYTES, UpgradeError, UpgradeRefusal, check_upgrade, close_frame,
+    exec_path, exec_status, pong_frame, resize_frame, stdin_frame,
 };
 pub use handshake::{
     SubprotocolError, protocol_from_response, rewrite_subprotocol_offer,

@@ -37,13 +37,13 @@ use super::{
 };
 
 const SETUP_TIMEOUT: Duration = Duration::from_secs(50);
-const WATCH_INTERVAL: Duration = Duration::from_secs(1);
+pub(super) const WATCH_INTERVAL: Duration = Duration::from_secs(1);
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
 const GATE_GRACE: Duration = Duration::from_secs(3);
-const PUMP_GRACE: Duration = Duration::from_secs(2);
-const SESSION_RECHECK: Duration = Duration::from_secs(60);
+pub(super) const PUMP_GRACE: Duration = Duration::from_secs(2);
+pub(super) const SESSION_RECHECK: Duration = Duration::from_secs(60);
 const OUTGOING_QUEUE: usize = 4;
-const STORE_DEADLINE: Duration = Duration::from_secs(2);
+pub(super) const STORE_DEADLINE: Duration = Duration::from_secs(2);
 const IDLE_WARNING: Duration = Duration::from_secs(120);
 const MIN_WARNED_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 const ACTIVE_INTERVAL: Duration = Duration::from_secs(10);
@@ -63,8 +63,11 @@ pub(crate) struct Plan {
     pub(crate) installed: Arc<Installed>,
 }
 
-enum Out {
-    Output { data: Bytes, window: WindowGrant },
+pub(super) enum Out {
+    Output {
+        data: Bytes,
+        window: Option<WindowGrant>,
+    },
     Text(String),
     Close(Option<CloseFrame>),
 }
@@ -74,11 +77,11 @@ const NOT_WRITING: u64 = u64::MAX;
 const NOT_WARNED: u64 = u64::MAX;
 const NEVER_ACTIVE: u64 = u64::MAX;
 
-struct Flow {
-    pending_output: AtomicU64,
-    pending_input: AtomicU64,
-    bytes_in: AtomicU64,
-    bytes_out: AtomicU64,
+pub(super) struct Flow {
+    pub(super) pending_output: AtomicU64,
+    pub(super) pending_input: AtomicU64,
+    pub(super) bytes_in: AtomicU64,
+    pub(super) bytes_out: AtomicU64,
     delivered: AtomicU64,
     activity_ms: AtomicU64,
     heard_ms: AtomicU64,
@@ -86,7 +89,7 @@ struct Flow {
     writing_ms: AtomicU64,
     socket_written: AtomicU64,
     socket_ms: AtomicU64,
-    reading_blocked: AtomicBool,
+    pub(super) reading_blocked: AtomicBool,
     ping_due: AtomicBool,
     ping_wanted: Notify,
     warned_ms: AtomicU64,
@@ -99,7 +102,7 @@ fn millis(elapsed: Duration) -> u64 {
 }
 
 impl Flow {
-    fn starting(now: Duration) -> Flow {
+    pub(super) fn starting(now: Duration) -> Flow {
         let flow = Flow {
             pending_output: AtomicU64::new(0),
             pending_input: AtomicU64::new(0),
@@ -124,11 +127,11 @@ impl Flow {
         flow
     }
 
-    fn touch(&self, now: Duration) {
+    pub(super) fn touch(&self, now: Duration) {
         self.activity_ms.store(millis(now), Ordering::Relaxed);
     }
 
-    fn heard(&self, now: Duration) {
+    pub(super) fn heard(&self, now: Duration) {
         self.heard_ms.store(millis(now), Ordering::Relaxed);
         self.unanswered_ms.store(NOT_PINGED, Ordering::Relaxed);
     }
@@ -137,7 +140,7 @@ impl Flow {
         self.unanswered_ms.fetch_min(millis(now), Ordering::Relaxed);
     }
 
-    fn ask_for_ping(&self) {
+    pub(super) fn ask_for_ping(&self) {
         self.ping_due.store(true, Ordering::Relaxed);
         self.ping_wanted.notify_one();
     }
@@ -199,7 +202,11 @@ impl Flow {
         Duration::from_millis(millis(now).saturating_sub(self.heard_ms.load(Ordering::Relaxed)))
     }
 
-    fn idle_warning(&self, now: Duration, idle_timeout: Duration) -> Option<IdleWarning> {
+    pub(super) fn idle_warning(
+        &self,
+        now: Duration,
+        idle_timeout: Duration,
+    ) -> Option<IdleWarning> {
         if idle_timeout < MIN_WARNED_IDLE_TIMEOUT {
             return None;
         }
@@ -218,11 +225,11 @@ impl Flow {
         })
     }
 
-    fn warned(&self, warning: &IdleWarning) {
+    pub(super) fn warned(&self, warning: &IdleWarning) {
         self.warned_ms.store(warning.mark, Ordering::Relaxed);
     }
 
-    fn active(&self, now: Duration) -> bool {
+    pub(super) fn active(&self, now: Duration) -> bool {
         let last = self.active_ms.load(Ordering::Relaxed);
         if last != NEVER_ACTIVE
             && Duration::from_millis(millis(now).saturating_sub(last)) < ACTIVE_INTERVAL
@@ -256,8 +263,8 @@ impl Cadence {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct IdleWarning {
-    seconds_left: u64,
+pub(super) struct IdleWarning {
+    pub(super) seconds_left: u64,
     mark: u64,
 }
 
@@ -289,13 +296,13 @@ const fn stage_rank(stage: Stage) -> u8 {
 }
 
 #[derive(Default)]
-struct Steps {
+pub(super) struct Steps {
     reached: AtomicU8,
     changed: Notify,
 }
 
 impl Steps {
-    fn reach(&self, stage: Stage) {
+    pub(super) fn reach(&self, stage: Stage) {
         self.reached.fetch_max(stage_rank(stage), Ordering::Relaxed);
         self.changed.notify_one();
     }
@@ -332,13 +339,17 @@ fn recording_mode(recordings_on: bool, record_input: Option<bool>) -> Recording 
     }
 }
 
-struct Writer {
-    tx: mpsc::Sender<Out>,
+pub(super) struct Writer {
+    pub(super) tx: mpsc::Sender<Out>,
     task: JoinHandle<()>,
 }
 
 impl Writer {
-    fn spawn(mut sink: SplitSink<WebSocket, Message>, control: Control, flow: Arc<Flow>) -> Writer {
+    pub(super) fn spawn(
+        mut sink: SplitSink<WebSocket, Message>,
+        control: Control,
+        flow: Arc<Flow>,
+    ) -> Writer {
         let (tx, mut rx) = mpsc::channel::<Out>(OUTGOING_QUEUE);
         let task = tokio::spawn(async move {
             loop {
@@ -379,7 +390,9 @@ impl Writer {
                     let written = u64::try_from(length).unwrap_or(u64::MAX);
                     flow.delivered.fetch_add(written, Ordering::Relaxed);
                     flow.pending_output.fetch_sub(written, Ordering::Relaxed);
-                    window.consumed(length);
+                    if let Some(window) = window {
+                        window.consumed(length);
+                    }
                     flow.touch(control.tick());
                 }
                 if last {
@@ -390,7 +403,12 @@ impl Writer {
         Writer { tx, task }
     }
 
-    async fn finish(self, end: End, exit: Option<&TerminalExit>, reference: Option<&str>) {
+    pub(super) async fn finish(
+        self,
+        end: End,
+        exit: Option<&TerminalExit>,
+        reference: Option<&str>,
+    ) {
         let closing = protocol::closing(end);
         let Some(code) = closing.code else {
             self.task.abort();
@@ -470,7 +488,7 @@ struct Attempt {
 }
 
 #[derive(Default)]
-struct AccountWatch {
+pub(super) struct AccountWatch {
     receiver: OnceLock<watch::Receiver<AccountNotice>>,
     subscribed: Notify,
 }
@@ -695,7 +713,7 @@ async fn session_terms(control: &Control, session_id: &str) -> (i64, Option<bool
     }
 }
 
-fn read_end(error: &axum::Error) -> End {
+pub(super) fn read_end(error: &axum::Error) -> End {
     let inner = std::error::Error::source(error)
         .and_then(|source| source.downcast_ref::<tungstenite::Error>());
     match inner {
@@ -705,11 +723,11 @@ fn read_end(error: &axum::Error) -> End {
     }
 }
 
-struct Waiting<'a> {
-    stop: &'a Arc<Stop>,
-    tx: &'a mpsc::Sender<Out>,
-    account: &'a Arc<AccountWatch>,
-    steps: &'a Arc<Steps>,
+pub(super) struct Waiting<'a> {
+    pub(super) stop: &'a Arc<Stop>,
+    pub(super) tx: &'a mpsc::Sender<Out>,
+    pub(super) account: &'a Arc<AccountWatch>,
+    pub(super) steps: &'a Arc<Steps>,
 }
 
 async fn send_stages(waiting: &Waiting<'_>, sent: &mut Option<Stage>) {
@@ -743,7 +761,7 @@ async fn wait_for_setup(
     await_setup(started, waiting, stream, early).await
 }
 
-async fn bounded_setup<T, F>(setup: F) -> Result<T, End>
+pub(super) async fn bounded_setup<T, F>(setup: F) -> Result<T, End>
 where
     F: std::future::Future<Output = Result<T, End>>,
 {
@@ -752,7 +770,7 @@ where
         .unwrap_or(Err(End::Unavailable))
 }
 
-async fn await_setup<T, F, S>(
+pub(super) async fn await_setup<T, F, S>(
     started: F,
     waiting: &Waiting<'_>,
     stream: &mut S,
@@ -823,7 +841,7 @@ fn unreachable_node(node: &str, error: &JumpError) {
     }
 }
 
-async fn abrupt_cause<F, E>(revocation: F) -> End
+pub(super) async fn abrupt_cause<F, E>(revocation: F) -> End
 where
     F: std::future::Future<Output = Result<bool, E>>,
 {
@@ -858,7 +876,7 @@ fn output_end(exit: Option<&TerminalExit>, violated: bool) -> Option<End> {
     }
 }
 
-async fn send_or_stop(tx: &mpsc::Sender<Out>, stop: &Stop, out: Out) -> bool {
+pub(super) async fn send_or_stop(tx: &mpsc::Sender<Out>, stop: &Stop, out: Out) -> bool {
     tokio::select! {
         biased;
         () = stop.cancelled() => false,
@@ -902,7 +920,7 @@ impl Pump {
                     self.flow.touch(self.control.tick());
                     let out = Out::Output {
                         data,
-                        window: window.clone(),
+                        window: Some(window.clone()),
                     };
                     if !send_or_stop(&self.tx, &self.stop, out).await {
                         return exit;
@@ -1026,7 +1044,7 @@ impl Pump {
     }
 }
 
-async fn recheck_cause<S, E, R>(session: S, revocation: R) -> Option<End>
+pub(super) async fn recheck_cause<S, E, R>(session: S, revocation: R) -> Option<End>
 where
     S: std::future::Future<Output = Result<bool, E>>,
     E: std::fmt::Display,
@@ -1069,7 +1087,7 @@ async fn recheck(control: &Control, plan: &Plan) -> Option<End> {
     .await
 }
 
-fn verdict(flow: &Flow, tick: Duration, idle_timeout: Duration) -> Option<End> {
+pub(super) fn verdict(flow: &Flow, tick: Duration, idle_timeout: Duration) -> Option<End> {
     if flow.idle_for(tick) >= idle_timeout {
         return Some(End::IdleTimeout);
     }
@@ -1088,7 +1106,7 @@ fn verdict(flow: &Flow, tick: Duration, idle_timeout: Duration) -> Option<End> {
     None
 }
 
-fn observe(flow: &Flow, writes: &SocketWrites, tick: Duration) -> bool {
+pub(super) fn observe(flow: &Flow, writes: &SocketWrites, tick: Duration) -> bool {
     flow.socket_wrote(writes.total(), tick)
 }
 
@@ -1205,7 +1223,7 @@ async fn probe_node(
     }
 }
 
-async fn settle<T>(task: JoinHandle<T>) -> Option<T> {
+pub(super) async fn settle<T>(task: JoinHandle<T>) -> Option<T> {
     let mut task = task;
     match tokio::time::timeout(PUMP_GRACE, &mut task).await {
         Ok(Ok(value)) => Some(value),
@@ -1312,7 +1330,7 @@ pub(crate) async fn run(
         Out::Text(protocol::ready(
             &opened.session_id,
             created_home(&notice),
-            opened.recording,
+            Some(opened.recording),
         )),
     )
     .await;

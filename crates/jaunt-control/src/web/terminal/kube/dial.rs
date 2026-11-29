@@ -120,6 +120,7 @@ impl KubeDial {
         self.parent_serial
     }
 
+    #[cfg_attr(not(feature = "test-support"), expect(dead_code))]
     pub fn valid_before(&self) -> i64 {
         self.valid_before
     }

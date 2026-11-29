@@ -209,6 +209,8 @@ pub(crate) fn mount(
         .route("/v1/web/terminal/targets", get(terminal::targets))
         .route("/v1/web/terminal/recent", get(terminal::recent))
         .route("/v1/web/terminal/limits", get(terminal::limits))
+        .route("/v1/web/kube/terminal", get(terminal::kube::terminal))
+        .route("/v1/web/kube/ticket", post(terminal::kube::ticket))
         .route(
             "/v1/web/pins/{node}",
             put(terminal::pin).delete(terminal::unpin),

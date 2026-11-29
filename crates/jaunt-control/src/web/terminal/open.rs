@@ -28,11 +28,11 @@ use super::audit::Denial;
 use super::live::Limits;
 use super::protocol::{self, Offer};
 use super::run::{self, Plan};
-use super::tickets::{Binding, IssueProblem};
+use super::tickets::{Binding, IssueProblem, Target};
 use super::{TERMINAL_MAX_FRAME_BYTES, TERMINAL_SUBPROTOCOL, TERMINAL_TICKET_TTL_SECS};
 
-const WRITE_BUFFER_BYTES: usize = 64 * 1024;
-const MAX_WRITE_BUFFER_BYTES: usize = 4 * TERMINAL_MAX_FRAME_BYTES;
+pub(super) const WRITE_BUFFER_BYTES: usize = 64 * 1024;
+pub(super) const MAX_WRITE_BUFFER_BYTES: usize = 4 * TERMINAL_MAX_FRAME_BYTES;
 pub(crate) const MAX_HIDDEN_LOGINS: usize = 8;
 pub(crate) const MAX_RECENT: usize = 5;
 const RECENT_SCAN: u32 = 50;
@@ -45,9 +45,9 @@ struct TicketRequest {
 }
 
 #[derive(Serialize)]
-struct TicketBody {
-    ticket: String,
-    expires_in: i64,
+pub(super) struct TicketBody {
+    pub(super) ticket: String,
+    pub(super) expires_in: i64,
 }
 
 #[derive(Serialize)]
@@ -75,21 +75,21 @@ struct RecentBody {
 }
 
 #[derive(Serialize)]
-struct RefusalBody<'a> {
-    error: &'static str,
+pub(super) struct RefusalBody<'a> {
+    pub(super) error: &'static str,
     #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
-    reference: Option<&'a str>,
+    pub(super) reference: Option<&'a str>,
 }
 
 #[derive(Serialize)]
-struct LimitBody<'a> {
-    error: &'static str,
+pub(super) struct LimitBody<'a> {
+    pub(super) error: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    open: Option<usize>,
+    pub(super) open: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    max: Option<usize>,
+    pub(super) max: Option<usize>,
     #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
-    reference: Option<&'a str>,
+    pub(super) reference: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,7 +114,7 @@ pub(crate) fn is_visible(logins: &NodeLogins) -> bool {
     !logins.logins.is_empty() || !logins.hidden.is_empty()
 }
 
-fn not_found() -> Response {
+pub(super) fn not_found() -> Response {
     error_response(StatusCode::NOT_FOUND, "not_found")
 }
 
@@ -213,8 +213,10 @@ pub(crate) async fn ticket(
     let binding = Binding {
         web_session: session.0.session.id_hash.clone(),
         user_id: user_id.clone(),
-        node: request.node.clone(),
-        login: request.login.clone(),
+        target: Target::Ssh {
+            node: request.node.clone(),
+            login: request.login.clone(),
+        },
     };
     match installed.tickets.issue(binding, now.secs) {
         Ok(ticket) => json_response(
@@ -331,8 +333,10 @@ pub(crate) async fn open(State(control): State<Control>, request: Request) -> Re
     let binding = Binding {
         web_session: session.0.session.id_hash.clone(),
         user_id: user.id.clone(),
-        node: query.node.clone(),
-        login: query.login.clone(),
+        target: Target::Ssh {
+            node: query.node.clone(),
+            login: query.login.clone(),
+        },
     };
     if let Err(problem) = installed.tickets.check(&secret, &binding, now.secs) {
         return deny(&control, &denial(problem.reason()));

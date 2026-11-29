@@ -110,7 +110,7 @@ The keys below sit in the sections `limits.http`, `limits.ssh`, `limits.agents` 
 | `http.enroll` | burst 60, 6 per minute | `POST /v1/agent/enroll` |
 | `http.enroll_poll` | burst 120, 120 per minute | `POST /v1/agent/enroll/poll` |
 | `http.enrolment_lookup` | burst 30, 10 per minute | `POST /v1/admin/enrolments/lookup` (guessing approval codes) |
-| `http.web_terminal` | burst 30, 30 per minute | `/v1/web/terminal` and its ticket, `GET /v1/web/kube/clusters`, `POST /v1/web/kube/namespaces` and `POST /v1/web/kube/pods`; one budget per address for all of them |
+| `http.web_terminal` | burst 30, 30 per minute | `/v1/web/terminal`, `/v1/web/kube/terminal` and their tickets, `GET /v1/web/kube/clusters`, `POST /v1/web/kube/namespaces` and `POST /v1/web/kube/pods`; one budget per address for all of them |
 | `http.other` | burst 600, 300 per minute | every other route |
 | `http.max_connections` | 4096 | open HTTP connections, 1 to 1048576 |
 | `http.max_connections_per_address` | 256 | open HTTP connections per address, 1 to 1048576 |
@@ -174,6 +174,7 @@ Recording is off unless `dir` is set (directory store) or `store: s3`. The sizes
 | `max_total` | integer | 64 | open terminals in all, `max_per_user` to 4096 |
 | `idle_timeout_secs` | integer | 1800 | a terminal with no input and no output for this long is closed; 60 to 86400 |
 | `max_tickets` | integer | 1024 | unused one-time tickets held at once, 16 to 65536 |
+| `kube` | boolean | on when the web terminal is on and `services.domain` is set | a shell in a Kubernetes pod from the console (see [operations.md](operations.md#kubernetes)). `true` without the web terminal or without `services.domain` stops `jauntd` at start with an error; `false` turns it off, and every `/v1/web/kube/` route then answers 404. Its terminals count in `max_per_user`, `max_total` and the tickets with the SSH ones |
 
 ## agent.yaml
 

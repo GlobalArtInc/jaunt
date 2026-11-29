@@ -21,7 +21,7 @@ use url::Url;
 use crate::audit::{AuditConfigError, AuditSection, AuditSettings};
 use crate::limits::{LimitSettings, LimitsError, LimitsSection};
 use crate::recordings::{RecordingsConfigError, RecordingsSection, RecordingsSettings};
-use crate::web_terminal::{WebTerminalConfigError, WebTerminalSection};
+use crate::web_terminal::{WebTerminalConfigError, WebTerminalSection, kube_enabled};
 use jaunt_control::WebTerminalSettings;
 
 pub const CLIENT_SECRET_VAR: &str = "JAUNT_OIDC_CLIENT_SECRET";
@@ -136,6 +136,7 @@ pub struct RunSettings {
     pub limits: LimitSettings,
     pub recordings: Option<RecordingsSettings>,
     pub web_terminal: Option<WebTerminalSettings>,
+    pub web_kube: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -382,9 +383,11 @@ impl Config {
                 client_limits: limits.ssh,
                 ..gate
             });
+        let kube = self.web_terminal.kube;
         let web_terminal = self
             .web_terminal
             .into_settings(self.web, ssh_gate.is_some())?;
+        let web_kube = kube_enabled(kube, web_terminal.is_some(), services.is_some())?;
         let section = self.oidc.ok_or(ConfigError::MissingOidc)?;
         let client_secret = read_client_secret(section.client_secret_file.as_deref(), env)?;
 
@@ -443,6 +446,7 @@ impl Config {
             limits,
             recordings,
             web_terminal,
+            web_kube,
         })
     }
 }
@@ -1130,6 +1134,40 @@ cert_ttl_secs: {SECRET}
         }
         assert!(
             serde_saphyr::from_str::<Config>("data_dir: /d\nweb_terminal:\n  extra: 1\n").is_err()
+        );
+    }
+
+    #[test]
+    fn the_kube_terminal_follows_the_web_terminal_and_the_services_domain() {
+        let gated = "gate_endpoint: gate.example.com\nssh_gate:\n  listen: 0.0.0.0:2222\n  \
+                     hostnames: [gate.example.com]\n";
+        let domain = "services:\n  domain: svc.example.com\n";
+        let kube = |extra: &str| {
+            parse(extra)
+                .into_run_settings(&secret_env)
+                .map(|settings| settings.web_kube)
+        };
+        assert!(kube(&format!("{gated}{domain}")).unwrap());
+        assert!(!kube(gated).unwrap());
+        assert!(!kube(domain).unwrap());
+        assert!(!kube(&format!("{gated}{domain}web_terminal:\n  kube: false\n")).unwrap());
+        for (refused, names) in [
+            (
+                format!("{gated}web_terminal:\n  kube: true\n"),
+                "set services.domain",
+            ),
+            (
+                format!("{domain}web_terminal:\n  kube: true\n"),
+                "needs the web terminal",
+            ),
+        ] {
+            let err = kube(&refused).err().unwrap();
+            assert!(matches!(err, ConfigError::WebTerminal(_)), "{err}");
+            assert!(err.to_string().contains(names), "{err}");
+        }
+        assert!(
+            serde_saphyr::from_str::<Config>("data_dir: /d\nweb_terminal:\n  kube: maybe\n")
+                .is_err()
         );
     }
 

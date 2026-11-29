@@ -123,6 +123,7 @@ struct Started {
     entry: AgentEntry,
     gate: Option<GatePlan>,
     web_terminal: Option<WebTerminalSettings>,
+    web_kube: bool,
     audit: AuditRuntime,
     recordings: Option<recordings::PreparedRecordings>,
 }
@@ -160,6 +161,7 @@ async fn serve(
         entry,
         gate,
         web_terminal,
+        web_kube,
         audit,
         recordings,
     } = start(settings, authorities, &tap, &reload_env).await?;
@@ -217,7 +219,7 @@ async fn serve(
         recordings::SCAN_INTERVAL,
     );
     install_web_terminal(&control, gate.as_ref(), web_terminal);
-    install_kube_terminal(&control, services.as_ref());
+    install_kube_terminal(&control, services.as_ref(), web_kube);
     let terminals = control.clone();
     let ca_watcher = start_ca_watcher(&control, ca_dir, reload_env, agents.as_ref(), gate.as_ref());
 
@@ -407,16 +409,18 @@ fn install_web_terminal(
     );
 }
 
-fn install_kube_terminal(control: &Control, services: Option<&GateServices>) {
-    let Some(services) = services else {
+fn install_kube_terminal(control: &Control, services: Option<&GateServices>, web_kube: bool) {
+    control.set_web_kube_enabled(web_kube);
+    let Some(services) = services.filter(|_| web_kube) else {
+        tracing::info!(target: "jaunt::daemon", "the web terminal for kubernetes pods is off");
         return;
     };
     control.install_kube_terminal_gate(Arc::new(GateKubeTerminals::new(Arc::clone(
         services.gate(),
     ))));
-    tracing::debug!(
+    tracing::info!(
         target: "jaunt::daemon",
-        "the server can reach clusters through the gate in this process"
+        "the web terminal reaches kubernetes pods through the gate in this process"
     );
 }
 
@@ -563,6 +567,7 @@ async fn start(
             },
             gate,
             web_terminal: settings.web_terminal,
+            web_kube: settings.web_kube,
             audit: audit.clone(),
             recordings: prepared_recordings,
         })

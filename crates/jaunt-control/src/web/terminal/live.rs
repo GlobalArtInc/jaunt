@@ -29,6 +29,10 @@ pub(crate) enum End {
     Wedged,
     Shutdown,
     Terminated,
+    ClusterDenied,
+    NotFound,
+    ExecFailed,
+    TooManyRequests,
 }
 
 impl End {
@@ -51,6 +55,7 @@ pub(crate) struct Stop {
     web_session: String,
     node_id: String,
     serial: OnceLock<u64>,
+    parent_serial: OnceLock<u64>,
     session_id: OnceLock<String>,
     end: OnceLock<End>,
     token: CancellationToken,
@@ -78,12 +83,21 @@ impl Stop {
         self.serial.get_or_init(|| serial);
     }
 
+    pub(crate) fn kube_certificates_issued(&self, serial: u64, parent_serial: u64) {
+        self.serial.get_or_init(|| serial);
+        self.parent_serial.get_or_init(|| parent_serial);
+    }
+
     pub(crate) fn routed(&self, session_id: &str) {
         self.session_id.get_or_init(|| session_id.to_owned());
     }
 
     pub(crate) fn serial(&self) -> Option<u64> {
         self.serial.get().copied()
+    }
+
+    pub(crate) fn parent_serial(&self) -> Option<u64> {
+        self.parent_serial.get().copied()
     }
 
     pub(crate) fn node_id(&self) -> &str {
@@ -98,7 +112,9 @@ impl Stop {
         match scope {
             KillScope::User { user_id } => &self.user_id == user_id,
             KillScope::Certificate { user_id, serial } => {
-                &self.user_id == user_id && self.serial.get() == Some(serial)
+                &self.user_id == user_id
+                    && (self.serial.get() == Some(serial)
+                        || self.parent_serial.get() == Some(serial))
             }
             KillScope::Node { node_id } => &self.node_id == node_id,
             KillScope::Sessions => false,
@@ -117,6 +133,7 @@ struct Book {
 #[derive(Default)]
 pub(crate) struct LiveTerminals {
     book: Mutex<Book>,
+    closing: CancellationToken,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,6 +191,7 @@ impl LiveTerminals {
             web_session: web_session.to_owned(),
             node_id: node_id.to_owned(),
             serial: OnceLock::new(),
+            parent_serial: OnceLock::new(),
             session_id: OnceLock::new(),
             end: OnceLock::new(),
             token: CancellationToken::new(),
@@ -224,6 +242,7 @@ impl LiveTerminals {
 
     pub(crate) fn stop_all(&self, end: End) -> usize {
         locked(&self.book).closing = true;
+        self.closing.cancel();
         let mut stopped = 0;
         self.each(|stop| {
             stop.stop(end);
@@ -234,6 +253,10 @@ impl LiveTerminals {
 
     pub(crate) fn open(&self) -> usize {
         locked(&self.book).entries.len()
+    }
+
+    pub(crate) fn closing(&self) -> CancellationToken {
+        self.closing.clone()
     }
 
     pub(crate) fn open_for(&self, user_id: &str) -> usize {
@@ -357,6 +380,27 @@ mod tests {
         session.node_id = "n1".to_owned();
         live.stop_matching(&KillScope::Sessions, KillReason::Expired, &[session]);
         assert_eq!(bob.stop.end(), Some(End::MaxDuration));
+
+        let pod = live.admit("alice", "s1", "n3", &limits).unwrap();
+        pod.stop.kube_certificates_issued(9, 10);
+        live.stop_matching(
+            &KillScope::Certificate {
+                user_id: "bob".to_owned(),
+                serial: 10,
+            },
+            KillReason::Revoked,
+            &[],
+        );
+        assert_eq!(pod.stop.end(), None);
+        live.stop_matching(
+            &KillScope::Certificate {
+                user_id: "alice".to_owned(),
+                serial: 10,
+            },
+            KillReason::Revoked,
+            &[],
+        );
+        assert_eq!(pod.stop.end(), Some(End::Revoked));
     }
 
     #[test]
@@ -380,7 +424,9 @@ mod tests {
             &[],
         );
         assert_eq!(other.stop.end(), Some(End::Revoked));
+        assert!(!live.closing().is_cancelled());
         assert_eq!(live.stop_all(End::Shutdown), 2);
+        assert!(live.closing().is_cancelled());
         assert!(matches!(
             live.admit("bob", "s3", "n1", &limits),
             Err(Refused::Closing)

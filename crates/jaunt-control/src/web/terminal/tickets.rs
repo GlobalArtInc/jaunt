@@ -9,11 +9,25 @@ use super::{TERMINAL_TICKET_TTL_SECS, locked};
 pub(crate) const MAX_TICKETS_PER_SESSION: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Target {
+    Ssh {
+        node: String,
+        login: String,
+    },
+    Kube {
+        cluster: String,
+        namespace: String,
+        pod: String,
+        container: Option<String>,
+        kube_user: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Binding {
     pub(crate) web_session: String,
     pub(crate) user_id: String,
-    pub(crate) node: String,
-    pub(crate) login: String,
+    pub(crate) target: Target,
 }
 
 struct Ticket {
@@ -145,7 +159,7 @@ impl TicketTable {
         {
             return Err(TicketProblem::Foreign);
         }
-        if ticket.binding.node != wanted.node || ticket.binding.login != wanted.login {
+        if ticket.binding.target != wanted.target {
             return Err(TicketProblem::OtherTarget);
         }
         Ok(hash)
@@ -154,7 +168,9 @@ impl TicketTable {
 
 #[cfg(test)]
 mod tests {
-    use super::{Binding, IssueProblem, MAX_TICKETS_PER_SESSION, TicketProblem, TicketTable};
+    use super::{
+        Binding, IssueProblem, MAX_TICKETS_PER_SESSION, Target, TicketProblem, TicketTable,
+    };
 
     const NOW: i64 = 1_700_000_000;
 
@@ -162,9 +178,75 @@ mod tests {
         Binding {
             web_session: session.to_owned(),
             user_id: format!("user-of-{session}"),
-            node: node.to_owned(),
-            login: login.to_owned(),
+            target: Target::Ssh {
+                node: node.to_owned(),
+                login: login.to_owned(),
+            },
         }
+    }
+
+    fn pod(place: (&str, &str, &str), container: Option<&str>, kube_user: Option<&str>) -> Target {
+        let (cluster, namespace, pod) = place;
+        Target::Kube {
+            cluster: cluster.to_owned(),
+            namespace: namespace.to_owned(),
+            pod: pod.to_owned(),
+            container: container.map(str::to_owned),
+            kube_user: kube_user.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn a_kube_ticket_opens_only_the_exact_cluster_namespace_pod_container_and_user() {
+        const PLACE: (&str, &str, &str) = ("prod-eu", "shop", "api-7c9d8f-x2kq");
+        let table = TicketTable::new(16);
+        let wanted = Binding {
+            target: pod(PLACE, Some("app"), Some("alice")),
+            ..binding("s1", "web-01", "deploy")
+        };
+        let ticket = table.issue(wanted.clone(), NOW).unwrap();
+        for target in [
+            pod(PLACE, Some("sidecar"), Some("alice")),
+            pod(PLACE, None, Some("alice")),
+            pod(PLACE, Some("app"), Some("bob")),
+            pod(PLACE, Some("app"), None),
+            pod(
+                ("prod-us", "shop", "api-7c9d8f-x2kq"),
+                Some("app"),
+                Some("alice"),
+            ),
+            pod(
+                ("prod-eu", "billing", "api-7c9d8f-x2kq"),
+                Some("app"),
+                Some("alice"),
+            ),
+            pod(
+                ("prod-eu", "shop", "api-7c9d8f-zzzz"),
+                Some("app"),
+                Some("alice"),
+            ),
+            binding("s1", "web-01", "deploy").target,
+        ] {
+            let other = Binding {
+                target: target.clone(),
+                ..wanted.clone()
+            };
+            assert_eq!(
+                table.check(&ticket, &other, NOW),
+                Err(TicketProblem::OtherTarget),
+                "{target:?}"
+            );
+        }
+        let ssh = table.issue(binding("s1", "web-01", "deploy"), NOW).unwrap();
+        assert_eq!(
+            table.check(&ssh, &wanted, NOW),
+            Err(TicketProblem::OtherTarget)
+        );
+        assert_eq!(table.take(&ticket, &wanted, NOW), Ok(()));
+        assert_eq!(
+            table.take(&ticket, &wanted, NOW),
+            Err(TicketProblem::Unknown)
+        );
     }
 
     #[test]

@@ -586,7 +586,7 @@ Defaults are in [configuration.md](configuration.md#limits). What you see when o
 | a Kubernetes, database or TCP stream after one side has closed its direction: the other side has 30 s to finish; client sockets of the gate have TCP keepalive (60 s idle, every 20 s, 3 probes) | both sides are closed and every slot is released | `gate.kube.stream` or `gate.svc.stream` with `reason: half_close_timeout` |
 | the gate certificate on `<services.domain>` expired because renewals kept failing | new SSH and database or TCP connections are closed instead of being shown the expired certificate; Kubernetes pass-through is not affected | `gate.tls.refused` with `reason: gate_certificate_expired`; the error log line `the gate tls certificate has expired` |
 | API connections of one node (4) and of all nodes (1024) | the extra connection is refused | server log and the agent's log |
-| web terminals | `max_per_user` 4, `max_total` 64, 8 tickets per web session | `terminal.denied` with `reason` `limit` or `tickets_full` |
+| web terminals, SSH and Kubernetes together | `max_per_user` 4, `max_total` 64, 8 tickets per web session | `terminal.denied` or `terminal.kube.denied` with `reason` `limit` or `tickets_full` |
 | console and admin reads of resources (fixed), per caller (`web:`, `signed:` or `token:`) and per route: 30 a minute for `GET /v1/web/resources`, `GET /v1/admin/resources`, `GET /v1/admin/pending`, who has access (`/v1/admin/services/{id}/access`, `/v1/admin/nodes/{id}/access`) and `POST /v1/admin/access/preview`; 60 a minute for the other join-token, service-page, service-rejection (`GET /v1/admin/service-rejections`, `DELETE /v1/admin/service-rejections/{id}`), add-config (`/v1/web/add-config`, `/v1/admin/add-config`) and `db-client.pem` routes. A console route and its admin twin count apart | 429 `too_many_requests` with `Retry-After` | the answer only |
 | recording memory on the node (`recording.*`) | recording data is dropped and the session is marked incomplete | agent log `agent.ssh.recording_dropped`; session `recording_incomplete: true` |
 | Kubernetes, database and TCP connections that reach an agent (fixed in the agent): 64 unfinished TLS handshakes per service, 10 s for the handshake and 10 s more for the first protocol step, 32 connections per user and service, 512 connections per service, 10 s for the answer of control | the stream is closed; a stream that names a service the agent does not serve, or an SNI that does not name that service, is closed before the agent sends a byte | agent log `kube.tls.refused`, `db.tls.refused` or `tcp.tls.refused` with `reason` and `suppressed` (one line per kind and reason a minute) |
@@ -612,7 +612,7 @@ sudo journalctl -u jauntd -o cat | grep '^{"v":1' | jq -c 'select(.type | starts
 
 The console's Audit log page and `GET /v1/admin/audit` (permission `audit.read`, browser session) read the database. Query parameters, each at most once: `type` (a type or a prefix such as `session.`), `actor`, `node` (node id), `session`, `ref` (a reference shown to a user with a refusal: `D-` or `H-` and 8 upper-case hexadecimal digits; it finds every event written since migration 0018 that carries it, otherwise `invalid_ref`; rows written before 0018 are not found by `ref`: they have no reference column, so `H-` references of older `host_user.*` rows are not searchable, and `D-` references did not exist before it), `from` and `to` (RFC 3339 UTC, `from` before `to`), `limit` (default 50, at most 200) and `cursor` (from `next_cursor`). An unknown parameter is an error `unknown_parameter`. The answer is `{"events": [...], "next_cursor": "..."}`.
 
-The 117 types and their fields (generated from `crates/jaunt-audit/src/spec.rs`; text fields are truncated to a fixed length; `email` is never stored):
+The 119 types and their fields (generated from `crates/jaunt-audit/src/spec.rs`; text fields are truncated to a fixed length; `email` is never stored):
 
 | Type | Actor | Fields |
 |---|---|---|
@@ -712,7 +712,9 @@ The 117 types and their fields (generated from `crates/jaunt-audit/src/spec.rs`;
 | `terminal.opened` | user | `node`, `login`, `serial`, `client_addr`; envelope: node, session_id |
 | `terminal.closed` | user | `reason`, `bytes_in`, `bytes_out`, `duration_ms`, `serial`, `ref`; envelope: node, session_id |
 | `terminal.denied` (noisy) | user | `reason`, `node`, `login`, `client_addr`, `suppressed`, `ref` |
-| `terminal.kube.denied` (noisy) | user | `reason`, `phase`, `cluster`, `namespace`, `pod`, `container`, `client_addr`, `suppressed`, `ref` |
+| `terminal.kube.opened` | user | `cluster`, `namespace`, `pod`, `container` (absent when none was named), `kube_user` (absent when none was chosen), `serial` (the X.509 certificate), `client_addr`; envelope: node (of the cluster agent), session_id (the parent `k-…` Kubernetes session) |
+| `terminal.kube.closed` | user | `reason`, `exit_status` (absent unless the shell reported a code), `bytes_in`, `bytes_out`, `duration_ms`, `serial`, `ref`; envelope: session_id |
+| `terminal.kube.denied` (noisy) | user | `reason`, `phase` (`list` for a refused listing; absent for a terminal), `cluster`, `namespace`, `pod`, `container`, `client_addr`, `suppressed`, `ref`; envelope: session_id, only when the refusal came after the server reached the cluster agent |
 | `host_user.created` | user | `login`, `uid`, `home`, `groups`, `ref`; envelope: node, session_id |
 | `host_user.refused` (noisy) | user | `login`, `reason`, `ref`, `suppressed`; envelope: node, session_id |
 | `host_user.helper_failed` (noisy) | user | `login`, `stage`, `exit_status`, `ref`; envelope: node, session_id |
@@ -893,7 +895,84 @@ Behind a reverse proxy the WebSocket upgrade and a read timeout of more than a m
 
 ### Kubernetes
 
-A shell in a Kubernetes pod from the console is being built and cannot be opened yet.
+The console also opens a shell in a pod of a cluster whose agent serves Kubernetes. The browser holds no key and no certificate: for every terminal the server makes a key in its memory, signs a web SSH certificate for the user and an X.509 certificate under it (both for at most 120 seconds), and reaches the cluster agent through the gate inside its own process. The agent checks the certificate, asks control and impersonates the user exactly as for `kubectl` from a laptop, so Kubernetes RBAC decides what the user may do in the pod, and the agent records the exec (see [What is recorded](#what-is-recorded)). The server sees the terminal bytes in clear text, as for the SSH terminal.
+
+What it needs:
+
+- `web_terminal.kube` on (see [configuration.md](configuration.md#web_terminal)): it is on by default when the web terminal is on and `services.domain` is set. When it is off every `/v1/web/kube/` route answers 404, which is how the console knows to hide it.
+- A Kubernetes API server 1.30 or newer. The server speaks the WebSocket exec protocol `v5.channel.k8s.io`; an older API server refuses the WebSocket upgrade with 403, which the browser sees as `cluster_denied` like any other refusal to start the exec. Use `kubectl` for such clusters: there is no bridge to the older SPDY protocol.
+- A policy role that gives the user the cluster, and Kubernetes RBAC that lets the impersonated user `create` on `pods/exec` in the namespace.
+- `/bin/sh` in the container. The command is fixed and cannot be changed from the browser: `/bin/sh -c 'if command -v bash >/dev/null 2>&1; then exec bash; fi; exec sh'`, with a terminal (`tty=true`), standard input and standard output (standard error is merged into the terminal). A container without `/bin/sh` ends with `exec_failed`.
+
+How it starts, the same two steps as the SSH terminal:
+
+| Step | Detail |
+|---|---|
+| ticket | `POST /v1/web/kube/ticket` with the session cookie and the CSRF header; body `{"cluster": "prod-eu", "namespace": "shop", "pod": "api-7c9d8f-x2kq", "container": "app", "user": "edit"}`. `container` and `user` may be left out (absent or `null`), never empty. Without `container` the API server picks the only container of the pod; a pod with several containers then refuses the exec (`exec_failed`). `user` is the Kubernetes user to act as: it must be one of the users the policy gives on that cluster, and may be left out only when the policy gives exactly one. The answer is `{"ticket": "...", "expires_in": 30}` |
+| connect | `GET /v1/web/kube/terminal?cluster=prod-eu&namespace=shop&pod=api-7c9d8f-x2kq&container=app&user=edit&cols=120&rows=30` as a WebSocket. Every parameter at most once and no other parameter; `container` and `user` exactly as in the ticket (both absent when the ticket had none). Offered subprotocols, on one header line: `jaunt-terminal.v1` and `jaunt-ticket.<ticket>` (43 characters); the server picks `jaunt-terminal.v1`. The `Origin` must equal `public_url`. Columns 1 to 500, rows 1 to 200 |
+
+Names follow the Kubernetes grammar and are checked on the server before anything else: `cluster` a service name (lower-case letters, digits and `-`, at most 63), `namespace` a DNS label (at most 63), `pod` a DNS subdomain (at most 253), `container` a DNS label (at most 63), `user` letters, digits and `. _ @ : + = -`, not starting with `-`, at most 253.
+
+Answers before the WebSocket starts (JSON `{"error": "..."}`; `ref` is a `D-` reference of the `terminal.kube.denied` event when there is one):
+
+| Status | `error` | When |
+|---|---|---|
+| 404 | `not_found` | the feature is off (ticket and connect), for a request that carries a valid session |
+| 401 | | no valid session cookie on the ticket (`POST`): the console's session check comes first, so this is the answer even when the feature is off, as on the SSH ticket route |
+| 403 | `forbidden` | connect: the `Origin` is not `public_url`; ticket: the CSRF header is missing or wrong |
+| 400 | `invalid_request` | a name outside the grammar, an unknown field or parameter, a parameter given twice, a size out of bounds, the subprotocols are not exactly the terminal protocol and at most one ticket on one header line |
+| 403 | `denied`, `ref` | the policy does not give the cluster or the Kubernetes user, the cluster is not approved or not served, or (connect) the ticket is missing, unknown, used, expired, of another web session or for another cluster, namespace, pod, container or user. One text for every refusal on purpose |
+| 429 | `limit`, `open`, `max`, `ref` | ticket: the user already has `max_per_user` terminals open, SSH and Kubernetes together |
+| 429 | `limit`, `ref` | ticket: the table of unused tickets is full |
+| 429 | `too_many_requests` | the request rate of the `http.web_terminal` class, with `Retry-After` |
+| 405 / 400 | | connect: not a `GET`, or not a WebSocket request; ticket: any method but `POST` gets 405, as on the SSH ticket route |
+
+Messages after the WebSocket starts. Binary messages carry terminal bytes both ways, at most 64 KiB each; what the pod prints arrives byte for byte, escape sequences included, so the page must render it with a terminal emulator and never as HTML. An empty binary message from the browser is ignored. Text messages are JSON objects:
+
+| From | Message | Meaning |
+|---|---|---|
+| browser | `{"t":"resize","cols":N,"rows":N}` | a new size, 1 to 500 by 1 to 200; resizes are merged and sent to the pod at most every 100 ms |
+| browser | `{"t":"ping"}` | the server answers `{"t":"pong"}` |
+| browser | `{"t":"active"}` | the user is present; resets the idle timer at most once in 10 s |
+| server | `{"t":"progress","stage":"node"}` | the server reached the cluster agent |
+| server | `{"t":"progress","stage":"shell"}` | the API server started the exec |
+| server | `{"t":"ready","session_id":"k-…","account_created":false,"recording":"full"}` | the terminal is open. `session_id` is the Kubernetes session (`k-` and 32 hexadecimal digits); the exec inside it is a child session whose `parent_session_id` is this id. `recording` is `full` (input and output), `output` or `off`, as the policy decided for this session; it is optional: when the server could not read the session it leaves the field out rather than guess, and the page then shows no recording state. No `home` field |
+| server | `{"t":"pong"}` | the answer to a ping; no `node_ms` |
+| server | `{"t":"idle","seconds_left":N}` | the terminal closes for inactivity in N seconds unless the user types or the page sends `active` |
+| server | `{"t":"exit","status":N,"signal":null}` | the shell ended with exit code N (0 to 255); `status` is `null` when the API server ended the exec without a usable code. `signal` is always `null` |
+| server | `{"t":"error","code":"...","ref":"D-..."}` | why the terminal ends; `ref` is present for the codes of the table below that have one in the audit trail |
+
+Input sent before `ready` is kept and reaches the pod after the first resize, which carries the size of the connect request; more than 64 KiB of it closes the terminal with 1008. The texts of the Kubernetes `Status` objects (`message`, `reason`, `details`) never reach the browser or the audit trail: only the codes below do.
+
+How a terminal ends:
+
+| End | Close code | `error` | `reason` in the audit |
+|---|---|---|---|
+| the shell exited; also when the cluster cuts the connection after the exit code, or sends nothing more for 2 s after it | 1000 | none, after `exit` with the code | `exit` |
+| the API server ended the exec without a usable exit code | 1000 | none, after `exit` with `status: null` | `exit` |
+| the user closed the terminal | 1000 | none | `client_closed` |
+| the shell could not start (a failure status, for example no `/bin/sh`), or the API server answered 400 (for example a pod with several containers and none named) | 1011 | `exec_failed` | `exec_failed` |
+| the cluster or its agent refused to start the exec with 403: Kubernetes RBAC on `pods/exec`, an API server older than 1.30, or a refusal of the cluster agent itself (the Kubernetes session ended or was revoked, the Kubernetes user is not one the policy gives, the access decision cannot be applied). The server never reads the text of the answer, so it cannot tell these apart | 1008 | `cluster_denied` | `cluster_denied` |
+| the API server answered 404: the pod or the container is gone | 1008 | `not_found` | `not_found` |
+| too many attempts: the API server answered 429, the gate's stream limits for the browser's address or the cluster, or the 10 X.509 certificates a minute per user (shared with the CLI) | 1008 | `too_many_requests` | `api_limit`, `address_limit`, `cluster_limit` or `x509_limit` |
+| Jaunt refused: the gate does not know the cluster any more, or the cluster agent refused the certificate (the policy, a revoked certificate) | 1008 | `denied` | `denied` |
+| the user already has `max_per_user` terminals, or all `max_total` are open | 1008 | `limit` | `limit` |
+| the session reached its time limit, or the web session ended (sign-out, expiry) | 1008 | `timeout` | `max_duration`, `web_session_ended` |
+| a malformed text message from the browser | 1008 | none | `malformed` |
+| a message over 64 KiB from the browser | 1009 | none | `too_big` |
+| the cluster agent or the API server cannot be reached, the connection was lost without a close or failed while the server wrote to it, another API status, or the cluster broke the exec protocol | 1011 | `unavailable` | `unavailable` or, before `ready`, the step that failed: `not_configured`, `issuance`, `node_not_connected`, `agent_unavailable`, `control_unavailable`, `tls`, `dial_timeout`, `serial`, `exec_path`, `exec_request`, `exec_connection`, `exec_unanswered`, `exec_refused`, `exec_switch`, `exec_timeout`, `exec_resize`; `node_violation` when the cluster broke the protocol, including a switch answer outside the WebSocket rules (`exec_answer` in the server log) |
+| the user, a certificate of the terminal or the node of the cluster agent was revoked | 4001 | `revoked` | `revoked` |
+| no input and no output for `web_terminal.idle_timeout_secs` | 4002 | `timeout` | `idle_timeout` |
+| bytes waited 60 s without progress | 4003 | `stalled` | `wedged` |
+| an administrator terminated the session | 4004 | `terminated` | `terminated` |
+| `jauntd` is shutting down | 1001 | `unavailable` | `shutdown` |
+| the browser did not answer a ping for 60 s | none, the connection is dropped | none | `dead_peer` |
+
+Because the server never reads the text of a refusal, the console's message for `cluster_denied` must not blame Kubernetes RBAC alone: it says that the cluster or its agent refused to start the shell, and points to `kubectl auth can-i create pods/exec`, the cluster version and the user's Jaunt access as the things to check.
+
+The audit trail has `terminal.kube.opened` and `terminal.kube.closed` for a terminal that became ready, and `terminal.kube.denied` (noisy, a few per user and then counted in `suppressed`) for every refusal of a ticket, of a connect and of a terminal that ended before `ready`. A `terminal.kube.denied` written after the server reached the cluster agent (for example `cluster_denied`, `not_found`, `exec_failed`, `exec_timeout`) carries the `k-…` session in its envelope; the refusals before that have no session. The `reason` of a refused ticket or connect is `denied` (the policy), `cluster_gone` (no approved, served cluster of that name), `kube_user` (a Kubernetes user the policy does not give, or none named while it gives several), `ticket_missing`, `ticket_unknown`, `ticket_expired`, `ticket_foreign`, `ticket_other_target`, `limit` or `tickets_full`; a terminal that ended before `ready` carries the `reason` of the table above. `terminal.kube.opened` and `terminal.kube.closed` always carry the `k-…` session, which also links them to `kube.session.start` and `kube.session.end` of the agent (with `origin: web` in the session) and to the child session of the exec with its `kube.exec.start`, `kube.exec.end` and recording. Neither the key, the certificates, the ticket, the cookie, the terminal bytes, the bodies of the API server nor the `Impersonate-*` headers are ever logged.
+
+Limits and revocation. Kubernetes terminals count in the same limits as SSH terminals: `web_terminal.max_per_user` and `web_terminal.max_total` together, the same idle timeout, 8 unused tickets per web session, the `http.web_terminal` request class for the ticket and the connect. The session time limit is the one control set for the Kubernetes session (12 hours). The server keeps about 2 MiB per terminal at most: it stops reading the pod while the browser does not keep up and stops reading the browser while the pod does not. Revoking the user, the web SSH certificate or the X.509 certificate of a terminal, or the node of the cluster agent, closes it with 4001 within about a second; terminating its `k-…` session from the console closes it with 4004. The agent also cuts the Kubernetes session on its side.
 
 #### Choosing a cluster, a namespace and a pod
 

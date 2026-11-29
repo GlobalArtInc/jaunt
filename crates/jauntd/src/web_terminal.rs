@@ -28,6 +28,7 @@ pub struct WebTerminalSection {
     pub max_total: Option<usize>,
     pub idle_timeout_secs: Option<u64>,
     pub max_tickets: Option<usize>,
+    pub kube: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -48,6 +49,27 @@ pub enum WebTerminalConfigError {
         "web_terminal.max_tickets must be between {MIN_TERMINAL_TICKETS} and {MAX_TERMINAL_TICKETS}"
     )]
     Tickets,
+    #[error(
+        "web_terminal.kube needs the web terminal, which is off: turn it on (web, ssh_gate and web_terminal.enabled), or remove web_terminal.kube"
+    )]
+    KubeWithoutTerminal,
+    #[error(
+        "web_terminal.kube needs services.domain: set services.domain, or remove web_terminal.kube"
+    )]
+    KubeWithoutServicesDomain,
+}
+
+pub fn kube_enabled(
+    kube: Option<bool>,
+    terminal: bool,
+    services_domain: bool,
+) -> Result<bool, WebTerminalConfigError> {
+    match (kube, terminal, services_domain) {
+        (Some(false), _, _) | (None, false, _) | (None, _, false) => Ok(false),
+        (Some(true), false, _) => Err(WebTerminalConfigError::KubeWithoutTerminal),
+        (Some(true), true, false) => Err(WebTerminalConfigError::KubeWithoutServicesDomain),
+        (Some(true) | None, true, true) => Ok(true),
+    }
 }
 
 impl WebTerminalSection {
@@ -196,7 +218,7 @@ mod tests {
     use jaunt_control::{KubeGateRefusal, WebTerminalSettings};
     use jaunt_gate::StreamRefusal;
 
-    use super::{WebTerminalConfigError, WebTerminalSection, kube_refusal};
+    use super::{WebTerminalConfigError, WebTerminalSection, kube_enabled, kube_refusal};
 
     #[test]
     fn every_gate_refusal_of_a_kube_stream_keeps_its_meaning_for_the_web_client() {
@@ -300,6 +322,47 @@ mod tests {
             assert_eq!(settings(text, true, true), Err(expected), "{text:?}");
             assert!(expected.to_string().starts_with("web_terminal."));
         }
+    }
+
+    #[test]
+    fn the_kube_terminal_is_on_by_default_only_with_the_terminal_and_the_services_domain() {
+        for (kube, terminal, domain, expected) in [
+            (None, true, true, Ok(true)),
+            (Some(true), true, true, Ok(true)),
+            (Some(false), true, true, Ok(false)),
+            (None, false, true, Ok(false)),
+            (None, true, false, Ok(false)),
+            (Some(false), false, false, Ok(false)),
+            (
+                Some(true),
+                true,
+                false,
+                Err(WebTerminalConfigError::KubeWithoutServicesDomain),
+            ),
+            (
+                Some(true),
+                false,
+                true,
+                Err(WebTerminalConfigError::KubeWithoutTerminal),
+            ),
+            (
+                Some(true),
+                false,
+                false,
+                Err(WebTerminalConfigError::KubeWithoutTerminal),
+            ),
+        ] {
+            assert_eq!(
+                kube_enabled(kube, terminal, domain),
+                expected,
+                "{kube:?} {terminal} {domain}"
+            );
+        }
+        let domain = WebTerminalConfigError::KubeWithoutServicesDomain.to_string();
+        let terminal = WebTerminalConfigError::KubeWithoutTerminal.to_string();
+        assert!(domain.contains("set services.domain"), "{domain}");
+        assert!(!terminal.contains("services.domain"), "{terminal}");
+        assert!(terminal.contains("the web terminal"), "{terminal}");
     }
 
     #[test]

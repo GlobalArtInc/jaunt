@@ -142,7 +142,8 @@ enum Outgoing<'a> {
         account_created: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         home: Option<&'a str>,
-        recording: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        recording: Option<&'static str>,
     },
     Exit {
         status: Option<u32>,
@@ -173,12 +174,16 @@ pub(crate) fn progress(stage: Stage) -> String {
     })
 }
 
-pub(crate) fn ready(session_id: &str, created_home: Option<&str>, recording: Recording) -> String {
+pub(crate) fn ready(
+    session_id: &str,
+    created_home: Option<&str>,
+    recording: Option<Recording>,
+) -> String {
     text(&Outgoing::Ready {
         session_id,
         account_created: created_home.is_some(),
         home: created_home,
-        recording: recording.as_str(),
+        recording: recording.map(Recording::as_str),
     })
 }
 
@@ -271,6 +276,25 @@ pub(crate) const fn closing(end: End) -> Closing {
             Some("unavailable"),
             "going away",
             "shutdown",
+        ),
+        End::ClusterDenied => (
+            Some(POLICY),
+            Some("cluster_denied"),
+            "cluster denied",
+            "cluster_denied",
+        ),
+        End::NotFound => (Some(POLICY), Some("not_found"), "not found", "not_found"),
+        End::ExecFailed => (
+            Some(INTERNAL),
+            Some("exec_failed"),
+            "exec failed",
+            "exec_failed",
+        ),
+        End::TooManyRequests => (
+            Some(POLICY),
+            Some("too_many_requests"),
+            "too many requests",
+            "too_many_requests",
         ),
     };
     Closing {
@@ -397,16 +421,20 @@ mod tests {
     #[test]
     fn server_messages_have_the_documented_shape() {
         assert_eq!(
-            ready("s-1", None, Recording::Full),
+            ready("s-1", None, Some(Recording::Full)),
             r#"{"t":"ready","session_id":"s-1","account_created":false,"recording":"full"}"#
         );
         assert_eq!(
-            ready("s-1", Some("/home/alice"), Recording::Output),
+            ready("s-1", Some("/home/alice"), Some(Recording::Output)),
             r#"{"t":"ready","session_id":"s-1","account_created":true,"home":"/home/alice","recording":"output"}"#
         );
         assert_eq!(
-            ready("s-1", None, Recording::Off),
+            ready("s-1", None, Some(Recording::Off)),
             r#"{"t":"ready","session_id":"s-1","account_created":false,"recording":"off"}"#
+        );
+        assert_eq!(
+            ready("k-1", None, None),
+            r#"{"t":"ready","session_id":"k-1","account_created":false}"#
         );
         for (stage, expected) in [
             (Stage::Node, r#"{"t":"progress","stage":"node"}"#),
@@ -504,6 +532,25 @@ mod tests {
                 "terminated",
             ),
             (End::Shutdown, Some(1001), Some("unavailable"), "shutdown"),
+            (
+                End::ClusterDenied,
+                Some(1008),
+                Some("cluster_denied"),
+                "cluster_denied",
+            ),
+            (End::NotFound, Some(1008), Some("not_found"), "not_found"),
+            (
+                End::ExecFailed,
+                Some(1011),
+                Some("exec_failed"),
+                "exec_failed",
+            ),
+            (
+                End::TooManyRequests,
+                Some(1008),
+                Some("too_many_requests"),
+                "too_many_requests",
+            ),
         ] {
             let closing = closing(end);
             assert_eq!(

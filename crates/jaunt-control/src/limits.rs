@@ -114,6 +114,8 @@ impl Endpoint {
             "/v1/web/terminal/ticket" => post(Endpoint::WebTerminal),
             "/v1/web/kube/clusters" => Endpoint::WebTerminal,
             "/v1/web/kube/namespaces" | "/v1/web/kube/pods" => post(Endpoint::WebTerminal),
+            "/v1/web/kube/terminal" => Endpoint::WebTerminal,
+            "/v1/web/kube/ticket" => post(Endpoint::WebTerminal),
             _ => Endpoint::Other,
         })
     }
@@ -438,6 +440,17 @@ mod tests {
                 "/v1/web/kube/namespaces",
                 Some(Endpoint::Other),
             ),
+            (
+                Method::GET,
+                "/v1/web/kube/terminal",
+                Some(Endpoint::WebTerminal),
+            ),
+            (
+                Method::POST,
+                "/v1/web/kube/ticket",
+                Some(Endpoint::WebTerminal),
+            ),
+            (Method::GET, "/v1/web/kube/ticket", Some(Endpoint::Other)),
             (Method::GET, "/v1/admin/nodes", Some(Endpoint::Other)),
             (Method::GET, "/v1/admin/nodes/n-1", Some(Endpoint::Other)),
             (Method::DELETE, "/v1/admin/nodes/n-1", Some(Endpoint::Other)),
