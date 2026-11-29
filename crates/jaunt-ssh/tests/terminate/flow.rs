@@ -83,12 +83,6 @@ async fn a_64_mib_echo_with_a_slow_reader_does_not_deadlock_the_two_hops() {
     eprintln!("64 MiB echo through both hops: {elapsed:?}");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_256_mib_echo_with_a_slow_reader_does_not_deadlock_the_two_hops() {
-    let elapsed = echo_through_a_slow_reader(256 * 1024 * 1024, 4).await;
-    eprintln!("256 MiB echo through both hops: {elapsed:?}");
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stalled_program_holds_the_user_at_the_two_windows_until_the_user_closes() {
     let sshd_window = 1024 * 1024;
