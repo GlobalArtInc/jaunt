@@ -4,6 +4,7 @@ pub(crate) struct X509Issued<'a> {
     pub(crate) parent_serial: i64,
     pub(crate) valid_before: i64,
     pub(crate) client_addr: Option<&'a str>,
+    pub(crate) origin: Option<&'static str>,
 }
 
 pub(crate) fn x509_issued(issued: &X509Issued<'_>) {
@@ -14,7 +15,8 @@ pub(crate) fn x509_issued(issued: &X509Issued<'_>) {
         serial = issued.serial,
         parent_serial = issued.parent_serial,
         valid_before = issued.valid_before,
-        client_addr = issued.client_addr
+        client_addr = issued.client_addr,
+        origin = issued.origin
     );
 }
 

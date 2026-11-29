@@ -10,10 +10,13 @@ use axum::response::Response;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use jaunt_ca::ssh_key::HashAlg;
-use jaunt_ca::{CaError, CaKind, ClientSlot, FileBackend, UserX509Params, Uuid, fingerprint_hex};
+use jaunt_ca::{
+    CaError, CaKind, ClientSlot, FileBackend, SubjectPublicKey, UserX509Params, Uuid,
+    fingerprint_hex,
+};
 use jaunt_limits::{Decision, Rate, RateLimiter};
 use jaunt_proto::{X509CertificateRequest, X509CertificateResponse};
-use jaunt_store::{Certificate, NewCertificate, Parent, ValidApiToken};
+use jaunt_store::{Certificate, NewCertificate, Parent, User, ValidApiToken};
 
 use crate::cert_audit::{self, X509Issued};
 use crate::clock::Moment;
@@ -34,11 +37,20 @@ pub(crate) fn issuance_limiter() -> RateLimiter<String> {
     RateLimiter::new(ISSUANCE_PER_USER, USERS_TRACKED)
 }
 
-enum Refused {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Refused {
     ParentNotValid,
     InvalidPublicKey,
     AuthorityChanged,
     Unavailable,
+}
+
+pub(crate) struct IssuedChild {
+    pub(crate) certificate_der: Vec<u8>,
+    pub(crate) serial: i64,
+    pub(crate) parent_serial: i64,
+    pub(crate) valid_after: i64,
+    pub(crate) valid_before: i64,
 }
 
 impl Refused {
@@ -97,6 +109,7 @@ pub(crate) async fn handle(
                     parent_serial: response.parent_serial,
                     valid_before: response.valid_before,
                     client_addr: client_addr.as_deref(),
+                    origin: None,
                 });
                 json_response(StatusCode::OK, &response)
             }
@@ -109,8 +122,8 @@ pub(crate) async fn handle(
     })
 }
 
-fn current_parent(parent: &Certificate, valid: &ValidApiToken, now: Moment) -> Result<(), Refused> {
-    if parent.user_id != valid.user.id
+fn current_parent(parent: &Certificate, user: &User, now: Moment) -> Result<(), Refused> {
+    if parent.user_id != user.id
         || parent.kind != CERTIFICATE_KIND
         || parent.parent_serial.is_some()
     {
@@ -149,7 +162,26 @@ async fn issue(
             tracing::error!(target: "jaunt::control", "an api token names a missing certificate");
             Refused::Unavailable
         })?;
-    current_parent(&parent, valid, now)?;
+    let issued = issue_for_parent(control, &valid.user, &parent, slot, &key.subject, now).await?;
+    Ok(X509CertificateResponse {
+        certificate_der: STANDARD.encode(&issued.certificate_der),
+        serial: issued.serial,
+        parent_serial: issued.parent_serial,
+        valid_after: issued.valid_after,
+        valid_before: issued.valid_before,
+    })
+}
+
+pub(crate) async fn issue_for_parent(
+    control: &Control,
+    user: &User,
+    parent: &Certificate,
+    slot: &ClientSlot,
+    subject: &SubjectPublicKey,
+    now: Moment,
+) -> Result<IssuedChild, Refused> {
+    let certificates = control.store.certificates();
+    current_parent(parent, user, now)?;
     signs_with_the_active_key(control, slot).await?;
     let Some(root_end) = unix_secs(slot.ca.root_not_after()) else {
         return Err(Refused::Unavailable);
@@ -160,7 +192,7 @@ async fn issue(
     }
     let validity =
         capped_validity(now.secs, parent.valid_before, root_end).ok_or(Refused::ParentNotValid)?;
-    let user_id = Uuid::parse_str(&valid.user.id).map_err(|_| {
+    let user_id = Uuid::parse_str(&user.id).map_err(|_| {
         tracing::error!(target: "jaunt::control", "a stored user id is not a uuid");
         Refused::Unavailable
     })?;
@@ -179,9 +211,9 @@ async fn issue(
         .ca
         .issue_user_certificate(
             UserX509Params {
-                subject_public_key: key.subject.clone(),
+                subject_public_key: subject.clone(),
                 user_id,
-                email: valid.user.email.clone(),
+                email: user.email.clone(),
                 serial: serial_number,
                 valid_before,
             },
@@ -203,7 +235,7 @@ async fn issue(
         .record_child(
             &NewCertificate {
                 serial,
-                user_id: valid.user.id.clone(),
+                user_id: user.id.clone(),
                 kind: X509_KIND.to_owned(),
                 key_id: issued.sha256_hex(),
                 valid_after: not_before,
@@ -211,7 +243,7 @@ async fn issue(
                 issued_at: now.secs,
                 ca_fingerprint: Some(fingerprint_hex(slot.trust.active())),
                 host_trust_id: None,
-                subject_fingerprint: Some(fingerprint_hex(&key.subject.to_ssh_key())),
+                subject_fingerprint: Some(fingerprint_hex(&subject.to_ssh_key())),
             },
             Parent {
                 serial: parent.serial,
@@ -226,8 +258,8 @@ async fn issue(
     if !recorded {
         return Err(Refused::ParentNotValid);
     }
-    Ok(X509CertificateResponse {
-        certificate_der: STANDARD.encode(&issued.certificate_der),
+    Ok(IssuedChild {
+        certificate_der: issued.certificate_der,
         serial,
         parent_serial: parent.serial,
         valid_after: not_before,

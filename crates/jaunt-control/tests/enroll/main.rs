@@ -37,6 +37,7 @@ mod web_admin_resources;
 mod web_enrolments;
 mod web_guard;
 mod web_join_tokens;
+mod web_kube_dial;
 mod web_nodes;
 mod web_recordings;
 mod web_resource_guard;

@@ -1,4 +1,5 @@
 mod audit;
+pub(crate) mod kube;
 mod live;
 mod open;
 mod pins;
@@ -15,6 +16,9 @@ use jaunt_proto::BoxFuture;
 use jaunt_ssh::{EphemeralKey, ForwardRefusal, JumpError, TunnelStream};
 use tokio_util::sync::CancellationToken;
 
+#[cfg(feature = "test-support")]
+pub use self::kube::{KUBE_ALPN, KUBE_DIAL_TIMEOUT, KubeDial, KubeDialRefusal, SEED_LEN};
+pub use self::kube::{KubeGateLink, KubeGateRefusal, KubeGateRequest, KubeTerminalGate};
 pub(crate) use self::live::{End, LiveTerminals};
 pub(crate) use self::open::{limits, node_logins, open, recent, targets, ticket};
 pub(crate) use self::pins::{pin, unpin};
@@ -161,6 +165,7 @@ impl Counters {
 pub(crate) struct TerminalState {
     installed: Mutex<Option<Arc<Installed>>>,
     keys: Mutex<KeySource>,
+    pub(crate) kube: kube::KubeTerminals,
     pub(crate) live: Arc<LiveTerminals>,
     pub(crate) denials: audit::DenialLog,
     pub(crate) counters: Counters,
@@ -173,6 +178,7 @@ impl Default for TerminalState {
         Self {
             installed: Mutex::new(None),
             keys: Mutex::new(Arc::new(EphemeralKey::generate)),
+            kube: kube::KubeTerminals::default(),
             live: Arc::default(),
             denials: audit::DenialLog::default(),
             counters: Counters::default(),

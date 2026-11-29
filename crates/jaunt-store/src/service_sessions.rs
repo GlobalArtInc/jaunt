@@ -6,7 +6,7 @@ use uuid::Uuid;
 use crate::nodes::Labels;
 use crate::services::ServiceKind;
 use crate::sessions::{
-    EndOutcome, EndRejection, Session, SessionEndReason, SessionKind, SessionState,
+    EndOutcome, EndRejection, Session, SessionEndReason, SessionKind, SessionOrigin, SessionState,
     session_columns, session_from_row,
 };
 use crate::{BEGIN_WRITE, StoreError};
@@ -67,6 +67,7 @@ pub struct OpenKubeSession<'a> {
     pub decision_hash: &'a str,
     pub record_exec: bool,
     pub record_input: bool,
+    pub origin: SessionOrigin,
     pub max_per_user: i64,
     pub max_per_service: i64,
     pub now: i64,
@@ -186,8 +187,8 @@ const ACTIVATE: &str = concat!(
 const OPEN_KUBE: &str = concat!(
     "INSERT INTO sessions (id, user_id, serial, node_id, state, created_at, expires_at, \
      authorized_at, kind, service_id, service_name, roles, max_duration_secs, decision_hash, \
-     record, record_input) \
-     SELECT ?, ?, ?, ?, 'active', ?, ?, ?, 'kube', ?, ?, ?, ?, ?, ?, ? \
+     record, record_input, origin) \
+     SELECT ?, ?, ?, ?, 'active', ?, ?, ?, 'kube', ?, ?, ?, ?, ?, ?, ?, ? \
      WHERE EXISTS (SELECT 1 FROM nodes WHERE id = ? AND state = 'active') \
      AND EXISTS (SELECT 1 FROM services WHERE id = ? AND state = 'approved') \
      AND (SELECT COUNT(*) FROM sessions o WHERE o.kind = 'kube' AND o.state = 'active' \
@@ -429,6 +430,7 @@ impl ServiceSessions {
             .bind(open.decision_hash)
             .bind(open.record_exec)
             .bind(open.record_input)
+            .bind(open.origin.as_str())
             .bind(open.node_id)
             .bind(open.service_id)
             .bind(open.service_name)

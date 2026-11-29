@@ -23,11 +23,12 @@ pub use certificate::GateCertificateError;
 pub use identity::{
     ClientIdentityError, MAX_USER_X509_ROOTS, UserX509Roots, UserX509RootsError, UserX509Source,
 };
+pub use kube::{InProcessKube, InProcessKubeConnection, InProcessKubeServe};
 pub use locate::{KUBE_LOCATION_CACHE, KUBE_MISS_CACHE};
 pub use refusals::StreamRefusal;
 pub use splice::HALF_CLOSE_GRACE;
 
-use crate::entry::{ClassHandlers, EntryNames, EntryNamesError};
+use crate::entry::{ClassHandlers, EntryNames, EntryNamesError, SniClass};
 use crate::host_cert::Clock;
 use crate::ssh::{DEFAULT_RENEWAL_CHECK, DEFAULT_RENEWAL_RETRY, SshGate};
 use certificate::GateCertificate;
@@ -119,6 +120,8 @@ pub struct ServiceGate {
     certificate: Arc<GateCertificate>,
     gate: Arc<GateClass>,
     kube: Arc<KubeGate>,
+    names: EntryNames,
+    domain: String,
     renewal_check: Duration,
     renewal_retry: Duration,
 }
@@ -167,7 +170,7 @@ impl ServiceGate {
         let certificate =
             Arc::new(GateCertificate::obtain(issuer, domain.clone(), Arc::clone(&clock)).await?);
         let svc = SvcGate::new(svc::SvcParts {
-            domain,
+            domain: domain.clone(),
             resolver: certificate.resolver(),
             user_x509,
             control: Arc::clone(&control),
@@ -195,9 +198,28 @@ impl ServiceGate {
             certificate,
             gate,
             kube,
+            names,
+            domain,
             renewal_check: config.renewal_check,
             renewal_retry: config.renewal_retry,
         })
+    }
+
+    pub fn domain(&self) -> &str {
+        &self.domain
+    }
+
+    pub async fn connect_kube_in_process(
+        &self,
+        request: InProcessKube,
+    ) -> Result<InProcessKubeConnection, StreamRefusal> {
+        let name = format!("{}.kube.{}", request.cluster, self.domain);
+        match self.names.classify(Some(&name)) {
+            SniClass::Kube(cluster) if cluster == request.cluster => {
+                self.kube.connect_in_process(request).await
+            }
+            _ => Err(self.kube.refuse_unnamed()),
+        }
     }
 
     pub fn handlers(&self) -> ClassHandlers {

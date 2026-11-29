@@ -27,9 +27,10 @@ pub use route::DEFAULT_MAX_STREAMS_PER_USER_NODE;
 pub use services::{
     ClientIdentityError, DEFAULT_KUBE_STREAMS_PER_ADDRESS, DEFAULT_KUBE_STREAMS_PER_CLUSTER,
     DEFAULT_SVC_STREAMS_PER_ADDRESS, DEFAULT_SVC_STREAMS_PER_USER, GateCertificateError,
-    HALF_CLOSE_GRACE, INNER_HELLO_TIMEOUT, KUBE_LOCATION_CACHE, KUBE_MISS_CACHE,
-    MAX_USER_X509_ROOTS, ServiceGate, ServiceGateConfig, ServiceGateError, ServiceGateParts,
-    ServiceGateStats, StreamRefusal, UserX509Roots, UserX509RootsError, UserX509Source,
+    HALF_CLOSE_GRACE, INNER_HELLO_TIMEOUT, InProcessKube, InProcessKubeConnection,
+    InProcessKubeServe, KUBE_LOCATION_CACHE, KUBE_MISS_CACHE, MAX_USER_X509_ROOTS, ServiceGate,
+    ServiceGateConfig, ServiceGateError, ServiceGateParts, ServiceGateStats, StreamRefusal,
+    UserX509Roots, UserX509RootsError, UserX509Source,
 };
 pub use ssh::{
     DEFAULT_MAX_UNAUTHENTICATED, DEFAULT_PROXY_HEADER_TIMEOUT, DEFAULT_RENEWAL_CHECK,

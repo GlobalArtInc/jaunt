@@ -42,7 +42,7 @@ use crate::serve;
 use crate::services;
 use crate::session_sweep::RevocationWatch;
 use crate::web::WebState;
-use crate::web::terminal::{End, TerminalGate, WebTerminalSettings};
+use crate::web::terminal::{End, KubeTerminalGate, TerminalGate, WebTerminalSettings};
 use crate::{db_client, service_authorize, service_cert, x509_cert};
 
 pub const PENDING_CAPACITY: usize = 10_000;
@@ -340,6 +340,62 @@ impl Control {
 
     pub fn install_web_terminal(&self, gate: Arc<dyn TerminalGate>, settings: WebTerminalSettings) {
         self.web.terminals.install(gate, settings);
+    }
+
+    pub fn install_kube_terminal_gate(&self, gate: Arc<dyn KubeTerminalGate>) {
+        self.web.terminals.kube.install(gate);
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn use_web_kube_seeds(
+        &self,
+        source: impl Fn() -> [u8; crate::web::terminal::SEED_LEN] + Send + Sync + 'static,
+    ) {
+        self.web
+            .terminals
+            .kube
+            .use_seeds(Arc::new(move || Some(zeroize::Zeroizing::new(source()))));
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn set_web_kube_dial_timeout(&self, bound: Duration) {
+        self.web.terminals.kube.set_dial_timeout(bound);
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn hold_web_kube_serial(&self, user_id: &str, serial: i64) {
+        self.web.kube_serials.register(user_id, serial, self.tick());
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub async fn dial_web_kube(
+        &self,
+        user_id: &str,
+        cluster: &str,
+        client_addr: std::net::SocketAddr,
+    ) -> Result<crate::web::terminal::KubeDial, crate::web::terminal::KubeDialRefusal> {
+        let user = self
+            .store
+            .users()
+            .get(user_id)
+            .await
+            .ok()
+            .flatten()
+            .ok_or(crate::web::terminal::KubeDialRefusal::Unavailable)?;
+        crate::web::terminal::kube::dial::dial(
+            self,
+            crate::web::terminal::kube::dial::DialRequest {
+                user: &user,
+                cluster,
+                client_addr,
+                shutdown: tokio_util::sync::CancellationToken::new(),
+            },
+        )
+        .await
     }
 
     pub async fn close_web_terminals(&self, grace: Duration) -> usize {

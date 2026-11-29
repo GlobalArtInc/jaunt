@@ -28,7 +28,7 @@ use jauntd::gate_ssh::{
 };
 use jauntd::killer::InProcessKiller;
 use jauntd::presence::RegistryPresence;
-use jauntd::web_terminal::GateTerminals;
+use jauntd::web_terminal::{GateKubeTerminals, GateTerminals};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
@@ -217,6 +217,7 @@ async fn serve(
         recordings::SCAN_INTERVAL,
     );
     install_web_terminal(&control, gate.as_ref(), web_terminal);
+    install_kube_terminal(&control, services.as_ref());
     let terminals = control.clone();
     let ca_watcher = start_ca_watcher(&control, ca_dir, reload_env, agents.as_ref(), gate.as_ref());
 
@@ -403,6 +404,19 @@ fn install_web_terminal(
         max_total = settings.max_total,
         idle_timeout_secs = settings.idle_timeout.as_secs(),
         "the web terminal reaches nodes through the gate in this process"
+    );
+}
+
+fn install_kube_terminal(control: &Control, services: Option<&GateServices>) {
+    let Some(services) = services else {
+        return;
+    };
+    control.install_kube_terminal_gate(Arc::new(GateKubeTerminals::new(Arc::clone(
+        services.gate(),
+    ))));
+    tracing::debug!(
+        target: "jaunt::daemon",
+        "the server can reach clusters through the gate in this process"
     );
 }
 

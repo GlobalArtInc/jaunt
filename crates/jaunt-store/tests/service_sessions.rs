@@ -3,8 +3,8 @@ use std::path::Path;
 use jaunt_store::{
     ActivateService, ChildOpened, EndOutcome, EndRejection, EndService, KubeOpened, LiveEntry,
     NewCertificate, NewServiceRoute, NewSession, NewUser, OpenChildSession, OpenKubeSession,
-    OpenSessions, ServiceRouted, Session, SessionEndReason, SessionKind, SessionState, Store,
-    StoreError,
+    OpenSessions, ServiceRouted, Session, SessionEndReason, SessionKind, SessionOrigin,
+    SessionState, Store, StoreError,
 };
 use sqlx::SqlitePool;
 use sqlx::sqlite::SqliteConnectOptions;
@@ -341,6 +341,7 @@ async fn a_kube_session_is_opened_with_the_given_id_once_and_only_on_an_active_n
         decision_hash: &"ab".repeat(32),
         record_exec: true,
         record_input: false,
+        origin: SessionOrigin::Web,
         service_name: "prod",
         max_per_user: 10,
         max_per_service: 10,
@@ -372,6 +373,19 @@ async fn a_kube_session_is_opened_with_the_given_id_once_and_only_on_an_active_n
     );
     assert_eq!(opened.roles, roles);
     assert_eq!(opened.decision_hash, Some("ab".repeat(32)));
+    assert_eq!(opened.origin, SessionOrigin::Web);
+    let KubeOpened::Opened(from_ssh) = sessions
+        .open_kube(&OpenKubeSession {
+            id: "k-11111111111111111111111111111111",
+            origin: SessionOrigin::Ssh,
+            ..open
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("the second session was not opened");
+    };
+    assert_eq!(from_ssh.origin, SessionOrigin::Ssh);
     assert_eq!(
         sessions.open_kube(&open).await.unwrap(),
         KubeOpened::Repeated
@@ -708,6 +722,7 @@ async fn open_kube_as(fixture: &Fixture, index: usize, user_id: &str) -> KubeOpe
             decision_hash: &hash,
             record_exec: true,
             record_input: false,
+            origin: SessionOrigin::Ssh,
             max_per_user: 2,
             max_per_service: 3,
             now: NOW,
@@ -1172,6 +1187,7 @@ async fn parent_on(
             decision_hash: &hash,
             record_exec,
             record_input,
+            origin: SessionOrigin::Web,
             max_per_user: 100,
             max_per_service: 100,
             now: NOW,
@@ -1229,6 +1245,7 @@ async fn a_child_inherits_its_parent_and_lives_only_under_a_live_kube_parent_of_
     let parent = parent_on(&fixture, 1, NODE, true, true).await;
     let first = child_id(1);
     let child = opened_child(&fixture, &child_of(&first, &parent.id, NODE)).await;
+    assert_eq!(parent.origin, SessionOrigin::Web);
     assert_eq!(
         (
             child.kind,

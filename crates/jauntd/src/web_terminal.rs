@@ -3,10 +3,13 @@ use std::time::Duration;
 
 use jaunt_control::{
     DEFAULT_MAX_TERMINAL_TICKETS, DEFAULT_MAX_TERMINALS, DEFAULT_MAX_TERMINALS_PER_USER,
-    DEFAULT_TERMINAL_IDLE_TIMEOUT, GateEvent, GateLink, GateRefusal, GateRequest, TerminalGate,
-    WebTerminalSettings,
+    DEFAULT_TERMINAL_IDLE_TIMEOUT, GateEvent, GateLink, GateRefusal, GateRequest, KubeGateLink,
+    KubeGateRefusal, KubeGateRequest, KubeTerminalGate, TerminalGate, WebTerminalSettings,
 };
-use jaunt_gate::{InProcessClient, InProcessRefusal, SshGate};
+use jaunt_gate::{
+    InProcessClient, InProcessKube, InProcessRefusal, ServiceGate, SshGate, StreamRefusal,
+};
+use jaunt_proto::BoxFuture;
 use jaunt_ssh::OuterEvent;
 use serde::Deserialize;
 
@@ -132,13 +135,98 @@ impl TerminalGate for GateTerminals {
     }
 }
 
+pub struct GateKubeTerminals {
+    gate: Arc<ServiceGate>,
+}
+
+impl GateKubeTerminals {
+    pub fn new(gate: Arc<ServiceGate>) -> Self {
+        Self { gate }
+    }
+}
+
+impl KubeTerminalGate for GateKubeTerminals {
+    fn services_domain(&self) -> String {
+        self.gate.domain().to_owned()
+    }
+
+    fn connect(
+        &self,
+        request: KubeGateRequest,
+    ) -> BoxFuture<'_, Result<KubeGateLink, KubeGateRefusal>> {
+        Box::pin(async move {
+            let connection = self
+                .gate
+                .connect_kube_in_process(InProcessKube {
+                    cluster: request.cluster,
+                    client_addr: request.client_addr,
+                    shutdown: request.shutdown,
+                })
+                .await
+                .map_err(kube_refusal)?;
+            Ok(KubeGateLink {
+                stream: Box::new(connection.stream),
+                session_id: connection.session_id,
+                serve: connection.serve,
+            })
+        })
+    }
+}
+
+fn kube_refusal(refusal: StreamRefusal) -> KubeGateRefusal {
+    match refusal {
+        StreamRefusal::UnknownCluster => KubeGateRefusal::UnknownCluster,
+        StreamRefusal::AddressLimit => KubeGateRefusal::AddressLimit,
+        StreamRefusal::ClusterLimit => KubeGateRefusal::ClusterLimit,
+        StreamRefusal::NodeNotConnected => KubeGateRefusal::NodeNotConnected,
+        StreamRefusal::ControlUnavailable => KubeGateRefusal::ControlUnavailable,
+        StreamRefusal::KindNotServed
+        | StreamRefusal::AgentUnavailable
+        | StreamRefusal::UserLimit
+        | StreamRefusal::InnerHello
+        | StreamRefusal::ServiceName
+        | StreamRefusal::Denied => KubeGateRefusal::AgentUnavailable,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
-    use jaunt_control::WebTerminalSettings;
+    use jaunt_control::{KubeGateRefusal, WebTerminalSettings};
+    use jaunt_gate::StreamRefusal;
 
-    use super::{WebTerminalConfigError, WebTerminalSection};
+    use super::{WebTerminalConfigError, WebTerminalSection, kube_refusal};
+
+    #[test]
+    fn every_gate_refusal_of_a_kube_stream_keeps_its_meaning_for_the_web_client() {
+        for (refusal, expected) in [
+            (
+                StreamRefusal::UnknownCluster,
+                KubeGateRefusal::UnknownCluster,
+            ),
+            (StreamRefusal::AddressLimit, KubeGateRefusal::AddressLimit),
+            (StreamRefusal::ClusterLimit, KubeGateRefusal::ClusterLimit),
+            (
+                StreamRefusal::NodeNotConnected,
+                KubeGateRefusal::NodeNotConnected,
+            ),
+            (
+                StreamRefusal::ControlUnavailable,
+                KubeGateRefusal::ControlUnavailable,
+            ),
+            (
+                StreamRefusal::KindNotServed,
+                KubeGateRefusal::AgentUnavailable,
+            ),
+            (
+                StreamRefusal::AgentUnavailable,
+                KubeGateRefusal::AgentUnavailable,
+            ),
+        ] {
+            assert_eq!(kube_refusal(refusal), expected, "{refusal:?}");
+        }
+    }
 
     fn settings(
         text: &str,

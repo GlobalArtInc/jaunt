@@ -29,7 +29,10 @@ mod signed;
 pub(crate) mod terminal;
 mod tokens;
 #[cfg(feature = "test-support")]
-pub use self::terminal::{HeldTerminal, WebTerminalCounters};
+pub use self::terminal::{
+    HeldTerminal, KUBE_ALPN, KUBE_DIAL_TIMEOUT, KubeDial, KubeDialRefusal, SEED_LEN,
+    WebTerminalCounters,
+};
 
 use axum::Router;
 use axum::middleware;
@@ -44,9 +47,10 @@ pub use self::recording_view::DEFAULT_PLAYBACK_LIMIT_BYTES;
 pub use self::terminal::{
     DEFAULT_MAX_TERMINAL_TICKETS, DEFAULT_MAX_TERMINALS, DEFAULT_MAX_TERMINALS_PER_USER,
     DEFAULT_TERMINAL_IDLE_TIMEOUT, GateEvent, GateEvents, GateLink, GateRefusal, GateRequest,
-    TERMINAL_DEAD_PEER_TIMEOUT, TERMINAL_MAX_FRAME_BYTES, TERMINAL_PING_INTERVAL,
-    TERMINAL_SUBPROTOCOL, TERMINAL_TICKET_PREFIX, TERMINAL_TICKET_TTL_SECS, TERMINAL_WEDGE_TIMEOUT,
-    TerminalGate, WEB_CERTIFICATE_VALIDITY, WebTerminalSettings,
+    KubeGateLink, KubeGateRefusal, KubeGateRequest, KubeTerminalGate, TERMINAL_DEAD_PEER_TIMEOUT,
+    TERMINAL_MAX_FRAME_BYTES, TERMINAL_PING_INTERVAL, TERMINAL_SUBPROTOCOL, TERMINAL_TICKET_PREFIX,
+    TERMINAL_TICKET_TTL_SECS, TERMINAL_WEDGE_TIMEOUT, TerminalGate, WEB_CERTIFICATE_VALIDITY,
+    WebTerminalSettings,
 };
 
 pub(crate) const SESSION_TTL_SECS: i64 = 28_800;
@@ -65,6 +69,7 @@ pub(crate) struct WebState {
     pub(crate) tokens: tokens::TokenState,
     pub(crate) route_limits: route_limits::RouteLimits,
     pub(crate) resource_scan: resources::ScanCaps,
+    pub(crate) kube_serials: terminal::kube::WebKubeSerials,
 }
 
 impl WebState {
@@ -82,6 +87,7 @@ impl WebState {
             tokens: tokens::TokenState::default(),
             route_limits: route_limits::RouteLimits::default(),
             resource_scan: resources::ScanCaps::default(),
+            kube_serials: terminal::kube::WebKubeSerials::default(),
         }
     }
 }

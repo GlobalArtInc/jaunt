@@ -9,7 +9,7 @@ use jaunt_proto::{
 };
 use jaunt_store::{
     ActivateService, KubeOpened, MAX_SESSION_LIST_BYTES, MAX_SESSION_ROLES, OpenKubeSession,
-    Service, Session, SessionKind, SessionState, Subjects,
+    Service, Session, SessionKind, SessionOrigin, SessionState, Subjects,
 };
 
 use crate::access_review::kube_decision_hash;
@@ -355,6 +355,15 @@ async fn kube(
     let roles = bounded_roles(&decision.roles);
     let max_duration_secs = DEFAULT_MAX_SESSION_SECS;
     let decision_hash = kube_decision_hash(&decision);
+    let origin = if control
+        .web
+        .kube_serials
+        .holds(owner, holder.serial, control.tick())
+    {
+        SessionOrigin::Web
+    } else {
+        SessionOrigin::Ssh
+    };
     let opening = OpenKubeSession {
         id: &request.session_id,
         user_id: owner,
@@ -367,6 +376,7 @@ async fn kube(
         decision_hash: &decision_hash,
         record_exec: decision.record_exec,
         record_input: decision.record_input,
+        origin,
         max_per_user: MAX_KUBE_SESSIONS_PER_USER_AND_CLUSTER,
         max_per_service: MAX_KUBE_SESSIONS_PER_CLUSTER,
         now: now.secs,

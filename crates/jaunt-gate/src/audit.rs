@@ -98,6 +98,18 @@ pub(crate) fn kube_stream_closed(stream: &KubeStream<'_>, carried: Carried) {
     );
 }
 
+pub(crate) fn kube_connected_in_process(stream: &KubeStream<'_>) {
+    tracing::info!(
+        target: "jaunt::audit",
+        event = "gate.kube.connect",
+        client_addr = %stream.client_addr,
+        peer_addr = "in-process",
+        service = stream.cluster,
+        node_id = stream.node_id,
+        session_id = stream.session_id
+    );
+}
+
 pub(crate) fn svc_stream_refused(stream: &SvcStream<'_>, reason: &'static str, suppressed: u64) {
     tracing::info!(
         target: "jaunt::audit",

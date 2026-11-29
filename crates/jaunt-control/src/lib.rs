@@ -121,9 +121,13 @@ pub use web::TestWebSession;
 pub use web::{
     DEFAULT_MAX_TERMINAL_TICKETS, DEFAULT_MAX_TERMINALS, DEFAULT_MAX_TERMINALS_PER_USER,
     DEFAULT_PLAYBACK_LIMIT_BYTES, DEFAULT_TERMINAL_IDLE_TIMEOUT, GateEvent, GateEvents, GateLink,
-    GateRefusal, GateRequest, TERMINAL_DEAD_PEER_TIMEOUT, TERMINAL_MAX_FRAME_BYTES,
-    TERMINAL_PING_INTERVAL, TERMINAL_SUBPROTOCOL, TERMINAL_TICKET_PREFIX, TERMINAL_TICKET_TTL_SECS,
-    TERMINAL_WEDGE_TIMEOUT, TerminalGate, WEB_CERTIFICATE_VALIDITY, WebTerminalSettings,
+    GateRefusal, GateRequest, KubeGateLink, KubeGateRefusal, KubeGateRequest, KubeTerminalGate,
+    TERMINAL_DEAD_PEER_TIMEOUT, TERMINAL_MAX_FRAME_BYTES, TERMINAL_PING_INTERVAL,
+    TERMINAL_SUBPROTOCOL, TERMINAL_TICKET_PREFIX, TERMINAL_TICKET_TTL_SECS, TERMINAL_WEDGE_TIMEOUT,
+    TerminalGate, WEB_CERTIFICATE_VALIDITY, WebTerminalSettings,
 };
 #[cfg(feature = "test-support")]
-pub use web::{HeldTerminal, WebTerminalCounters};
+pub use web::{
+    HeldTerminal, KUBE_ALPN, KUBE_DIAL_TIMEOUT, KubeDial, KubeDialRefusal, SEED_LEN,
+    WebTerminalCounters,
+};
