@@ -134,3 +134,10 @@ path = "fuzz_targets/tls_hello.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "exec_client"
+path = "fuzz_targets/exec_client.rs"
+test = false
+doc = false
+bench = false

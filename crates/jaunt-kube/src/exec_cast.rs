@@ -366,7 +366,7 @@ struct WireCause {
     message: Option<String>,
 }
 
-fn decode_status(bytes: &[u8]) -> ExecStatus {
+pub(crate) fn decode_status(bytes: &[u8]) -> ExecStatus {
     let Ok(status) = serde_json::from_slice::<WireStatus>(bytes) else {
         return ExecStatus::Malformed;
     };
