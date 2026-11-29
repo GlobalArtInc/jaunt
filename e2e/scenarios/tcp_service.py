@@ -107,6 +107,8 @@ def announce_and_approve(stand, report, marker, node_id):
         step.expect(audit.appears_in_order(mine, ["service.requested", "service.approved"]), audit.kinds(mine))
         approved = audit.of_type(mine, "service.approved")
         step.expect(approved and approved[0]["actor"] == "web:" + stand.admin["user_id"], "approved: {}".format(approved))
+        step.expect(approved[0]["fields"].get("address") == TARGET_ADDRESS, "the approved address is not in service.approved: {}".format(approved[0]["fields"]))
+        step.expect(approved[0]["fields"].get("settings"), "no settings in service.approved: {}".format(approved[0]["fields"]))
     return approved_at
 
 
@@ -188,12 +190,16 @@ def carry(stand, report, marker, node_id, token, proxies):
         step.expect(all(event["fields"]["bytes_up"] > 0 and event["fields"]["bytes_down"] > 0 for event in ends), str([event["fields"] for event in ends]))
         step.expect({event["session_id"] for event in starts} >= {event["session_id"] for event in ends}, "ends without starts")
 
-    with report.step("audit: no content of the transfer and no upstream address anywhere in the trail or the logs") as step:
-        trail = json.dumps(audit.after(stand.audit_events(), marker))
+    with report.step("audit: no content of the transfer anywhere, no upstream address in session events or logs") as step:
+        events = audit.after(stand.audit_events(), marker)
+        trail = json.dumps(events)
+        sessions = json.dumps(services.session_class(events))
         logs = stand.tail_of("jauntd", 2000) + stand.tail_of("client", 200)
-        for needle in (token, TARGET_ADDRESS):
-            step.expect(needle not in trail, "{!r} is in the audit trail".format(needle))
-            step.expect(needle not in logs, "{!r} is in the jauntd or client log".format(needle))
+        step.expect(token not in trail, "the transfer content is in the audit trail")
+        step.expect(token not in logs, "the transfer content is in the jauntd or client log")
+        step.expect(services.session_class(events), "no session events to scan")
+        step.expect(TARGET_ADDRESS not in sessions, "the upstream address is in a session event")
+        step.expect(TARGET_ADDRESS not in services.without_approval_lines(logs), "the upstream address is in a log line that is not an approval event")
 
 
 def refuse_bob(stand, report, proxies):
@@ -283,11 +289,11 @@ def upstream_down(stand, report, token, proxies):
         state["session_id"] = ended[0]["session_id"]
         proxy.stop()
 
-    with report.step("audit: tcp.session.end with reason upstream_error, and no upstream address in the trail") as step:
+    with report.step("audit: tcp.session.end with reason upstream_error, and no upstream address in session events") as step:
         ends = services.wait_events(stand, state["before"], "tcp.session.end", 1, service=SERVICE, reason="upstream_error")
         step.expect(ends[0]["session_id"] == state["session_id"] and ends[0]["fields"]["bytes_down"] == 0, str(ends[0]))
-        trail = json.dumps(audit.after(stand.audit_events(), state["before"]))
-        step.expect(TARGET_ADDRESS not in trail, "the upstream address is in the audit trail")
+        trail = json.dumps(services.session_class(audit.after(stand.audit_events(), state["before"])))
+        step.expect(TARGET_ADDRESS not in trail, "the upstream address is in a session event")
 
 
 def cleanup(stand, report, proxies):

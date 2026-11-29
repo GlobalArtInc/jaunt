@@ -126,7 +126,9 @@ file of the running server and wait for the reload. The `ops` role (alice) reach
 known pattern and a marker file), the service announced as pending and approved, `jaunt ls --kind tcp` for alice and
 bob, downloads through `jaunt proxy tcp web` compared byte for byte, parallel connections, the refusal of bob, a held
 session ended by closing the proxy, a policy deny and its removal, and a stopped target (`upstream_error`). It also
-checks that the audit trail and the logs hold neither the marker nor `127.0.0.1:8080`. Run it alone with
+checks that neither the audit trail nor the logs hold the marker, that no session event (`tcp.session.*`,
+`session.service.*`, `gate.svc.stream`, `authz.service.deny`) and no log line other than the service approval events
+holds `127.0.0.1:8080`, and that `service.approved` does carry the approved address. Run it alone with
 `python3 e2e/run.py --skip-build --only tcp_service debian:13`: the `enrol` and `logins` scenarios it needs run first
 (`PREREQUISITES` in `scenarios/__init__.py`).
 

@@ -1,4 +1,5 @@
 import os
+import re
 
 from . import audit, engine
 from .engine import Streaming, exec_argv, exec_detached
@@ -9,6 +10,8 @@ from .stand import write_file
 AGENT_CONFIG = "/etc/jaunt/agent.yaml"
 LISTENING = "Listening on "
 REFUSED_BY_THE_GATE = "the gate refused the connection"
+SESSION_CLASS_PREFIXES = ("tcp.session.", "session.service.", "gate.svc.stream", "authz.service.deny")
+APPROVAL_EVENT_LINE = re.compile(r'"(?:event|type)":"service\.(?:requested|approved|rejected|out_of_sync|in_sync|superseded)"')
 
 
 def label_flow(labels):
@@ -227,3 +230,11 @@ def wait_policy_reload(stand, marker, timeout=30):
 
 def cli(stand, user, argv, timeout=60):
     return stand.on_client(["jaunt", *argv], user=user, timeout=timeout)
+
+
+def session_class(events):
+    return [event for event in events if event["type"].startswith(SESSION_CLASS_PREFIXES)]
+
+
+def without_approval_lines(text):
+    return "\n".join(line for line in text.splitlines() if not APPROVAL_EVENT_LINE.search(line))
