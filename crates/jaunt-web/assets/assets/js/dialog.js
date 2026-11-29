@@ -147,7 +147,32 @@ export function openConfirm({ title, intro, effects, extra, danger, confirmLabel
   if (focusCancel) {
     cancel.setAttribute("data-autofocus", "");
   }
-  const dialog = openDialog({ title, body: children, footer: [cancel, confirm], danger, closeButton });
+  let hold = null;
+
+  function stopHold() {
+    if (hold !== null) {
+      clearInterval(hold);
+      hold = null;
+    }
+  }
+
+  function holdFor(seconds) {
+    let left = seconds;
+    confirm.disabled = true;
+    errorSlot.replaceChildren(errorLine(S.api.busyIn(left)));
+    hold = setInterval(() => {
+      left -= 1;
+      if (left <= 0) {
+        stopHold();
+        errorSlot.replaceChildren();
+        sync();
+      } else {
+        errorSlot.replaceChildren(errorLine(S.api.busyIn(left)));
+      }
+    }, 1000);
+  }
+
+  const dialog = openDialog({ title, body: children, footer: [cancel, confirm], danger, closeButton, onClose: stopHold });
 
   function satisfied() {
     const typedOk = !typedInput || typedInput.value === typed.expected;
@@ -167,7 +192,7 @@ export function openConfirm({ title, intro, effects, extra, danger, confirmLabel
   }
 
   confirm.addEventListener("click", async () => {
-    if (!satisfied()) {
+    if (!satisfied() || hold !== null) {
       return;
     }
     confirm.disabled = true;
@@ -179,6 +204,10 @@ export function openConfirm({ title, intro, effects, extra, danger, confirmLabel
         onDone(result);
       }
     } catch (error) {
+      if (error && error.status === 429 && Number.isInteger(error.retryAfter) && error.retryAfter > 0) {
+        holdFor(error.retryAfter);
+        return;
+      }
       const message = (onError && onError(error)) || genericMessage(error);
       errorSlot.replaceChildren(errorLine(message));
       sync();

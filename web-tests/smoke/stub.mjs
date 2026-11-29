@@ -48,6 +48,47 @@ function seedNodes() {
     make(10, "cache-02", { env: "staging", team: "platform", service: "cache" }),
     make(11, "mail-01", { env: "prod", team: "comms" }, { connected: false, connected_since: null, certificates: { state: "pending" } }),
     make(12, "metrics-01", { env: "prod", team: "sre", service: "metrics", region: "us" }),
+    make(13, "kube-prod-eu", { env: "prod" }, { ssh_enabled: false }),
+  ];
+}
+
+function seedServices() {
+  const t = now();
+  const record = (id, node_id, kind, name, revision, state, labels, extra = {}) => ({
+    id,
+    node_id,
+    kind,
+    name,
+    revision,
+    state,
+    announced: true,
+    labels,
+    announced_labels: labels,
+    settings: kind === "tcp" ? { idle_timeout_secs: 3600 } : kind === "postgres" ? { tls: { ca_file: "/etc/jaunt/pg-ca.pem", server_name: name + "-01" }, audit: { queries: "text", max_query_bytes: 4096 } } : { api: "in-cluster", audit: "mutating" },
+    address_hint: kind === "kubernetes" ? null : "192.0.2." + (10 + revision) + (kind === "postgres" ? ":5432" : ":8080"),
+    approved_by: state === "pending" ? null : "alice@example.com",
+    approved_at: state === "pending" ? null : t - 5 * 86400,
+    created_at: t - 6 * 86400 + revision,
+    last_seen_at: t - 60,
+    ...extra,
+  });
+  return [
+    record("s-wiki", "n-2", "tcp", "internal-wiki", 1, "approved", { team: "docs" }, { address_hint: "192.0.2.41:8080" }),
+    record("s-analytics", "n-3", "postgres", "analytics", 1, "approved", { env: "prod", team: "data" }, { address_hint: "192.0.2.17:5432" }),
+    record("s-lk-1", "n-3", "postgres", "lk-ru-prod", 1, "removed", { env: "prod", team: "lk-dev" }, { approved_by: null, approved_at: null, address_hint: "192.0.2.15:5432", created_at: t - 9 * 86400 }),
+    record("s-lk-2", "n-3", "postgres", "lk-ru-prod", 2, "removed", { env: "prod" }, { address_hint: "192.0.2.15:5432", created_at: t - 8 * 86400 }),
+    record("s-lk-3", "n-3", "postgres", "lk-ru-prod", 3, "approved", { env: "prod", team: "lk" }, { address_hint: "192.0.2.15:5432", created_at: t - 7 * 86400 }),
+    record("s-lk-4", "n-3", "postgres", "lk-ru-prod", 4, "pending", { env: "prod", team: "platform", region: "ru" }, { address_hint: "192.0.2.15:5432", created_at: t - 600, settings: { tls: { ca_file: "/etc/jaunt/pg-ca.pem", server_name: "lk-ru-prod-01" }, audit: { queries: "digest", max_query_bytes: 4096 } } }),
+    record("s-grafana", "n-1", "tcp", "grafana", 1, "pending", { team: "ops" }, { address_hint: "192.0.2.40:3000", created_at: t - 240 }),
+    record("s-metabase-ok", "n-1", "tcp", "metabase", 1, "approved", { team: "data" }, { address_hint: "192.0.2.42:3000" }),
+    record("s-metabase", "n-2", "tcp", "metabase", 1, "pending", { team: "data" }, { address_hint: "192.0.2.43:3000", created_at: t - 3600 }),
+    record("s-prod-eu", "n-13", "kubernetes", "prod-eu", 1, "approved", { env: "prod", region: "eu" }),
+    record("s-staging", "n-4", "kubernetes", "staging", 1, "approved", { env: "staging" }),
+    record("s-reports", "n-3", "postgres", "reports", 1, "approved", { env: "prod", team: "finance" }, { address_hint: "192.0.2.18:5432" }),
+    record("s-flow-approve", "n-1", "tcp", "flow-approve", 1, "pending", { team: "ops" }, { address_hint: "192.0.2.50:3000", created_at: t - 100 }),
+    record("s-flow-reject", "n-1", "tcp", "flow-reject", 1, "pending", { team: "ops" }, { address_hint: "192.0.2.51:3000", created_at: t - 90 }),
+    record("s-flow-remove", "n-1", "tcp", "flow-remove", 1, "approved", { team: "ops" }, { address_hint: "192.0.2.52:3000" }),
+    record("s-hostile", "n-8", "tcp", '<img src=x onerror="window.__pwned=1">', 1, "approved", { '"><script>1</script>': "‮txt.exe" }, { address_hint: "‮evil.example:1" }),
   ];
 }
 
@@ -71,12 +112,14 @@ function seedSessions() {
     bytes_out: 1_500_000 * (index + 1),
     ...extra,
   });
-  return [row(1, "active"), row(2, "active", { user_email: "bob@example.com", user_id: "u-bob", node_id: "n-3", node_name: "db-01" }), row(3, "ended"), row(4, "ended", { end_reason: "revoked", exit_status: null }), row(5, "routed")];
+  const service = (index, state, extra = {}) => row(index, state, { kind: "db", parent_session_id: "5b1c0a41-aaaa-bbbb-cccc-111122223333", node_id: "n-3", node_name: "db-01", login: "readonly", service_id: "s-lk-3", service: "lk-ru-prod", db_user: "readonly", db_name: "lk", user_email: "carol@example.com", user_id: "u-carol", ...extra });
+  return [row(1, "active"), row(2, "active", { user_email: "bob@example.com", user_id: "u-bob", node_id: "n-3", node_name: "db-01" }), row(3, "ended"), row(4, "ended", { end_reason: "revoked", exit_status: null }), row(5, "routed"), service(6, "active"), service(7, "ended", { db_user: "app", login: "app", db_name: "lk_archive" })];
 }
 
 export async function startStub({ permissions }) {
   const state = {
     nodes: seedNodes(),
+    services: seedServices(),
     sessions: seedSessions(),
     revocations: [{ id: "r-1", kind: "user", subject: "u-mallory", reason: "Left the company", created_at: now() - 86400, created_by: "web:u-alice" }],
     enrolments: new Map(),
@@ -87,6 +130,7 @@ export async function startStub({ permissions }) {
     recordings: new Map(),
     recordingRequests: [],
     terminations: [],
+    failResources: false,
     log: [],
   };
   const origin = { value: "" };
@@ -127,6 +171,113 @@ export async function startStub({ permissions }) {
     const slice = items.slice(start, start + limit);
     const next = start + limit < items.length ? String(start + limit) : null;
     return { [key]: slice, next };
+  }
+
+
+  const KINDS = ["server", "kubernetes", "postgres", "tcp"];
+
+  function revisionState(record) {
+    if (record.state === "pending") return "pending";
+    if (record.state === "approved") return "approved";
+    return record.approved_at === null ? "rejected" : "retired";
+  }
+
+  function nodeById(id) {
+    return state.nodes.find((node) => node.id === id) || null;
+  }
+
+  function serviceBody(record) {
+    const node = nodeById(record.node_id);
+    const active = Boolean(node && node.state === "active");
+    let conflict = null;
+    if (record.state === "pending") {
+      const holder = state.services.find((other) => other.state === "approved" && other.kind === record.kind && other.name === record.name && other.node_id !== record.node_id && nodeById(other.node_id) && nodeById(other.node_id).state === "active");
+      if (holder) conflict = { node_id: holder.node_id, node_name: nodeById(holder.node_id).name };
+    }
+    return {
+      id: record.id,
+      node: { id: record.node_id, name: node ? node.name : null, active, connected: Boolean(active && node.connected) },
+      kind: record.kind,
+      name: record.name,
+      state: record.state,
+      revision: record.revision,
+      announced: record.announced,
+      labels: record.labels,
+      announced_labels: record.announced_labels,
+      settings: record.settings,
+      address_hint: record.address_hint,
+      approved_by: record.approved_by,
+      approved_at: record.approved_at,
+      created_at: record.created_at,
+      last_seen_at: record.last_seen_at,
+      replaces: null,
+      conflict,
+    };
+  }
+
+  function sameSlot(record) {
+    return state.services.filter((other) => other.node_id === record.node_id && other.kind === record.kind && other.name === record.name).sort((left, right) => right.revision - left.revision);
+  }
+
+  function resourceRows(admin) {
+    const rows = [];
+    const t = now();
+    for (const node of state.nodes) {
+      const usable = node.state === "active" && !node.revoked && node.ssh_enabled !== false;
+      if (!admin && !usable) continue;
+      rows.push({
+        kind: "server",
+        name: node.name,
+        labels: node.labels,
+        state: node.state === "removed" ? "removed" : node.connected ? "connected" : "offline",
+        connect: usable ? { logins: ((state.targets || []).find((target) => target.node === node.name) || { logins: ["deploy", "ops"] }).logins } : null,
+        ...(admin
+          ? {
+              id: node.id,
+              revoked: node.revoked,
+              host: null,
+              hostname: node.hostname,
+              address_hint: null,
+              last_seen_at: node.connected ? t : t - 3 * 3600,
+              flags: [...(node.ssh_enabled === false ? ["no_ssh"] : []), ...(node.creates_accounts && node.connected ? ["creates_accounts"] : [])],
+            }
+          : {}),
+      });
+    }
+    const slots = new Map();
+    for (const record of state.services) {
+      const key = record.node_id + "|" + record.kind + "|" + record.name;
+      const slot = slots.get(key) || { approved: null, pending: null, removed: null };
+      if (record.state === "approved") slot.approved = record;
+      else if (record.state === "pending") slot.pending = record;
+      else if (!slot.removed || slot.removed.revision < record.revision) slot.removed = record;
+      slots.set(key, slot);
+    }
+    for (const slot of slots.values()) {
+      const primary = slot.approved || (admin ? slot.pending : null) || (admin ? slot.removed : null);
+      if (!primary) continue;
+      const host = nodeById(primary.node_id);
+      if (!host) continue;
+      if (!admin && (host.state !== "active" || host.revoked || primary.state !== "approved" || !primary.announced)) continue;
+      const body = serviceBody(primary);
+      const reached = primary.name !== "reports" || !admin ? true : false;
+      const usable = host.state === "active" && !host.revoked && primary.state === "approved" && reached;
+      const connect = !usable ? null : primary.kind === "postgres" ? { db_users: ["app", "readonly"], db_names: ["lk", "lk_archive"] } : primary.kind === "kubernetes" ? { kube_groups: ["view", "deploy"] } : {};
+      const shown = host.state !== "active" || primary.state === "removed" ? "removed" : primary.state === "pending" ? "pending" : host.connected && primary.announced ? "connected" : "offline";
+      const flags = [];
+      if (primary.state === "approved" && slot.pending) flags.push("change_waiting");
+      if (primary.state === "pending" && body.conflict) flags.push("name_taken");
+      if (primary.state === "approved" && !reached) flags.push("not_reached");
+      rows.push({
+        kind: primary.kind,
+        name: primary.name,
+        labels: primary.labels,
+        state: shown,
+        connect,
+        ...(admin ? { id: primary.id, revoked: Boolean(host.revoked), host: { id: host.id, name: host.name }, hostname: null, address_hint: primary.address_hint, last_seen_at: shown === "connected" ? t : primary.last_seen_at, flags } : {}),
+      });
+    }
+    return rows;
   }
 
   async function api(request, response, url) {
@@ -202,6 +353,86 @@ export async function startStub({ permissions }) {
       }
       return true;
     };
+    if (path === "/v1/web/resources" && method === "GET") {
+      if (state.failResources) return send(response, 500, { error: "internal" });
+      const admin = permissions.includes("nodes.approve");
+      const kind = url.searchParams.get("kind");
+      const shownState = url.searchParams.get("state");
+      const prefix = url.searchParams.get("q") || "";
+      const labels = url.searchParams.getAll("label").map((entry) => entry.split(":"));
+      if (kind !== null && !KINDS.includes(kind)) return send(response, 422, { error: "invalid_kind" });
+      const extreme = (row) => row.name.length > 40 || /[<">]/.test(row.name);
+      const rows = resourceRows(admin).filter((row) => (prefix !== "" || !extreme(row)) && (!shownState || row.state === shownState) && row.name.startsWith(prefix) && labels.every(([key, value]) => row.labels[key] === value) && (admin || (row.state !== "pending" && row.state !== "removed")));
+      rows.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : KINDS.indexOf(left.kind) - KINDS.indexOf(right.kind)));
+      const counts = { all: rows.length, server: 0, kubernetes: 0, postgres: 0, tcp: 0 };
+      for (const row of rows) counts[row.kind] += 1;
+      const chosen = rows.filter((row) => !kind || row.kind === kind);
+      const limit = Math.min(Number(url.searchParams.get("limit") || 100), 500);
+      const start = Number(url.searchParams.get("cursor") || 0);
+      const next = start + limit < chosen.length ? String(start + limit) : null;
+      return send(response, 200, { resources: chosen.slice(start, start + limit), counts, next, truncated: false });
+    }
+    if (path === "/v1/admin/pending" && method === "GET") {
+      if (!need("nodes.approve")) return;
+      return send(response, 200, { enrolments: [...state.enrolments.values()].filter((entry) => entry.state === "pending").length, services: state.services.filter((record) => record.state === "pending").length });
+    }
+    if (path === "/v1/admin/services" && method === "GET") {
+      if (!need("nodes.approve")) return;
+      const wanted = url.searchParams.get("state");
+      const nodeId = url.searchParams.get("node_id");
+      const items = state.services.filter((record) => (!wanted || record.state === wanted) && (!nodeId || record.node_id === nodeId)).map(serviceBody);
+      return send(response, 200, page(items, url, "services"));
+    }
+    if ((match = /^\/v1\/admin\/services\/([^/]+)(\/revisions|\/access|\/approve|\/reject)?$/.exec(path))) {
+      const record = state.services.find((entry) => entry.id === decodeURIComponent(match[1]));
+      const suffix = match[2] || "";
+      if (!need(suffix === "/access" ? "sessions.read" : "nodes.approve")) return;
+      if (!record) return send(response, 404, { error: "not_found" });
+      if (suffix === "" && method === "GET") {
+        const sessions = state.sessions.filter((entry) => entry.service_id === record.id);
+        return send(response, 200, { ...serviceBody(record), sessions: { open: sessions.filter((entry) => entry.state === "active").length, last_24h: sessions.length } });
+      }
+      if (suffix === "" && method === "DELETE") {
+        if (record.state !== "approved") return send(response, 409, { error: record.state === "pending" ? "service_pending" : "service_removed" });
+        record.state = "removed";
+        return send(response, 200, { service: serviceBody(record) });
+      }
+      if (suffix === "/revisions" && method === "GET") {
+        const revisions = sameSlot(record).slice(0, 8).map((entry) => ({ id: entry.id, revision: entry.revision, state: revisionState(entry), labels: entry.labels, announced_labels: entry.announced_labels, settings: entry.settings, address_hint: entry.address_hint, decided_by: entry.approved_by, decided_at: entry.approved_at, created_at: entry.created_at }));
+        return send(response, 200, { service_id: record.id, revisions });
+      }
+      if (suffix === "/access" && method === "GET") {
+        const grant = { tcp: {}, postgres: { db_users: ["app", "readonly"], db_names: ["lk", "lk_archive"] }, kubernetes: { kube_users: ["{username}"], kube_groups: ["view", "deploy"], record_exec: true, record_input: false } }[record.kind];
+        const refuse = { tcp: {}, postgres: { db_users: ["postgres"], db_names: ["*"] }, kubernetes: { kube_users: null, kube_groups: ["*"] } }[record.kind];
+        return send(response, 200, { service_id: record.id, kind: record.kind, name: record.name, labels: record.labels, policy_hash: "3f9c2e1a", policy_loaded_at: now() - 600, allows: [{ role: "ops", users: [], groups: ["ops"], admin: [], ...grant }, { role: "dba", users: ["alice@example.com"], groups: [], admin: [], ...grant }], denies: [{ role: "contractors", users: [], groups: ["contractors"], ...refuse }] });
+      }
+      if (suffix === "/approve" && method === "POST") {
+        const input = (await body(request)) || {};
+        if (record.state !== "pending") return send(response, 409, { error: record.state === "approved" ? "service_approved" : "service_removed" });
+        const view = serviceBody(record);
+        if (!view.node.active) return send(response, 409, { error: "node_not_active" });
+        if (view.conflict) return send(response, 409, { error: "service_name_taken" });
+        if (input.labels) record.labels = input.labels;
+        for (const other of sameSlot(record)) if (other.state === "approved") other.state = "removed";
+        record.state = "approved";
+        record.approved_by = "web:u-alice";
+        record.approved_at = now();
+        return send(response, 200, { service: serviceBody(record), replaced: null });
+      }
+      if (suffix === "/reject" && method === "POST") {
+        if (record.state !== "pending") return send(response, 409, { error: record.state === "approved" ? "service_approved" : "service_removed" });
+        record.state = "removed";
+        return send(response, 200, { service: serviceBody(record) });
+      }
+    }
+    if (path === "/v1/admin/access/preview" && method === "POST") {
+      if (!need("policy.read")) return;
+      const input = await body(request);
+      const grant = { tcp: {}, postgres: { db_users: ["app"], db_names: ["lk"] }, kubernetes: { kube_users: ["{username}"], kube_groups: ["view"], record_exec: true, record_input: false } }[input.kind] || {};
+      const team = input.labels && input.labels.team;
+      const allows = [{ role: team ? "team-" + team : "ops-oncall", users: [], groups: [team || "ops"], admin: [], ...grant }];
+      return send(response, 200, { kind: input.kind, name: input.name, labels: input.labels, policy_hash: "3f9c2e1a", policy_loaded_at: now() - 600, allows, denies: [] });
+    }
     if (path === "/v1/admin/nodes" && method === "GET") {
       if (!need("nodes.approve")) return;
       const wanted = url.searchParams.get("state") || "active";
@@ -217,7 +448,7 @@ export async function startStub({ permissions }) {
       const node = state.nodes.find((entry) => entry.id === decodeURIComponent(match[1]));
       if (!node) return send(response, 404, { error: "not_found" });
       if (match[2]) {
-        return send(response, 200, { node_id: node.id, node_name: node.name, labels: node.labels, policy_hash: "3f9c2e1a", policy_loaded_at: now() - 600, roles: [{ role: "prod-ops", users: ["alice@example.com"], groups: ["infra-admins"], logins: ["deploy"], port_forwarding: false, record_input: false, admin: ["sessions.read"] }] });
+        return send(response, 200, { node_id: node.id, node_name: node.name, labels: node.labels, policy_hash: "3f9c2e1a", policy_loaded_at: now() - 600, roles: [{ role: "prod-ops", users: ["alice@example.com"], groups: ["infra-admins"], logins: ["deploy"], port_forwarding: false, record_input: false, admin: ["sessions.read"] }], denies: [{ role: "contractors", users: [], groups: ["contractors"], logins: ["root"] }] });
       }
       if (method === "GET") {
         return send(response, 200, { ...node, sessions: { open: 2, last_24h: 7 } });
@@ -283,7 +514,8 @@ export async function startStub({ permissions }) {
       const wanted = url.searchParams.get("state");
       const origin = url.searchParams.get("origin");
       if (origin !== null && origin !== "web" && origin !== "ssh") return send(response, 400, { error: "invalid_origin" });
-      const items = state.sessions.filter((entry) => (!wanted || entry.state === wanted) && (!origin || entry.origin === origin));
+      const serviceId = url.searchParams.get("service_id");
+      const items = state.sessions.filter((entry) => (!wanted || entry.state === wanted) && (!origin || entry.origin === origin) && (!serviceId || entry.service_id === serviceId));
       return send(response, 200, page(items, url, "sessions"));
     }
     if ((match = /^\/v1\/admin\/sessions\/([^/]+)\/terminate$/.exec(path)) && method === "POST") {
@@ -389,6 +621,15 @@ export async function startStub({ permissions }) {
     },
     setNodes(nodes) {
       state.nodes = nodes;
+    },
+    setServices(services) {
+      state.services = services;
+    },
+    failResources(value) {
+      state.failResources = value;
+    },
+    resetServices() {
+      state.services = seedServices();
     },
     limitLookups(limited) {
       state.lookupLimited = limited;

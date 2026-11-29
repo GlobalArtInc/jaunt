@@ -3,7 +3,7 @@ import { clean, recentAgo } from "../format.js";
 import { icon } from "../icons.js";
 import { S } from "../strings.js";
 import { badge, button } from "../ui.js";
-import { createsAccountsBadge } from "../views/node-parts.js";
+import { createsAccountsBadge } from "../views/resource-parts.js";
 
 const MAX_QUERY = 128;
 const MAX_SHOWN = 200;

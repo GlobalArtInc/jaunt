@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, test } from "node:test";
 
-import { HOSTILE, NOW, node } from "../fixtures.mjs";
+import { HOSTILE, resourceRow, resourcesAnswer } from "../fixtures.mjs";
 import { byText, click, json, mount, settle, signedIn } from "./support.mjs";
 import { TICKET, installTerminalHooks } from "./terminal-support.mjs";
 
 const HOOKS = "../../crates/jaunt-web/assets/assets/js/terminal/hooks.js";
 const TICKET_ROUTE = "POST /v1/web/terminal/ticket";
 const TARGETS_ROUTE = "GET /v1/web/terminal/targets";
-const NODES_ROUTE = "GET /v1/admin/nodes";
+const LIST_ROUTE = "GET /v1/web/resources";
+const PENDING_ROUTE = { "GET /v1/admin/pending": json(200, { enrolments: 0, services: 0 }) };
+const resources = (rows) => json(200, resourcesAnswer(rows));
 const BASE = { "GET /v1/web/terminal/recent": json(200, []), "GET /v1/client-config": json(200, { ssh_suffix: "jaunt.example.com" }), "GET /v1/web/terminal/limits": json(200, { max_per_user: 4, idle_timeout_secs: 1800 }) };
 const FLEET = [
   { node: "db-02", labels: {}, connected: true, creates_accounts: true, logins: ["alice"] },
@@ -48,24 +50,24 @@ async function begin(nodeName = "db-02", fleet = FLEET) {
 const bannerText = () => ui.root.querySelector(".term-banner").textContent;
 const states = () => ui.root.querySelector(".statusbar [role=status]").textContent;
 
-test("the Creates accounts marker shows for true and not for false or a missing field, in quick open and on the node cards", async () => {
+test("the Creates accounts marker shows for true and not for false or a missing field, in quick open and on the resource rows", async () => {
   ui = await mount({ ...signedIn([]), ...BASE, [TARGETS_ROUTE]: json(200, FLEET) }, "#/terminal");
   const marked = Array.from(ui.main().querySelectorAll(".quick-row")).filter((row) => row.textContent.includes("Creates accounts"));
   assert.deepEqual(marked.map((row) => row.querySelector(".name").textContent), ["db-02"]);
   ui.stop();
 
-  const nodes = [node({ id: "n-1", name: "db-02", creates_accounts: true }), node({ id: "n-2", name: "web-01", creates_accounts: false }), node({ id: "n-3", name: "web-02", connected_since: NOW - 5 })];
-  ui = await mount({ ...signedIn(), [NODES_ROUTE]: json(200, { nodes, next: null, pending_enrolments: 0 }) }, "#/nodes");
-  const cards = Array.from(ui.root.querySelectorAll(".node-card"));
-  assert.deepEqual(cards.map((card) => card.textContent.includes("Creates accounts")), [true, false, false]);
+  const rows = [resourceRow({ id: "n-1", name: "db-02", flags: ["creates_accounts"] }), resourceRow({ id: "n-2", name: "web-01" }), resourceRow({ id: "n-3", name: "web-02" })];
+  ui = await mount({ ...signedIn(), ...PENDING_ROUTE, [LIST_ROUTE]: resources(rows) }, "#/resources");
+  const lines = Array.from(ui.root.querySelectorAll("table.data tbody tr"));
+  assert.deepEqual(lines.map((line) => line.textContent.includes("Creates accounts")), [true, false, false]);
   const mark = ui.root.querySelector(".badge.b-acct");
   assert.equal(mark.textContent, "Creates accounts");
   assert.match(mark.getAttribute("title"), /first login with a new name creates the account/);
 });
 
-test("the Connect menu explains account creation only for a node that creates accounts", async () => {
-  const nodes = [node({ id: "n-1", name: "db-02", creates_accounts: true }), node({ id: "n-2", name: "web-01" })];
-  ui = await mount({ ...signedIn(), ...BASE, [TARGETS_ROUTE]: json(200, FLEET), [NODES_ROUTE]: json(200, { nodes, next: null, pending_enrolments: 0 }) }, "#/nodes");
+test("the Connect menu explains account creation only for a server that creates accounts", async () => {
+  const rows = [resourceRow({ id: "n-1", name: "db-02", flags: ["creates_accounts"], connect: { logins: ["alice"] } }), resourceRow({ id: "n-2", name: "web-01", connect: { logins: ["alice"] } })];
+  ui = await mount({ ...signedIn(), ...BASE, ...PENDING_ROUTE, [TARGETS_ROUTE]: json(200, FLEET), [LIST_ROUTE]: resources(rows) }, "#/resources");
   await settle();
   const trigger = (label) => Array.from(ui.root.querySelectorAll("button")).find((button) => button.getAttribute("aria-label") === label);
   click(trigger("Connect to db-02"));
@@ -254,10 +256,10 @@ test("the three account causes are in the strings module with a title, a text an
   }
 });
 
-test("the Connect menu has no account explanation for a node without the field or with false", async () => {
+test("the Connect menu has no account explanation for a server without the field or with false", async () => {
   const targets = [{ node: "web-02", labels: {}, connected: true, logins: ["alice"] }, { node: "web-01", labels: {}, connected: true, creates_accounts: false, logins: ["alice"] }];
-  const nodes = [node({ id: "n-1", name: "web-01" }), node({ id: "n-2", name: "web-02" })];
-  ui = await mount({ ...signedIn(), ...BASE, [TARGETS_ROUTE]: json(200, targets), [NODES_ROUTE]: json(200, { nodes, next: null, pending_enrolments: 0 }) }, "#/nodes");
+  const rows = [resourceRow({ id: "n-1", name: "web-01", connect: { logins: ["alice"] } }), resourceRow({ id: "n-2", name: "web-02", connect: { logins: ["alice"] } })];
+  ui = await mount({ ...signedIn(), ...BASE, ...PENDING_ROUTE, [TARGETS_ROUTE]: json(200, targets), [LIST_ROUTE]: resources(rows) }, "#/resources");
   await settle();
   const trigger = (label) => Array.from(ui.root.querySelectorAll("button")).find((button) => button.getAttribute("aria-label") === label);
   for (const name of ["web-02", "web-01"]) {
@@ -296,15 +298,15 @@ test("control characters in the home path are replaced one by one and nothing el
   assert.ok(bannerText().includes("with the home directory /home/a\uFFFDb\uFFFDc\uFFFDd."), bannerText());
 });
 
-test("a node that is not active or not connected shows no creates accounts marker even when the field is true", async () => {
-  const nodes = [
-    node({ id: "n-1", name: "gone", state: "removed", creates_accounts: true }),
-    node({ id: "n-2", name: "waiting", state: "pending", creates_accounts: true }),
-    node({ id: "n-3", name: "live", creates_accounts: true }),
+test("a server that is not active or not connected shows no creates accounts marker even when the field is true", async () => {
+  const listed = [
+    resourceRow({ id: "n-1", name: "gone", state: "removed", flags: ["creates_accounts"], connect: null }),
+    resourceRow({ id: "n-2", name: "waiting", state: "offline", flags: ["creates_accounts"] }),
+    resourceRow({ id: "n-3", name: "live", flags: ["creates_accounts"] }),
   ];
-  ui = await mount({ ...signedIn(), ...BASE, [NODES_ROUTE]: json(200, { nodes, next: null, pending_enrolments: 0 }) }, "#/nodes?state=");
-  const marked = Array.from(ui.root.querySelectorAll(".node-card")).filter((card) => card.querySelector(".badge.b-acct")).map((card) => card.querySelector(".node-name").textContent);
-  const shown = Array.from(ui.root.querySelectorAll(".node-card .node-name")).map((link) => link.textContent);
+  ui = await mount({ ...signedIn(), ...BASE, ...PENDING_ROUTE, [LIST_ROUTE]: resources(listed) }, "#/resources");
+  const marked = Array.from(ui.root.querySelectorAll("table.data tbody tr")).filter((line) => line.querySelector(".badge.b-acct")).map((line) => line.querySelector("a.name").textContent);
+  const shown = Array.from(ui.root.querySelectorAll("table.data tbody a.name")).map((link) => link.textContent);
   assert.deepEqual(shown.sort(), ["gone", "live", "waiting"]);
   assert.deepEqual(marked, ["live"]);
   ui.stop();

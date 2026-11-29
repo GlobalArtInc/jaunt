@@ -49,20 +49,20 @@ async function signIn(page, context) {
   await shot(page, context, "signin");
   await page.click("a.btn-primary");
   await page.waitForSelector(".rail a", { state: "attached" });
-  if (!page.url().endsWith("#/nodes")) {
-    fail(context, `sign-in did not land on the nodes screen: ${page.url()}`);
+  if (!page.url().endsWith("#/resources")) {
+    fail(context, `sign-in did not land on the resources screen: ${page.url()}`);
   }
 }
 
 async function listNodes(page, context) {
-  await page.waitForSelector(".node-card");
-  const text = await page.innerText(".node-grid");
+  await page.waitForSelector("table.data tbody tr");
+  const text = await page.innerText("table.data");
   for (const name of ["node-a", "node-b"]) {
     if (!text.includes(name)) {
-      fail(context, `the node list does not show ${name}: ${text.slice(0, 200)}`);
+      fail(context, `the resource list does not show ${name}: ${text.slice(0, 200)}`);
     }
   }
-  await shot(page, context, "nodes");
+  await shot(page, context, "resources");
 }
 
 async function approvePending(page, context, code, name) {

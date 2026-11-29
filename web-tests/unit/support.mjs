@@ -1,6 +1,16 @@
+import { afterEach } from "node:test";
+
 import { JSDOM } from "jsdom";
 
 import { ALL, NOW, session } from "../fixtures.mjs";
+
+const started = [];
+
+afterEach(() => {
+  for (const app of started.splice(0)) {
+    app.stop();
+  }
+});
 
 export function installDom(url = "https://jaunt.test/") {
   const dom = new JSDOM('<!doctype html><html><body><div id="app"></div></body></html>', { url, pretendToBeVisual: true });
@@ -94,6 +104,7 @@ export async function mount(routes, hash = "", options = {}) {
   }
   const { start } = await import("../../crates/jaunt-web/assets/assets/js/app.js");
   const app = start(document.getElementById("app"));
+  started.push(app);
   await app.ready;
   await settle();
   return {

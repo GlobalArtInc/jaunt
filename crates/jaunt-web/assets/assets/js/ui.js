@@ -106,7 +106,7 @@ export function errorLine(text) {
   return el("p", { class: "inline-error", role: "alert", text });
 }
 
-export function dataTable({ caption, columns, rows }) {
+export function dataTable({ caption, columns, rows, className }) {
   const head = el("tr", {}, columns.map((column) => el("th", { scope: "col", class: column.className, text: column.label })));
   const body = rows.map((cells) =>
     el(
@@ -124,7 +124,7 @@ export function dataTable({ caption, columns, rows }) {
   return el(
     "div",
     { class: "table-wrap" },
-    el("table", { class: "data" }, el("caption", { class: "visually-hidden", text: caption }), el("thead", {}, head), el("tbody", {}, body)),
+    el("table", { class: className ? "data " + className : "data" }, el("caption", { class: "visually-hidden", text: caption }), el("thead", {}, head), el("tbody", {}, body)),
   );
 }
 

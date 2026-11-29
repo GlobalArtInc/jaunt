@@ -116,8 +116,8 @@ async function endViaExit(page, context, name) {
 
 async function navigationChecks(page, stub, context, width) {
   const narrow = width <= 520;
-  await page.goto(stub.origin + "/#/nodes");
-  await page.waitForSelector(".node-card");
+  await page.goto(stub.origin + "/#/resources");
+  await page.waitForSelector("table.data tbody tr");
   await page.goto(stub.origin + "/#/terminal");
   const exits = [
     ["Close terminal in the banner", async () => page.click(`${PANE} .term-banner button:has-text('Close terminal')`)],
@@ -140,7 +140,7 @@ async function navigationChecks(page, stub, context, width) {
     const back = await page.waitForSelector(".panel.quick", { timeout: 4000 }).catch(() => null);
     if (!back) {
       fail(context, `${name}: quick open did not come back`);
-      await page.goto(stub.origin + "/#/nodes");
+      await page.goto(stub.origin + "/#/resources");
       await page.goto(stub.origin + "/#/terminal");
       continue;
     }
@@ -450,10 +450,10 @@ async function runContext(browser, stub, width, theme) {
   await until(() => stub.terminal.sessions.length === sessionsBefore + 2, "the third session", context);
   await waitConnected(page);
   const third = stub.terminal.sessions.at(-1);
-  await page.goto(stub.origin + "/#/nodes");
-  await page.waitForSelector(".node-card");
+  await page.goto(stub.origin + "/#/resources");
+  await page.waitForSelector("table.data tbody tr");
   await page.waitForTimeout(400);
-  if (third.closed !== null) fail(context, "moving to the nodes page closed the session with " + third.closed);
+  if (third.closed !== null) fail(context, "moving to the resources page closed the session with " + third.closed);
   const railCount = await page.locator(".rail-count").textContent().catch(() => null);
   if (railCount !== "1") fail(context, "the rail count is " + JSON.stringify(railCount));
   await page.goto(stub.origin + "/#/terminal");
@@ -492,8 +492,8 @@ const REFUSALS = [
 
 async function openWeb02(page, stub, context, narrow) {
   const before = stub.terminal.sessions.length;
-  await page.goto(stub.origin + "/#/nodes");
-  await page.waitForSelector(".node-card");
+  await page.goto(stub.origin + "/#/resources");
+  await page.waitForSelector("table.data tbody tr");
   await page.goto(stub.origin + "/#/terminal");
   await page.waitForSelector(".panel.quick, .ws:not([hidden])");
   await closeAllTabs(page, narrow);
@@ -524,10 +524,10 @@ async function runAccount(browser, stub, width, theme) {
   await shot(page, "account-picker-chosen", context);
   await layout(page, context, "account-picker-chosen", narrow);
 
-  await page.goto(stub.origin + "/#/nodes");
-  await page.waitForSelector(".node-card");
-  const cardMarks = await page.locator(".node-card:has(.badge.b-acct) .node-name").allTextContents();
-  if (cardMarks.join(",") !== "web-02") fail(context, "the node cards with the marker are " + JSON.stringify(cardMarks));
+  await page.goto(stub.origin + "/#/resources");
+  await page.waitForSelector("table.data tbody tr");
+  const cardMarks = await page.locator("table.data tbody tr:has(.badge.b-acct) a.name").allTextContents();
+  if (cardMarks.join(",") !== "web-02") fail(context, "the resource rows with the marker are " + JSON.stringify(cardMarks));
   await page.click('button[aria-label="Connect to web-02"]');
   await page.waitForSelector(".menu .menu-info");
   await shot(page, "account-menu", context);

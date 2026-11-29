@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 
-import { HOSTILE, access, auditEvent, lookup, node, nodeDetail, revocation, sessionDetail, sessionRow } from "../fixtures.mjs";
+import { HOSTILE, access, allowFor, auditEvent, lookup, nodeDetail, personRow, reachAnswer, resourceRow, resourcesAnswer, revision, revocation, serviceDetail, serviceRow, sessionDetail, sessionRow, WITH_POLICY } from "../fixtures.mjs";
 import { byText, click, json, mount, settle, signedIn, submit, type } from "./support.mjs";
 import { session as sessionFixture } from "../fixtures.mjs";
 
@@ -55,22 +55,113 @@ function assertShowsAsText(scope, ...values) {
   }
 }
 
-test("hostile node data on the list and the detail is shown as text and nothing else", async () => {
-  const bad = { name: HOSTILE.tag, hostname: HOSTILE.quote, labels: hostileLabels, agent_version: HOSTILE.control, approved_by: HOSTILE.rtl, id: HOSTILE.link };
-  ui = await mount({ ...signedIn(), "GET /v1/admin/nodes": json(200, { nodes: [node(bad), node({ ...bad, name: HOSTILE.long, id: HOSTILE.quote })], next: null, pending_enrolments: 0 }) }, "#/nodes");
+const LIST = "GET /v1/web/resources";
+const PENDING = { "GET /v1/admin/pending": json(200, { enrolments: 0, services: 0 }) };
+
+test("hostile resource data on the list is shown as text and nothing else, for an administrator and for a person", async () => {
+  const bad = { name: HOSTILE.tag, hostname: HOSTILE.quote, labels: hostileLabels, id: HOSTILE.link, flags: [HOSTILE.tag, "no_ssh"], state: HOSTILE.control };
+  const rows = [
+    resourceRow(bad),
+    resourceRow({ ...bad, name: HOSTILE.long, id: HOSTILE.quote, connect: { logins: [HOSTILE.tag, "ok"] } }),
+    serviceRow("postgres", { name: HOSTILE.quote, id: HOSTILE.rtl, host: { id: HOSTILE.link, name: HOSTILE.tag }, address_hint: HOSTILE.rtl, labels: hostileLabels, connect: { db_users: [HOSTILE.tag, "app"], db_names: [HOSTILE.quote, HOSTILE.long] } }),
+    serviceRow("kubernetes", { name: HOSTILE.tag, id: HOSTILE.control, connect: { kube_groups: [HOSTILE.tag, HOSTILE.rtl] } }),
+    serviceRow("tcp", { name: HOSTILE.rtl, id: HOSTILE.long, address_hint: HOSTILE.tag }),
+  ];
+  ui = await mount({ ...signedIn(), ...PENDING, [LIST]: json(200, resourcesAnswer(rows)) }, "#/resources");
   assertInert(ui.root);
   assertShowsAsText(ui.root, HOSTILE.tag, HOSTILE.quote);
+  for (const trigger of Array.from(ui.root.querySelectorAll(".btn-connect"))) {
+    click(trigger);
+    assertInert(ui.root);
+    click(trigger);
+  }
   ui.stop();
+  ui = await mount({ ...signedIn([]), [LIST]: json(200, resourcesAnswer(rows.map(personRow))) }, "#/resources");
+  assertInert(ui.root);
+  assertShowsAsText(ui.root, HOSTILE.tag, HOSTILE.quote);
+  assert.equal(ui.root.querySelectorAll("table.data tbody th a").length, 0);
+});
+
+test("hostile data in a command is never copied: names that are not DNS labels disable the command", async () => {
+  const written = [];
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: { clipboard: { writeText: async (text) => written.push(text) } } });
+  const rows = [serviceRow("postgres", { name: "ok-db", connect: { db_users: ["app", "x; reboot", "$(id)", "ok_user"], db_names: ["*"] } })];
+  ui = await mount({ ...signedIn(), ...PENDING, [LIST]: json(200, resourcesAnswer(rows)) }, "#/resources");
+  click(ui.root.querySelector(".btn-connect"));
+  const entries = Array.from(ui.root.querySelectorAll('.menu [role="menuitem"] .menu-label')).map((item) => item.textContent);
+  assert.deepEqual(entries.slice(0, 2), ["app", "ok_user"]);
+  assert.equal(entries.some((entry) => /reboot|\$\(/.test(entry)), false);
+  delete globalThis.navigator;
+});
+
+test("hostile server data on the server page is shown as text and nothing else, including the services and the access tables", async () => {
+  const bad = { name: HOSTILE.tag, hostname: HOSTILE.quote, labels: hostileLabels, agent_version: HOSTILE.control, approved_by: HOSTILE.rtl, id: HOSTILE.link };
   ui = await mount(
     {
       ...signedIn(),
       "GET /v1/admin/nodes/hostile": json(200, nodeDetail({ ...bad, tls_spki_sha256: HOSTILE.tag, ssh_host_key_fingerprint: HOSTILE.quote })),
-      "GET /v1/admin/nodes/hostile/access": json(200, { ...access(), policy_hash: HOSTILE.tag, roles: [{ role: HOSTILE.tag, users: [HOSTILE.quote], groups: [HOSTILE.rtl], logins: [HOSTILE.control], port_forwarding: true, record_input: true, admin: [HOSTILE.link] }] }),
+      "GET /v1/admin/services": json(200, { services: [{ id: HOSTILE.link, name: HOSTILE.tag, kind: "tcp", state: "approved" }, { id: "x", name: HOSTILE.quote, kind: "bogus", state: "approved" }], next: null }),
+      "GET /v1/admin/nodes/hostile/access": json(200, { ...access(), policy_hash: HOSTILE.tag, roles: [{ role: HOSTILE.tag, users: [HOSTILE.quote], groups: [HOSTILE.rtl], logins: [HOSTILE.control], port_forwarding: true, record_input: true, admin: [HOSTILE.link] }], denies: [{ role: HOSTILE.quote, users: [HOSTILE.tag], groups: [HOSTILE.long], logins: null }] }),
     },
-    "#/nodes/hostile",
+    "#/resources/server/hostile",
   );
   assertInert(ui.root);
   assertShowsAsText(ui.root, HOSTILE.tag, HOSTILE.quote);
+});
+
+test("hostile service data on the service page is shown as text and nothing else, in every section and in the dialogs", async () => {
+  const bad = { name: HOSTILE.tag, labels: hostileLabels, address_hint: HOSTILE.quote, approved_by: HOSTILE.rtl, node: { id: HOSTILE.link, name: HOSTILE.tag, active: true, connected: true }, settings: { tls: { ca_file: HOSTILE.tag, server_name: HOSTILE.long }, audit: { queries: HOSTILE.quote, max_query_bytes: "x" } } };
+  const allow = allowFor("postgres", { role: HOSTILE.tag, users: [HOSTILE.quote], groups: [HOSTILE.rtl], db_users: [HOSTILE.control], db_names: [HOSTILE.link, HOSTILE.long] });
+  ui = await mount(
+    {
+      ...signedIn(WITH_POLICY),
+      ...PENDING,
+      "GET /v1/admin/services/s-1": json(200, serviceDetail("postgres", { ...bad, id: "s-1" })),
+      "GET /v1/admin/services/s-1/revisions": json(200, {
+        service_id: "s-1",
+        revisions: [
+          revision("postgres", { id: "s-9", revision: 9, state: "pending", labels: hostileLabels, settings: { tls: { server_name: HOSTILE.tag } }, address_hint: HOSTILE.rtl, decided_by: null }),
+          revision("postgres", { id: "s-1", labels: { [HOSTILE.tag]: HOSTILE.quote }, decided_by: HOSTILE.rtl }),
+        ],
+      }),
+      "GET /v1/admin/services/s-1/access": json(200, { policy_hash: HOSTILE.tag, allows: [allow], denies: [{ role: HOSTILE.quote, users: [HOSTILE.tag], groups: [], db_users: [HOSTILE.long], db_names: null }] }),
+      "GET /v1/admin/sessions": json(200, { sessions: [sessionRow({ id: HOSTILE.tag, user_email: HOSTILE.quote, db_user: HOSTILE.rtl, db_name: HOSTILE.control, state: HOSTILE.tag })], next: null }),
+      "POST /v1/admin/access/preview": json(200, reachAnswer("postgres", [allow], [allow])),
+      "GET /v1/web/resources": json(200, resourcesAnswer([])),
+    },
+    "#/resources/service/s-1",
+  );
+  assertInert(ui.root);
+  assertShowsAsText(ui.root, HOSTILE.tag, HOSTILE.quote);
+  click(byText(ui.root, "button", "Reject change…"));
+  assertInert(document.body);
+  assertShowsAsText(document.querySelector('[role="dialog"]'), HOSTILE.tag);
+  click(byText(document.querySelector('[role="dialog"]'), "button", "Keep the change"));
+  click(byText(ui.root, "button", "Remove…"));
+  assertInert(document.body);
+  assertShowsAsText(document.querySelector('[role="dialog"]'), HOSTILE.tag);
+  click(byText(document.querySelector('[role="dialog"]'), "button", "Keep it"));
+  click(byText(ui.root, "button", "Edit labels, then approve"));
+  assertInert(ui.root);
+  const inputs = ui.root.querySelectorAll(".panel-accent .label-rows input");
+  assert.equal(inputs[0].value, HOSTILE.tag);
+});
+
+test("a hostile service waiting for approval shows its address, name and conflict as text and nothing else", async () => {
+  const detail = serviceDetail("tcp", { id: "s-7", name: HOSTILE.tag, state: "pending", revision: 1, address_hint: HOSTILE.quote, labels: hostileLabels, node: { id: "n-1", name: HOSTILE.rtl, active: true, connected: true }, conflict: { node_id: HOSTILE.link, node_name: HOSTILE.tag } });
+  ui = await mount(
+    {
+      ...signedIn(WITH_POLICY),
+      ...PENDING,
+      "GET /v1/admin/services/s-7": json(200, detail),
+      "GET /v1/admin/services/s-7/revisions": json(200, { service_id: "s-7", revisions: [revision("tcp", { id: "s-7", revision: 1, state: "pending", labels: hostileLabels, address_hint: HOSTILE.quote, decided_by: null })] }),
+      "POST /v1/admin/access/preview": json(200, reachAnswer("tcp", [allowFor("tcp", { role: HOSTILE.tag, groups: [HOSTILE.rtl] })])),
+    },
+    "#/resources/service/s-7",
+  );
+  assertInert(ui.root);
+  assertShowsAsText(ui.root, HOSTILE.tag, HOSTILE.quote);
+  assert.equal(ui.root.querySelector(".subject-value").textContent, HOSTILE.quote);
 });
 
 test("hostile session data on the list and the detail is shown as text and nothing else", async () => {
@@ -118,7 +209,7 @@ test("a hostile enrolment preview and the typed-name dialog show data as text", 
   const inputs = ui.root.querySelectorAll(".label-row input");
   assert.equal(inputs[0].value, HOSTILE.tag);
   ui.stop();
-  ui = await mount({ ...signedIn(), "GET /v1/admin/nodes/n1": json(200, nodeDetail({ id: "n1", name: HOSTILE.tag })), "GET /v1/admin/nodes/n1/access": json(200, access()) }, "#/nodes/n1");
+  ui = await mount({ ...signedIn(), "GET /v1/admin/nodes/n1": json(200, nodeDetail({ id: "n1", name: HOSTILE.tag })), "GET /v1/admin/nodes/n1/access": json(200, access()) }, "#/resources/server/n1");
   click(byText(ui.root, "button", "Remove…"));
   assertInert(document.body);
   assertShowsAsText(document.querySelector('[role="dialog"]'), HOSTILE.tag);
@@ -131,10 +222,10 @@ test("the markup helper refuses event handler attributes, style attributes and u
   for (const name of ["onclick", "onerror", "style", "srcdoc", "formaction"]) {
     assert.throws(() => el("div", { [name]: "x" }), /refused/);
   }
-  for (const href of [HOSTILE.link, "https://evil.example/", "//evil.example", "/v1/web/logout", "#nodes", "#/a b", "data:text/html,x"]) {
+  for (const href of [HOSTILE.link, "https://evil.example/", "//evil.example", "/v1/web/logout", "#resources", "#/a b", "data:text/html,x"]) {
     assert.throws(() => safeHref(href), /unsafe/, href);
   }
-  assert.equal(safeHref("#/nodes/a%20b"), "#/nodes/a%20b");
+  assert.equal(safeHref("#/resources/server/a%20b"), "#/resources/server/a%20b");
 });
 
 test("a hostile display name and hostile groups are shown as text in the header and on the not allowed page", async () => {
@@ -142,14 +233,14 @@ test("a hostile display name and hostile groups are shown as text in the header 
   assertInert(ui.root);
   assertShowsAsText(ui.root.querySelector(".account-btn"), HOSTILE.tag);
   ui.stop();
-  ui = await mount({ "GET /v1/web/session": json(200, sessionFixture([], { groups: [HOSTILE.tag, HOSTILE.quote, HOSTILE.rtl], display_name: HOSTILE.quote })) });
+  ui = await mount({ "GET /v1/web/session": json(200, sessionFixture([], { groups: [HOSTILE.tag, HOSTILE.quote, HOSTILE.rtl], display_name: HOSTILE.quote })) }, "#/audit");
   assertInert(ui.root);
   assertShowsAsText(ui.root, HOSTILE.tag, HOSTILE.quote);
 });
 
 test("hostile labels in the Labels menu and a hostile display name in the account menu are text and nothing else", async () => {
-  const bad = node({ name: HOSTILE.tag, labels: hostileLabels });
-  ui = await mount({ ...signedIn(["nodes.approve"], { display_name: HOSTILE.tag + HOSTILE.rtl }), "GET /v1/admin/nodes": json(200, { nodes: [bad], next: "more", pending_enrolments: 0 }) }, "#/nodes");
+  const bad = resourceRow({ name: HOSTILE.tag, labels: hostileLabels });
+  ui = await mount({ ...signedIn(["nodes.approve"], { display_name: HOSTILE.tag + HOSTILE.rtl }), ...PENDING, [LIST]: json(200, resourcesAnswer([bad], { next: "more" })) }, "#/resources");
   const labelsButton = Array.from(ui.root.querySelectorAll("button")).find((button) => button.textContent.trim() === "Labels");
   click(labelsButton);
   const menu = ui.root.querySelector(".menu");
@@ -171,8 +262,8 @@ test("the removal note and the approval results show hostile names as text", asy
     "GET /v1/admin/nodes/n1": json(200, nodeDetail({ id: "n1", name: HOSTILE.tag })),
     "GET /v1/admin/nodes/n1/access": json(200, access()),
     "DELETE /v1/admin/nodes/n1": json(200, { id: "n1", name: HOSTILE.tag, state: "removed", removed_at: 1, sessions_closed: 1 }),
-    "GET /v1/admin/nodes": json(200, { nodes: [], next: null, pending_enrolments: 0 }),
-  }, "#/nodes/n1");
+    [LIST]: json(200, resourcesAnswer([])),
+  }, "#/resources/server/n1");
   click(byText(ui.root, "button", "Remove\u2026"));
   const dialog = document.querySelector('[role="dialog"]');
   type(dialog.querySelector("input"), HOSTILE.tag);

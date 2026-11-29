@@ -93,7 +93,7 @@ function openTerminateDialog(ctx, session, onDone) {
 
 function nodeCell(ctx, session) {
   const name = clean(session.node_name || session.node_id);
-  return ctx.can("nodes.approve") && session.node_id ? el("a", { href: "#/nodes/" + encodeSegment(session.node_id), text: name }) : name;
+  return ctx.can("nodes.approve") && session.node_id ? el("a", { href: "#/resources/server/" + encodeSegment(session.node_id), text: name }) : name;
 }
 
 export async function sessionsView(ctx) {

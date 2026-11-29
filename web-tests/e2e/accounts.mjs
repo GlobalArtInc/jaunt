@@ -148,18 +148,18 @@ async function signIn(browser, hint, width) {
 async function nodeMarkers(browser, width) {
   const context = `accounts-nodes-${width}`;
   const { browserContext, page, problems } = await signIn(browser, ADMIN, width);
-  await page.goto(`${ORIGIN}/#/nodes`);
-  await page.waitForSelector(".node-card");
+  await page.goto(`${ORIGIN}/#/resources?kind=server`);
+  await page.waitForSelector("table.data tbody tr");
   await page.waitForFunction(
-    (name) => [...document.querySelectorAll(".node-card")].some((card) => card.textContent.includes(name) && card.querySelector(".badge.b-acct")),
+    (name) => [...document.querySelectorAll("table.data tbody tr")].some((card) => card.textContent.includes(name) && card.querySelector(".badge.b-acct")),
     CREATING_NODE,
     { timeout: WAIT_MS },
-  ).catch(() => fail(context, `the ${CREATING_NODE} card has no Creates accounts marker`));
-  const marked = await page.locator(".node-card:has(.badge.b-acct) .node-name").allTextContents();
+  ).catch(() => fail(context, `the ${CREATING_NODE} row has no Creates accounts marker`));
+  const marked = await page.locator("table.data tbody tr:has(.badge.b-acct) a.name").allTextContents();
   if (marked.join(",") !== CREATING_NODE) {
-    fail(context, `the cards with the marker are ${JSON.stringify(marked)}`);
+    fail(context, `the rows with the marker are ${JSON.stringify(marked)}`);
   }
-  const badge = await page.locator(".node-card .badge.b-acct").first().textContent();
+  const badge = await page.locator("table.data tbody .badge.b-acct").first().textContent();
   if (!/Creates accounts/.test(badge || "")) {
     fail(context, `the marker says ${JSON.stringify(badge)}`);
   }

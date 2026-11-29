@@ -4,6 +4,7 @@ import { genericMessage } from "../errors.js";
 import { clean, span, time, untilOrSince } from "../format.js";
 import { S } from "../strings.js";
 import { banner, button, crumbs, errorLine, facts, field, fingerprint, linkButton } from "../ui.js";
+import { labelEditor } from "./label-editor.js";
 
 const MAX_TIMER_MS = 2147483647;
 
@@ -24,86 +25,6 @@ function stepList(current) {
   );
 }
 
-function labelEditor(initial) {
-  const rows = el("div", { class: "label-rows" });
-  const error = el("div", { role: "alert" });
-
-  function labelRow(key, value) {
-    const keyInput = el("input", { type: "text", value: key, "aria-label": S.approve.labelKey, autocomplete: "off", spellcheck: "false", maxlength: "128" });
-    const valueInput = el("input", { type: "text", value, "aria-label": S.approve.labelValue, autocomplete: "off", spellcheck: "false", maxlength: "128" });
-    const row = el(
-      "div",
-      { class: "label-row" },
-      keyInput,
-      el("span", { class: "eq", "aria-hidden": "true", text: "=" }),
-      valueInput,
-      button(S.approve.labelRemove(clean(key)).split(" ")[0], {
-        kind: "ghost",
-        onClick: () => {
-          row.remove();
-          addKey.focus();
-        },
-      }),
-    );
-    row.querySelector("button").setAttribute("aria-label", S.approve.labelRemove(clean(key)));
-    return row;
-  }
-
-  for (const [key, value] of Object.entries(initial || {})) {
-    rows.appendChild(labelRow(String(key), String(value)));
-  }
-  const addKey = el("input", { type: "text", placeholder: S.approve.labelKey, "aria-label": S.approve.labelKey, autocomplete: "off", spellcheck: "false", maxlength: "128" });
-  const addValue = el("input", { type: "text", placeholder: S.approve.labelValue, "aria-label": S.approve.labelValue, autocomplete: "off", spellcheck: "false", maxlength: "128" });
-  const add = button(S.approve.labelAdd, {
-    onClick: () => {
-      error.replaceChildren();
-      const key = addKey.value.trim();
-      const value = addValue.value.trim();
-      if (key === "" && value === "") {
-        addKey.focus();
-        return;
-      }
-      if (key === "" || value === "") {
-        error.replaceChildren(errorLine(S.approve.labelIncomplete));
-        return;
-      }
-      rows.appendChild(labelRow(key, value));
-      addKey.value = "";
-      addValue.value = "";
-      addKey.focus();
-    },
-  });
-  const addRow = el("div", { class: "label-row" }, addKey, el("span", { class: "eq", "aria-hidden": "true", text: "=" }), addValue, add);
-
-  function read() {
-    error.replaceChildren();
-    const labels = {};
-    const entries = Array.from(rows.querySelectorAll(".label-row")).map((row) => {
-      const inputs = row.querySelectorAll("input");
-      return [inputs[0].value.trim(), inputs[1].value.trim()];
-    });
-    const pendingKey = addKey.value.trim();
-    const pendingValue = addValue.value.trim();
-    if (pendingKey !== "" || pendingValue !== "") {
-      entries.push([pendingKey, pendingValue]);
-    }
-    for (const [key, value] of entries) {
-      if (key === "" || value === "") {
-        error.replaceChildren(errorLine(S.approve.labelIncomplete));
-        return null;
-      }
-      if (Object.prototype.hasOwnProperty.call(labels, key)) {
-        error.replaceChildren(errorLine(S.approve.labelDuplicate));
-        return null;
-      }
-      labels[key] = value;
-    }
-    return labels;
-  }
-
-  return { element: el("div", {}, rows, addRow, error), read };
-}
-
 function lookupMessage(error) {
   if (error.status === 422) {
     return S.approve.wrongCode;
@@ -119,7 +40,7 @@ function lookupMessage(error) {
 
 export async function approveView(ctx) {
   const host = el("div", { class: "guided" });
-  replace(ctx.main, crumbs([{ text: S.approve.crumbNodes, href: "#/nodes" }, { text: S.approve.crumb }]), host);
+  replace(ctx.main, crumbs([{ text: S.approve.crumbNodes, href: "#/resources" }, { text: S.approve.crumb }]), host);
   let timers = [];
   let preview = null;
   let intent = null;
@@ -139,15 +60,6 @@ export async function approveView(ctx) {
     if (target) {
       target.setAttribute("tabindex", target.getAttribute("tabindex") || "-1");
       target.focus();
-    }
-  }
-
-  async function refreshPending() {
-    try {
-      const page = await ctx.api.get("/v1/admin/nodes", { limit: 1 });
-      ctx.setNavCount("nodes", Number.isInteger(page.pending_enrolments) ? page.pending_enrolments : 0);
-    } catch (error) {
-      ctx.setNavCount("nodes", Math.max(0, (ctx.navCount("nodes") || 0) - 1));
     }
   }
 
@@ -171,7 +83,7 @@ export async function approveView(ctx) {
       { novalidate: true },
       field({ label: S.approve.codeLabel, control: input, hint: S.approve.codeHint }),
       errorSlot,
-      el("div", { class: "actions" }, submit, linkButton(S.cancel, "#/nodes")),
+      el("div", { class: "actions" }, submit, linkButton(S.cancel, "#/resources")),
     );
 
     let countdown = null;
@@ -300,7 +212,7 @@ export async function approveView(ctx) {
         }
         intent = null;
         showDone(result);
-        refreshPending();
+        ctx.adjustPending({ enrolments: -1 });
       } catch (error) {
         if (!ctx.isCurrent()) {
           return;
@@ -330,7 +242,7 @@ export async function approveView(ctx) {
         onDone: () => {
           intent = null;
           showRejected(name);
-          refreshPending();
+          ctx.adjustPending({ enrolments: -1 });
         },
       });
     }
@@ -403,9 +315,9 @@ export async function approveView(ctx) {
         el(
           "div",
           { class: "actions" },
-          result.node ? linkButton(S.approve.openNode, "#/nodes/" + encodeSegment(result.node.id), { kind: "primary" }) : null,
+          result.node ? linkButton(S.approve.openNode, "#/resources/server/" + encodeSegment(result.node.id), { kind: "primary" }) : null,
           button(S.approve.another, { onClick: showCode }),
-          linkButton(S.approve.toNodes, "#/nodes"),
+          linkButton(S.approve.toNodes, "#/resources"),
         ),
       ),
     );
@@ -418,7 +330,7 @@ export async function approveView(ctx) {
         "section",
         { class: "card" },
         el("h1", { text: S.approve.rejectedHeading(name) }),
-        el("div", { class: "actions" }, button(S.approve.another, { kind: "primary", onClick: showCode }), linkButton(S.approve.toNodes, "#/nodes")),
+        el("div", { class: "actions" }, button(S.approve.another, { kind: "primary", onClick: showCode }), linkButton(S.approve.toNodes, "#/resources")),
       ),
     );
   }

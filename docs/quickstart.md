@@ -138,7 +138,7 @@ curl --retry 15 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:8443/h
 
 The last command prints `ok`; while the daemon starts it may first print one `Failed to connect` line and retry. If it never answers, read `journalctl -u jauntd`: the first lines name the configuration key at fault.
 
-Open `https://<control host name>/` in a browser and sign in. You see the console. Your account has every admin permission, so the Nodes, Sessions, Audit log and Revocations pages are there. This step needs your real identity provider and is not covered by the check script.
+Open `https://<control host name>/` in a browser and sign in. You see the console. Your account has every admin permission, so the Resources, Sessions, Audit log and Revocations pages are there. This step needs your real identity provider and is not covered by the check script.
 
 ## 4. Enrol the node
 
@@ -165,7 +165,7 @@ An administrator must run `jauntd node approve WXYZ-2345` on the server and chec
 waiting up to 900 seconds for an administrator to approve the request
 ```
 
-Approve it in another terminal. In the console, open Nodes, choose Approve a new node, type the code and check the fingerprints. Or on the control host, set `ENROLL_CODE` to the code that `enroll` printed in its first line and approve:
+Approve it in another terminal. In the console, open Resources, choose Add new, type the code and check the fingerprints. Or on the control host, set `ENROLL_CODE` to the code that `enroll` printed in its first line and approve:
 
 ```sh quickstart-vars
 export ENROLL_CODE=WXYZ-2345

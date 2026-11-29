@@ -23,6 +23,7 @@ export function session(permissions, extra = {}) {
 }
 
 export const ALL = ["nodes.approve", "sessions.read", "recordings.read", "revocations.write", "audit.read"];
+export const WITH_POLICY = [...ALL, "policy.read"];
 
 export function node(overrides = {}) {
   return {
@@ -154,4 +155,104 @@ export function recordingManifest(overrides = {}) {
 
 export function castLines(...events) {
   return new TextEncoder().encode(['{"version":2,"width":80,"height":24,"timestamp":1700000000}', ...events.map((event) => (typeof event === "string" ? event : JSON.stringify(event)))].join("\n") + "\n");
+}
+
+export function resourceRow(overrides = {}) {
+  return {
+    kind: "server",
+    id: "n-web-01",
+    name: "web-01",
+    labels: { env: "prod", role: "web" },
+    state: "connected",
+    revoked: false,
+    host: null,
+    hostname: "web-01.internal",
+    address_hint: null,
+    last_seen_at: NOW,
+    flags: [],
+    connect: { logins: ["deploy"] },
+    ...overrides,
+  };
+}
+
+export function serviceRow(kind, overrides = {}) {
+  const defaults = {
+    tcp: { id: "s-tcp", name: "internal-wiki", hostname: null, address_hint: "192.0.2.41:8080", connect: {} },
+    postgres: { id: "s-pg", name: "lk-ru-prod", hostname: null, address_hint: "192.0.2.15:5432", connect: { db_users: ["app", "readonly"], db_names: ["lk", "lk_archive"] } },
+    kubernetes: { id: "s-kube", name: "prod-eu", hostname: null, address_hint: null, connect: { kube_groups: ["view", "deploy"] } },
+  }[kind];
+  return resourceRow({ kind, host: { id: "n-db-01", name: "db-01" }, ...defaults, ...overrides });
+}
+
+export function personRow(row) {
+  const { id: _id, revoked: _revoked, host: _host, hostname: _hostname, address_hint: _address, last_seen_at: _seen, flags: _flags, ...rest } = row;
+  return rest;
+}
+
+export function resourcesAnswer(rows, extra = {}) {
+  const counts = { all: rows.length, server: 0, kubernetes: 0, postgres: 0, tcp: 0 };
+  for (const row of rows) {
+    counts[row.kind] += 1;
+  }
+  return { resources: rows, counts, next: null, truncated: false, ...extra };
+}
+
+export function serviceDetail(kind, overrides = {}) {
+  const settings = {
+    tcp: { idle_timeout_secs: 3600 },
+    postgres: { tls: { ca_file: "/etc/jaunt/pg-ca.pem", server_name: "lk-ru-prod-01" }, audit: { queries: "text", max_query_bytes: 4096 } },
+    kubernetes: { api: "in-cluster", audit: "mutating" },
+  }[kind];
+  const names = { tcp: "grafana", postgres: "lk-ru-prod", kubernetes: "prod-eu" };
+  return {
+    id: "s-1",
+    node: { id: "n-db-01", name: "db-01", active: true, connected: true },
+    kind,
+    name: names[kind],
+    state: "approved",
+    revision: 3,
+    announced: true,
+    labels: { env: "prod", team: "lk" },
+    announced_labels: { env: "prod", team: "lk" },
+    settings,
+    address_hint: kind === "kubernetes" ? null : "192.0.2.15:5432",
+    approved_by: "alice@example.com",
+    approved_at: NOW - 86400,
+    created_at: NOW - 90000,
+    last_seen_at: NOW - 60,
+    replaces: null,
+    conflict: null,
+    sessions: { open: 2, last_24h: 14 },
+    ...overrides,
+  };
+}
+
+export function revision(kind, overrides = {}) {
+  const detail = serviceDetail(kind);
+  return {
+    id: "s-1",
+    revision: 3,
+    state: "approved",
+    labels: detail.labels,
+    announced_labels: detail.labels,
+    settings: detail.settings,
+    address_hint: detail.address_hint,
+    decided_by: "alice@example.com",
+    decided_at: NOW - 86400,
+    created_at: NOW - 90000,
+    ...overrides,
+  };
+}
+
+export function allowFor(kind, overrides = {}) {
+  const extra = {
+    tcp: {},
+    postgres: { db_users: ["app"], db_names: ["lk"] },
+    kubernetes: { kube_users: ["{username}"], kube_groups: ["view"], record_exec: true, record_input: false },
+  }[kind];
+  return { role: "ops", users: [], groups: ["ops"], admin: [], ...extra, ...overrides };
+}
+
+export function reachAnswer(kind, allows, denies = []) {
+  return { kind, name: "x", labels: {}, policy_hash: "a1b2c3d", policy_loaded_at: NOW - 60, allows, denies };
 }

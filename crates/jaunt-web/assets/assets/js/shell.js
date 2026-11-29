@@ -201,7 +201,7 @@ export function createShell({ root, onSignOut }) {
       replace(bellSlot);
       return;
     }
-    const count = Number.isInteger(model.counts.nodes) ? model.counts.nodes : 0;
+    const count = Number.isInteger(model.counts.pending) ? model.counts.pending : 0;
     replace(
       bellSlot,
       el(

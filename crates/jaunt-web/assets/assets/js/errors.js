@@ -5,6 +5,9 @@ import { button, facts, linkButton } from "./ui.js";
 
 export function genericMessage(error) {
   const status = error && typeof error.status === "number" ? error.status : -1;
+  if (status >= 400 && status < 500 && status !== 401 && error && typeof error.code === "string" && Object.hasOwn(S.api.codes, error.code)) {
+    return S.api.codes[error.code];
+  }
   if (status === 0) {
     return S.failure.network;
   }
@@ -21,7 +24,7 @@ export function genericMessage(error) {
     return S.api.conflict;
   }
   if (status === 429) {
-    return S.api.busy;
+    return error.retryAfter ? S.api.busyIn(error.retryAfter) : S.api.busy;
   }
   if (status >= 500) {
     return S.api.server;

@@ -9,13 +9,12 @@ export function hasPermission(session, permission) {
 
 export const AREAS = [
   {
-    id: "nodes",
-    label: S.nav.areas.nodes,
-    icon: "server",
+    id: "resources",
+    label: S.nav.areas.resources,
+    icon: "layers",
     pages: [
-      { id: "nodes", label: S.nav.pages.nodes, href: "#/nodes", icon: "server", permission: "nodes.approve" },
-      { id: "pending", label: S.nav.pages.pending, href: "#/nodes?tab=pending", icon: "clock", permission: "nodes.approve", count: "nodes" },
-      { id: "approve", label: S.nav.pages.approve, href: "#/approve", icon: "key", permission: "nodes.approve" },
+      { id: "resources", label: S.nav.pages.resources, href: "#/resources", icon: "layers", permission: null, landing: "nodes.approve" },
+      { id: "approvals", label: S.nav.pages.approvals, href: "#/approve", icon: "clock", permission: "nodes.approve", count: "pending" },
     ],
   },
   {
@@ -59,7 +58,8 @@ export function visibleAreas(session, features = {}) {
 export function firstAllowedHref(session) {
   for (const area of AREAS) {
     for (const page of area.pages) {
-      if (page.permission !== null && hasPermission(session, page.permission)) {
+      const gate = page.permission === null ? page.landing : page.permission;
+      if (gate && hasPermission(session, gate)) {
         return page.href.slice(1);
       }
     }

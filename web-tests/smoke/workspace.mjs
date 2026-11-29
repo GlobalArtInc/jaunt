@@ -93,18 +93,13 @@ async function activate(page, label, narrow) {
 }
 
 async function nodesScreen(page, stub, context, width, theme, narrow) {
-  await page.goto(stub.origin + "/#/nodes");
-  await page.waitForSelector(".node-card");
-  await page.waitForSelector(".recent-row .recent-btn");
-  await layout(page, context, "nodes", narrow);
-  const headings = await page.locator(".results .section-head h2").allTextContents();
-  if (headings.join() !== "Recent terminals,Pinned,All nodes") fail(context, "section headings " + JSON.stringify(headings));
-  const recent = await page.locator(".recent-row .mono").allTextContents();
-  if (recent.join() !== "alice@web-01,alice@db-02,alice@build-01") fail(context, "recent terminals " + JSON.stringify(recent));
-  await page.click('.node-card:has(a.node-name:text-is("web-01")) button[aria-label="Connect to web-01"]');
+  await page.goto(stub.origin + "/#/resources");
+  await page.waitForSelector("table.data tbody tr");
+  await layout(page, context, "resources", narrow);
+  await page.click('table.data tbody tr:has(a.name:text-is("web-01")) button[aria-label="Connect to web-01"]');
   await page.waitForSelector(".menu .menu-search input");
   await snap(page, "1-connect", width, theme);
-  await layout(page, context, "nodes-menu", narrow);
+  await layout(page, context, "resources-menu", narrow);
   const overflow = await page.evaluate(() => {
     const menu = document.querySelector(".menu").getBoundingClientRect();
     return Math.max(0, menu.right - document.documentElement.clientWidth, -menu.left);
@@ -118,20 +113,11 @@ async function nodesScreen(page, stub, context, width, theme, narrow) {
   await page.keyboard.press("Escape");
   await page.waitForSelector(".menu", { state: "detached" });
 
-  const before = stub.state.targets.filter((entry) => entry.pinned).length;
-  await page.click('button[aria-label="Pin db-02"]');
-  await page.waitForSelector('button[aria-label="Unpin db-02"]');
-  if (stub.state.targets.filter((entry) => entry.pinned).length !== before + 1) fail(context, "the pin did not reach the server");
-  const focused = await page.evaluate(() => document.activeElement && document.activeElement.getAttribute("aria-label"));
-  if (focused !== "Unpin db-02") fail(context, "focus is on " + focused + " after pinning");
-  await page.click('button[aria-label="Unpin db-02"]');
-  await page.waitForSelector('button[aria-label="Pin db-02"]');
-  if (stub.state.targets.filter((entry) => entry.pinned).length !== before) fail(context, "the unpin did not reach the server");
-
-  await page.click(".recent-row .recent-btn");
+  await page.click('table.data tbody tr:has(a.name:text-is("web-02")) button[aria-label="Connect to web-02"]');
+  await page.click(".menu [role=menuitem]:has-text('deploy')");
   await page.waitForSelector(`${PANE} .term-host canvas`);
   await waitConnected(page);
-  if ((await page.evaluate(() => location.hash)) !== "#/terminal") fail(context, "a recent button left the address at " + (await page.evaluate(() => location.hash)));
+  if ((await page.evaluate(() => location.hash)) !== "#/terminal") fail(context, "a Connect menu login left the address at " + (await page.evaluate(() => location.hash)));
   await closeAllTabs(page, narrow);
 }
 
@@ -424,7 +410,7 @@ async function main() {
     for (const entry of failures) console.error(" - " + entry);
     process.exitCode = 1;
   } else {
-    console.log("workspace: Nodes page with pins and recent terminals, quick open, tabs, switching keys, close rules, header, steps, states, idle, Sessions origin and terminate passed");
+    console.log("workspace: Resources page Connect menu, quick open, tabs, switching keys, close rules, header, steps, states, idle, Sessions origin and terminate passed");
   }
 }
 

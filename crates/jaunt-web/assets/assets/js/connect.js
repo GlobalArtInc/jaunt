@@ -223,7 +223,7 @@ export function createConnectInfo(api) {
       if (suffix === null || typeof node !== "string" || !DNS_LABEL.test(node)) {
         return null;
       }
-      const user = login === undefined ? S.nodes.loginPlaceholder : login;
+      const user = login === undefined ? S.resources.connectMenu.loginPlaceholder : login;
       if (login !== undefined && !isSafeLogin(login)) {
         return null;
       }

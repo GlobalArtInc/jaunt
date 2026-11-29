@@ -6,6 +6,16 @@ const SHAPES = {
     ["rect", { x: 3, y: 13, width: 18, height: 7, rx: 2 }],
     ["path", { d: "M7 7.5h.01M7 16.5h.01" }],
   ],
+  layers: [
+    ["path", { d: "M12 3l9 5-9 5-9-5z" }],
+    ["path", { d: "M3 12.5l9 5 9-5M3 17l9 5 9-5" }],
+  ],
+  kubernetes: [
+    ["path", { d: "M12 2.8l7.6 3.7 1.9 8.2-5.3 6.5H7.8l-5.3-6.5 1.9-8.2z" }],
+    ["circle", { cx: 12, cy: 12.2, r: 2.6 }],
+    ["path", { d: "M12 5.5v4M12 15v3.5M6.2 9.5l3.4 1.6M14.4 13.3l3.4 1.6M17.8 9.5l-3.4 1.6M9.6 13.3l-3.4 1.6" }],
+  ],
+  plug: [["path", { d: "M9 3v4M15 3v4M6.5 7h11v3.5a5.5 5.5 0 01-11 0zM12 16v5" }]],
   pulse: [["path", { d: "M3 12h4l3-7 4 14 3-7h4" }]],
   terminal: [
     ["rect", { x: 3, y: 4, width: 18, height: 16, rx: 2 }],

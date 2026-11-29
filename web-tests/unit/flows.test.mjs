@@ -105,7 +105,7 @@ test("approval walks through code, preview with editable labels and done, sendin
   assert.deepEqual(call.body, { intent: "intent-opaque-1", labels: { env: "prod", tier: "db" } });
   assert.match(ui.text(), /web-03 is approved/);
   assert.equal(ui.root.querySelector(".step-list [aria-current='step']").textContent, "3Done");
-  assert.equal(byText(ui.root, "a", "Open the node").getAttribute("href"), "#/nodes/n-3");
+  assert.equal(byText(ui.root, "a", "Open the node").getAttribute("href"), "#/resources/server/n-3");
 });
 
 test("the replace explanation shows when the name is taken by an existing node and the result names the replaced node", async () => {
@@ -206,20 +206,20 @@ test("invalid labels keep the form open and an expired intent sends the admin ba
   assert.ok(ui.root.querySelector("input.code-input"));
 });
 
-test("approving or rejecting refreshes the pending count in the navigation", async () => {
+test("approving or rejecting takes one off the pending count in the navigation, which counts servers and services", async () => {
   ui = await mount({
     ...signedIn(),
     [LOOKUP]: json(200, lookup()),
     [APPROVE]: approved(),
-    "GET /v1/admin/nodes": json(200, { nodes: [], next: null, pending_enrolments: 3 }),
+    "GET /v1/admin/pending": json(200, { enrolments: 3, services: 2 }),
   }, "#/approve");
-  assert.equal(ui.root.querySelector(".bell-count"), null);
+  assert.equal(ui.root.querySelector(".bell-count").textContent, "5");
   await enterCode();
   click(byText(ui.root, "button", "Approve web-03"));
   await settle();
-  assert.equal(ui.root.querySelector(".bell-count").textContent, "3");
-  assert.equal(ui.root.querySelector(".bell").getAttribute("aria-label"), "3 pending enrolments");
-  assert.equal(ui.server.calls.find((entry) => entry.path === "/v1/admin/nodes").query.get("limit"), "1");
+  assert.equal(ui.root.querySelector(".bell-count").textContent, "4");
+  assert.equal(ui.root.querySelector(".bell").getAttribute("aria-label"), "4 pending approvals");
+  assert.equal(ui.server.calls.filter((entry) => entry.path === "/v1/admin/pending").length, 1);
 });
 
 test("the intent lifetime is enforced by the clock without a request", async () => {
@@ -253,8 +253,8 @@ test("removing a node needs the exact typed name and sends it for the server to 
     "GET /v1/admin/nodes/n-web-01": json(200, nodeDetail()),
     "GET /v1/admin/nodes/n-web-01/access": json(200, access()),
     "DELETE /v1/admin/nodes/n-web-01": remove,
-    "GET /v1/admin/nodes": json(200, { nodes: [], next: null, pending_enrolments: 0 }),
-  }, "#/nodes/n-web-01");
+    "GET /v1/web/resources": json(200, { resources: [], counts: { all: 0, server: 0, kubernetes: 0, postgres: 0, tcp: 0 }, next: null, truncated: false }),
+  }, "#/resources/server/n-web-01");
   click(byText(ui.root, "button", "Remove…"));
   const dialog = document.querySelector('[role="dialog"]');
   const confirm = byText(dialog, "button", "Remove web-01");
@@ -273,7 +273,7 @@ test("removing a node needs the exact typed name and sends it for the server to 
   assert.deepEqual(call.body, { confirm_name: "web-01" });
   assert.equal(call.headers["x-jaunt-csrf"], "csrf-token-one");
   assert.equal(document.querySelector('[role="dialog"]'), null);
-  assert.equal(window.location.hash, "#/nodes");
+  assert.equal(window.location.hash, "#/resources");
   assert.match(ui.text(), /Node web-01 was removed\. 2 open sessions were closed\./);
 });
 
@@ -284,7 +284,7 @@ test("a server refusal of the typed name or a node that is already gone stays in
     "GET /v1/admin/nodes/n-web-01": json(200, nodeDetail()),
     "GET /v1/admin/nodes/n-web-01/access": json(200, access()),
     "DELETE /v1/admin/nodes/n-web-01": () => reply.current,
-  }, "#/nodes/n-web-01");
+  }, "#/resources/server/n-web-01");
   click(byText(ui.root, "button", "Remove…"));
   const dialog = document.querySelector('[role="dialog"]');
   type(dialog.querySelector("input"), "web-01");
@@ -364,7 +364,7 @@ test("lifting a user revocation says it also deletes web sessions and API tokens
 });
 
 test("dialogs trap focus, close with Escape, return focus to the opener and make the page inert", async () => {
-  ui = await mount({ ...signedIn(), "GET /v1/admin/nodes/n-web-01": json(200, nodeDetail()), "GET /v1/admin/nodes/n-web-01/access": json(200, access()) }, "#/nodes/n-web-01");
+  ui = await mount({ ...signedIn(), "GET /v1/admin/nodes/n-web-01": json(200, nodeDetail()), "GET /v1/admin/nodes/n-web-01/access": json(200, access()) }, "#/resources/server/n-web-01");
   const opener = byText(ui.root, "button", "Remove…");
   opener.focus();
   click(opener);
@@ -429,12 +429,6 @@ test("leaving the sessions screen stops its refresh timer", async () => {
   assert.equal(ui.server.count("GET", "/v1/admin/sessions"), 1);
 });
 
-test("a node whose certificate is still pending renders a minimal row", async () => {
-  ui = await mount({ ...signedIn(), "GET /v1/admin/nodes": json(200, { nodes: [node({ certificates: { state: "pending" }, connected_since: null, connected: false })], next: null, pending_enrolments: 0 }) }, "#/nodes");
-  click(ui.root.querySelector('button[aria-label="List view"]'));
-  assert.match(ui.text(), /Certificate pending/);
-});
-
 test("a failed refresh leaves Load more and Refresh usable again", async () => {
   const state = { fail: false };
   ui = await mount({
@@ -458,7 +452,7 @@ test("a failed refresh leaves Load more and Refresh usable again", async () => {
 });
 
 test("an open dialog is closed when the route changes, so it cannot act on a stale screen", async () => {
-  ui = await mount({ ...signedIn(), "GET /v1/admin/nodes/n-web-01": json(200, nodeDetail()), "GET /v1/admin/nodes/n-web-01/access": json(200, access()), "GET /v1/admin/audit": json(200, { events: [], next_cursor: null }) }, "#/nodes/n-web-01");
+  ui = await mount({ ...signedIn(), "GET /v1/admin/nodes/n-web-01": json(200, nodeDetail()), "GET /v1/admin/nodes/n-web-01/access": json(200, access()), "GET /v1/admin/audit": json(200, { events: [], next_cursor: null }) }, "#/resources/server/n-web-01");
   click(byText(ui.root, "button", "Remove\u2026"));
   assert.ok(document.querySelector('[role="dialog"]'));
   window.history.replaceState(null, "", "#/audit");
@@ -473,7 +467,7 @@ test("revoking from the node screen without sessions.read stays on the screen wi
     ...signedIn(["nodes.approve", "revocations.write"]),
     "GET /v1/admin/nodes/n-web-01": json(200, nodeDetail()),
     "POST /v1/admin/revocations": json(201, { revocation: revocation({ kind: "node", subject: "n-web-01" }), created: true, terminated_sessions: 2 }),
-  }, "#/nodes/n-web-01");
+  }, "#/resources/server/n-web-01");
   click(byText(ui.root, "button", "Revoke\u2026"));
   const dialog = document.querySelector('[role="dialog"]');
   type(dialog.querySelector("#revoke-reason"), "decommissioned");
@@ -485,7 +479,7 @@ test("revoking from the node screen without sessions.read stays on the screen wi
   box.dispatchEvent(new window.Event("change", { bubbles: true }));
   click(byText(dialog, "button", "Revoke now"));
   await settle();
-  assert.equal(window.location.hash, "#/nodes/n-web-01");
+  assert.equal(window.location.hash, "#/resources/server/n-web-01");
   assert.match(ui.text(), /Revoked\. 2 open sessions were ended\./);
   assert.doesNotMatch(ui.text(), /HTTP 403/);
   assert.equal(ui.server.count("GET", "/v1/admin/nodes/n-web-01"), 2);

@@ -1,4 +1,4 @@
-import { mkdir } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 
 import { chromium } from "playwright";
@@ -6,8 +6,9 @@ import { chromium } from "playwright";
 import { startStub } from "./stub.mjs";
 
 const OUT = (process.env.SCREENSHOT_DIR || fileURLToPath(new URL("../screenshots-out/after/", import.meta.url))).replace(/\/?$/, "/");
-const ALL = ["nodes.approve", "sessions.read", "sessions.terminate", "recordings.read", "revocations.write", "audit.read"];
+const ALL = ["nodes.approve", "sessions.read", "sessions.terminate", "recordings.read", "revocations.write", "audit.read", "policy.read"];
 const WIDTHS = process.env.SMOKE_WIDTHS ? process.env.SMOKE_WIDTHS.split(",").map(Number) : [380, 900, 1440];
+const PAIRS = (process.env.PAIR_DIR || fileURLToPath(new URL("../screenshots-out/r1a/ours/", import.meta.url))).replace(/\/?$/, "/");
 const THEMES = process.env.SMOKE_THEMES ? process.env.SMOKE_THEMES.split(",") : ["light", "dark"];
 
 const TEXT_PAIRS = [
@@ -20,10 +21,11 @@ const TEXT_PAIRS = [
 const NON_TEXT_PAIRS = [["--border-strong", "--bg"], ["--border-strong", "--canvas"], ["--border-strong", "--surface"], ["--border-strong", "--surface-3"], ["--focus", "--bg"], ["--focus", "--canvas"], ["--focus", "--surface"], ["--focus", "--accent-weak"]];
 const TOKENS = Array.from(new Set([...TEXT_PAIRS, ...NON_TEXT_PAIRS].flat()));
 
+const measurements = [];
 let touchChecked = 0;
 const failures = [];
 const report = [];
-const RUN_LIMIT_MS = Number(process.env.SMOKE_RUN_LIMIT_MS || 15 * 60 * 1000);
+const RUN_LIMIT_MS = Number(process.env.SMOKE_RUN_LIMIT_MS || 30 * 60 * 1000);
 
 setTimeout(() => {
   console.error(`the run exceeded ${RUN_LIMIT_MS / 1000} s and was stopped`);
@@ -157,7 +159,7 @@ async function focusRing(page, context) {
 }
 
 
-const FOCUS_KINDS = ["hamburger", "rail-item", "subnav-item", "btn-connect", "tab", "search-input", "switch-input", "icon-btn", "account-btn", "node-name", "link-btn", "menu-item", "brand"];
+const FOCUS_KINDS = ["hamburger", "rail-item", "subnav-item", "btn-connect", "tab", "search-input", "switch-input", "icon-btn", "account-btn", "node-name", "kind-chip", "name", "link-btn", "menu-item", "brand"];
 
 async function activeRing(page) {
   return page.evaluate((kinds) => {
@@ -229,14 +231,45 @@ async function switchTarget(page, context, width) {
   if (width <= 520 && box.width < 43.5) fail(context, `the Advanced switch is ${box.width.toFixed(1)}px wide`);
 }
 
+async function measure(page, screen, context) {
+  const result = await page.evaluate(() => {
+    const sizes = [];
+    const walker = document.createTreeWalker(document.querySelector("main") || document.body, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) {
+      const text = walker.currentNode;
+      const element = text.parentElement;
+      if (!element || text.data.trim() === "" || element.closest("[hidden]") || element.closest(".visually-hidden") || element.closest(".mock-bar")) continue;
+      const style = getComputedStyle(element);
+      const rect = element.getBoundingClientRect();
+      if (style.display === "none" || style.visibility === "hidden" || rect.width === 0) continue;
+      sizes.push(parseFloat(style.fontSize));
+    }
+    const taps = [];
+    if (window.innerWidth <= 520) {
+      for (const target of document.querySelectorAll("main button, main a.btn, main select, main input:not([type=hidden]):not([type=checkbox]):not([type=radio]), main table.data a, main .kind-chip, main summary")) {
+        const rect = target.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0 && !target.closest("[hidden]") && !target.closest(".visually-hidden")) taps.push(Math.round(rect.height * 10) / 10);
+      }
+    }
+    const columns = Array.from(document.querySelectorAll("main table.data thead th")).slice(0, 8).map((cell) => Math.round(cell.getBoundingClientRect().width));
+    const clipped = Array.from(document.querySelectorAll("main .badge, main .chip, main .btn, main .kind")).filter((node) => node.scrollWidth > node.clientWidth + 1 && getComputedStyle(node).overflow !== "visible").length;
+    return { minFont: Math.min(...sizes), under14: sizes.filter((size) => size < 14).length, minTap: taps.length === 0 ? null : Math.min(...taps), tapCount: taps.length, columns, overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth, clipped, height: document.documentElement.scrollHeight };
+  });
+  measurements.push({ screen, context, ...result });
+}
+
 async function shot(page, name, context, checks = {}) {
   await page.waitForTimeout(50);
   await page.screenshot({ path: `${OUT}${context}-${name}.png`, fullPage: checks.fullPage !== false });
+  if (checks.pair) {
+    const [theme, width] = context.split("-");
+    await page.screenshot({ path: `${PAIRS}${checks.pair}-${width}-${theme}.png`, fullPage: checks.fullPage !== false });
+    await measure(page, checks.pair, context);
+  }
   await layoutChecks(page, `${context} ${name}`);
   if (checks.focus !== false) await focusRing(page, `${context} ${name}`);
   report.push(`${context} ${name}`);
 }
-
 
 async function navigationChecks(page, context, width) {
   const drawer = width <= 900;
@@ -304,6 +337,30 @@ async function iconChecks(page, context) {
   }
 }
 
+function pinTargets(stub) {
+  return stub.state.nodes
+    .filter((node) => node.state === "active" && !node.revoked && node.ssh_enabled !== false)
+    .map((node, index) => ({ node: node.name, labels: node.labels, connected: node.connected, pinned: index % 5 === 2, logins: ["deploy", "ops"] }));
+}
+
+async function pinCheck(page, stub, context) {
+  const name = "web-01";
+  const selector = `button.pin-btn[data-pin="${name}"]`;
+  const before = await page.locator("main table.data tbody th .name").allTextContents();
+  if ((await page.getAttribute(selector, "aria-pressed")) !== "false") fail(context, "the pin toggle of web-01 starts pressed");
+  if ((await page.getAttribute(selector, "aria-label")) !== `Pin ${name} to the terminal quick open`) fail(context, "the pin toggle has no readable name");
+  await page.click(selector);
+  await page.waitForSelector(`${selector}[aria-pressed="true"]`);
+  const focused = await page.evaluate(() => document.activeElement && document.activeElement.getAttribute("data-pin"));
+  if (focused !== name) fail(context, "focus left the pin toggle after pinning");
+  if (!stub.state.targets.find((target) => target.node === name).pinned) fail(context, "the pin did not reach the server");
+  const after = await page.locator("main table.data tbody th .name").allTextContents();
+  if (JSON.stringify(before) !== JSON.stringify(after)) fail(context, "pinning changed the order of the list");
+  await page.click(selector);
+  await page.waitForSelector(`${selector}[aria-pressed="false"]`);
+  if (stub.state.targets.find((target) => target.node === name).pinned) fail(context, "the unpin did not reach the server");
+}
+
 async function runMatrix(browser, stub, width, theme) {
   const context = `${theme}-${width}`;
   const browserContext = await browser.newContext({ viewport: { width, height: width < 600 ? 800 : 900 }, colorScheme: theme, deviceScaleFactor: 1 });
@@ -311,7 +368,8 @@ async function runMatrix(browser, stub, width, theme) {
   const problems = [];
   page.on("console", (message) => {
     const optional = /\/v1\/(web\/terminal\/(targets|recent|limits)|client-config)$/.test(message.location().url || "") && /status of 404/.test(message.text());
-    if (message.type() === "error" && !optional && !/status of (401|429)/.test(message.text())) problems.push("console: " + message.text());
+    const refused = /\/v1\/web\/resources/.test(message.location().url || "") && /status of 500/.test(message.text());
+    if (message.type() === "error" && !optional && !refused && !/status of (401|429)/.test(message.text())) problems.push("console: " + message.text());
   });
   page.on("pageerror", (error) => problems.push("pageerror: " + error.message));
   if (process.env.SMOKE_VERBOSE_ICONS) page.on("response", (reply) => /brand|favicon/.test(reply.url()) && console.log(`${context} network ${reply.status()} ${reply.url()} ${reply.headers()["content-type"]}`));
@@ -321,6 +379,7 @@ async function runMatrix(browser, stub, width, theme) {
     });
   });
 
+  stub.setTargets(pinTargets(stub));
   await page.goto(stub.origin + "/");
   await page.waitForSelector("a.btn-primary");
   await tokenContrast(page, context);
@@ -329,45 +388,61 @@ async function runMatrix(browser, stub, width, theme) {
 
   await page.click("a.btn-primary");
   await page.waitForSelector(".rail a", { state: "attached" });
-  await page.waitForSelector(".node-card");
-  if (!page.url().endsWith("#/nodes")) fail(context, "sign-in did not land on the nodes screen: " + page.url());
-  await shot(page, "nodes", context);
+  await page.waitForSelector("table.data tbody tr");
+  if (!page.url().endsWith("#/resources")) fail(context, "sign-in did not land on the resources screen: " + page.url());
+  await page.waitForSelector("button.pin-btn");
+  await shot(page, "resources", context, { pair: "1-resources" });
+  await pinCheck(page, stub, context);
   await navigationChecks(page, context, width);
   await switchTarget(page, context, width);
   const wide = width > 900;
-  await walkTabOrder(page, context + " nodes", ["search-input", "switch-input", "tab", "btn-connect", "node-name", "icon-btn", "account-btn", ...(wide ? ["rail-item", "subnav-item"] : ["hamburger"])]);
+  await walkTabOrder(page, context + " resources", ["search-input", "switch-input", "kind-chip", "btn-connect", "name", "icon-btn", "account-btn", ...(wide ? ["rail-item", "subnav-item"] : ["hamburger"])]);
   await walkMenu(page, context + " connect menu");
 
-  await page.click("button[aria-label='List view']");
-  await page.waitForSelector(".node-row");
-  await shot(page, "nodes-list", context);
-  await page.click("button[aria-label='Grid view']");
-  await page.waitForSelector(".node-card");
-
-  await page.click(".node-card .link-btn");
-  await page.click(".node-card button[aria-label^='Connect to']");
+  await page.click("table.data tbody tr:has(a.name:text-is('analytics')) .btn-connect");
   await page.waitForSelector(".menu");
-  await shot(page, "nodes-connect-menu", context, { focus: false, fullPage: false });
+  await shot(page, "resources-connect-database", context, { focus: false, fullPage: false });
+  await page.keyboard.press("Escape");
+  await page.click("table.data tbody tr:has(a.name:text-is('prod-eu')) .btn-connect");
+  await page.waitForSelector(".menu");
+  await shot(page, "resources-connect-kubernetes", context, { focus: false, fullPage: false });
+  await page.keyboard.press("Escape");
+  await page.click("table.data tbody tr:has(a.name:text-is('internal-wiki')) .btn-connect");
+  await page.waitForSelector(".menu");
+  await shot(page, "resources-connect-tcp", context, { focus: false, fullPage: false });
   await page.keyboard.press("Escape");
   stub.setTargets([{ node: "web-01", labels: {}, connected: true, logins: ["deploy", "root"] }]);
-  await page.goto(stub.origin + "/#/nodes?sort=recent");
   await page.reload();
-  await page.waitForSelector(".node-card");
+  await page.waitForSelector("table.data tbody tr");
   await page.waitForTimeout(150);
-  await page.click(".node-card:has(a.node-name:text-is('web-01')) button[aria-label^='Connect to']");
+  await page.click("table.data tbody tr:has(a.name:text-is('web-01')) .btn-connect");
   await page.waitForSelector(".menu [role=menuitem]:has-text('deploy')");
-  await shot(page, "nodes-connect-targets", context, { focus: false, fullPage: false });
+  await shot(page, "resources-connect-server", context, { focus: false, fullPage: false });
   await page.keyboard.press("Escape");
   stub.setTargets(null);
 
-  await page.goto(stub.origin + "/#/nodes?q=web");
-  await page.waitForSelector(".node-card");
+  await page.click(".kind-chip:has-text('Databases')");
+  await page.waitForSelector("table.data tbody tr");
+  await shot(page, "resources-databases", context);
+  await page.goto(stub.origin + "/#/resources?q=web");
+  await page.waitForSelector("table.data tbody tr");
   await page.click(".switch-field");
   await page.waitForSelector(".advanced:not([hidden])");
-  await shot(page, "nodes-advanced", context);
-  await page.goto(stub.origin + "/#/nodes?tab=pending");
-  await page.waitForSelector(".empty");
-  await shot(page, "nodes-pending", context);
+  await shot(page, "resources-advanced", context);
+  await page.goto(stub.origin + "/#/resources?state=pending");
+  await page.waitForSelector("table.data tbody tr");
+  await shot(page, "resources-pending", context);
+  for (const prefix of ["%3Cimg", "xxxxxxxx"]) {
+    await page.goto(stub.origin + "/#/resources?q=" + prefix);
+    await page.waitForSelector("table.data tbody tr");
+    await shot(page, "resources-hostile-" + (prefix === "xxxxxxxx" ? "long" : "markup"), context);
+  }
+  await page.goto(stub.origin + "/#/nodes?q=web&label=env%3Aprod");
+  await page.waitForSelector("table.data tbody tr");
+  if (!page.url().endsWith("#/resources?kind=server&q=web&label=env%3Aprod")) fail(context, "the old nodes address did not redirect: " + page.url());
+  await page.goto(stub.origin + "/#/nodes/n-1");
+  await page.waitForSelector(".kv");
+  if (!page.url().endsWith("#/resources/server/n-1")) fail(context, "the old node address did not redirect: " + page.url());
   await page.goto(stub.origin + "/#/terminal");
   await page.waitForSelector(".empty");
   await shot(page, "terminal", context);
@@ -375,13 +450,11 @@ async function runMatrix(browser, stub, width, theme) {
   await page.waitForSelector(".menu");
   await shot(page, "account-menu", context, { focus: false, fullPage: false });
   await page.keyboard.press("Escape");
-  await page.goto(stub.origin + "/#/nodes");
-  await page.waitForSelector(".node-card");
-
-  await page.goto(stub.origin + "/#/nodes/n-1");
+  await page.goto(stub.origin + "/#/resources/server/n-3");
   await page.waitForSelector(".kv");
-  await page.waitForSelector(".access-table, section[aria-label='Who can reach this node'] table");
-  await shot(page, "node", context);
+  await page.waitForSelector("section[aria-label='Who can reach this server'] table");
+  await page.waitForSelector("section[aria-label='Services on this server'] table");
+  await shot(page, "server", context, { pair: "2-server" });
 
   await page.click("button:has-text('Remove…')");
   await page.waitForSelector("[role=dialog]");
@@ -392,12 +465,50 @@ async function runMatrix(browser, stub, width, theme) {
   const trapped = await page.evaluate(() => document.querySelector("[role=dialog]").contains(document.activeElement));
   if (!trapped) fail(context, "focus left the open dialog");
   await shot(page, "remove-dialog", context, { focus: false });
-  await page.fill("[role=dialog] input[type=text]", "web-01");
-  const enabled = await page.isEnabled("[role=dialog] button:has-text('Remove web-01')");
+  await page.fill("[role=dialog] input[type=text]", "db-01");
+  const enabled = await page.isEnabled("[role=dialog] button:has-text('Remove db-01')");
   if (!enabled) fail(context, "typed node name did not enable the confirm button");
   await page.keyboard.press("Escape");
   const closed = await page.evaluate(() => document.querySelector("[role=dialog]") === null);
   if (!closed) fail(context, "Escape did not close the dialog");
+
+  await page.goto(stub.origin + "/#/resources/service/s-lk-3");
+  await page.waitForSelector(".panel-accent");
+  await page.waitForSelector("section[aria-label='Who can reach this database'] table");
+  await shot(page, "service-database", context, { pair: "2b-database" });
+  await page.click("button:has-text('Edit labels, then approve')");
+  await page.waitForSelector(".panel-accent .label-rows");
+  await shot(page, "service-database-edit", context);
+  await page.click("button:has-text('Remove…')");
+  await page.waitForSelector("[role=dialog]");
+  await page.fill("[role=dialog] input[type=text]", "lk-ru-pr");
+  if (await page.isEnabled("[role=dialog] button:has-text('Remove lk-ru-prod')")) fail(context, "a partial name enabled the remove button");
+  await shot(page, "service-remove-dialog", context, { focus: false, pair: "2e-remove-confirm" });
+  await page.keyboard.press("Escape");
+  await page.click("button:has-text('Reject change…')");
+  await page.waitForSelector("[role=dialog]");
+  await shot(page, "service-reject-change-dialog", context, { focus: false });
+  await page.keyboard.press("Escape");
+
+  await page.goto(stub.origin + "/#/resources/service/s-prod-eu");
+  await page.waitForSelector(".facts-wide");
+  await page.waitForSelector("section[aria-label='Who can reach this cluster'] table");
+  await shot(page, "service-kubernetes", context, { pair: "2c-kubernetes" });
+
+  await page.goto(stub.origin + "/#/resources/service/s-grafana");
+  await page.waitForSelector(".subject");
+  await page.waitForSelector("section[aria-label='Who will reach it with these labels'] table");
+  await shot(page, "service-review", context, { pair: "2d-tcp-review" });
+  await page.click("button:has-text('Reject request…')");
+  await page.waitForSelector("[role=dialog]");
+  await shot(page, "service-reject-dialog", context, { focus: false, pair: "2f-reject-confirm" });
+  await page.keyboard.press("Escape");
+  await page.goto(stub.origin + "/#/resources/service/s-metabase");
+  await page.waitForSelector(".subject");
+  await shot(page, "service-review-name-taken", context);
+  await page.goto(stub.origin + "/#/resources/service/s-hostile");
+  await page.waitForSelector(".facts-wide");
+  await shot(page, "service-hostile", context);
 
   const code = await stub.enrol("web-" + context, { env: "prod", team: "web" });
   await page.goto(stub.origin + "/#/approve");
@@ -434,12 +545,50 @@ async function runMatrix(browser, stub, width, theme) {
   await shot(page, "audit-drawer", context, { focus: false });
   await page.keyboard.press("Escape");
 
+  await page.goto(stub.origin + "/#/resources/service/s-flow-approve");
+  await page.waitForSelector(".subject");
+  await page.click("button:has-text('Approve flow-approve')");
+  await page.waitForSelector("text=flow-approve is approved");
+  if (!page.url().endsWith("#/resources/service/s-flow-approve")) fail(context, "approving left the address at " + page.url());
+  await shot(page, "service-approved", context);
+  await page.goto(stub.origin + "/#/resources/service/s-flow-reject");
+  await page.waitForSelector(".subject");
+  await page.click("button:has-text('Reject request…')");
+  await page.waitForSelector("[role=dialog]");
+  await page.click("[role=dialog] button:has-text('Reject request')");
+  await page.waitForSelector("text=flow-reject was rejected");
+  if (!page.url().endsWith("#/resources")) fail(context, "rejecting a new request left the address at " + page.url());
+  await page.goto(stub.origin + "/#/resources/service/s-flow-remove");
+  await page.waitForSelector(".facts-wide");
+  await page.click("button:has-text('Remove…')");
+  await page.waitForSelector("[role=dialog]");
+  await page.fill("[role=dialog] input[type=text]", "flow-remove");
+  await page.click("[role=dialog] button:has-text('Remove flow-remove')");
+  await page.waitForSelector("text=flow-remove was removed");
+  if (!page.url().endsWith("#/resources")) fail(context, "removing a service left the address at " + page.url());
+  stub.resetServices();
+
   const original = stub.state.nodes;
+  const originalServices = stub.state.services;
   stub.setNodes([]);
-  await page.goto(stub.origin + "/#/nodes");
-  await page.waitForSelector("text=No nodes yet");
-  await shot(page, "nodes-empty", context);
+  stub.setServices([]);
+  await page.goto(stub.origin + "/#/resources");
+  await page.reload();
+  await page.waitForSelector("text=Nothing to reach yet");
+  await shot(page, "resources-empty", context, { pair: "1c-resources-empty" });
+  await page.goto(stub.origin + "/#/resources?kind=postgres");
+  await page.waitForSelector("text=No databases yet");
+  await shot(page, "resources-empty-kind", context);
+  await page.goto(stub.origin + "/#/resources?q=billing&kind=tcp&label=env%3Aprod");
+  await page.waitForSelector("text=Nothing matches these filters");
+  await shot(page, "resources-empty-filtered", context);
   stub.setNodes(original);
+  stub.setServices(originalServices);
+  stub.failResources(true);
+  await page.goto(stub.origin + "/#/resources");
+  await page.waitForSelector("text=The list of resources could not be loaded");
+  await shot(page, "resources-error", context, { pair: "1d-resources-states" });
+  stub.failResources(false);
 
   stub.limitLookups(true);
   await page.goto(stub.origin + "/#/approve");
@@ -471,17 +620,54 @@ async function runForbidden(browser, width, theme) {
   await page.goto(stub.origin + "/");
   await page.click("a.btn-primary");
   await page.waitForSelector(".rail a", { state: "attached" });
-  await page.goto(stub.origin + "/#/nodes");
+  await page.goto(stub.origin + "/#/resources/server/n-1");
   await page.waitForSelector("text=Not allowed");
   const links = await page.$$eval(".rail a", (nodes) => nodes.map((node) => node.getAttribute("href")));
-  if (links.join() !== "#/sessions,#/terminal,#/revocations") fail(context, "navigation shows " + links.join());
+  if (links.join() !== "#/resources,#/sessions,#/terminal,#/revocations") fail(context, "navigation shows " + links.join());
   await shot(page, "forbidden", context);
+  await browserContext.close();
+  await stub.close();
+}
+
+async function runPerson(browser, width, theme) {
+  const context = `${theme}-${width}`;
+  const stub = await startStub({ permissions: [] });
+  stub.setTargets(pinTargets(stub));
+  const browserContext = await browser.newContext({ viewport: { width, height: width < 600 ? 800 : 900 }, colorScheme: theme, deviceScaleFactor: 1 });
+  const page = await browserContext.newPage();
+  const problems = [];
+  page.on("console", (message) => {
+    const optional = /\/v1\/(web\/terminal\/(targets|recent|limits)|client-config)$/.test(message.location().url || "") && /status of 404/.test(message.text());
+    if (message.type() === "error" && !optional && !/status of 401/.test(message.text())) problems.push("console: " + message.text());
+  });
+  page.on("pageerror", (error) => problems.push("pageerror: " + error.message));
+  await page.goto(stub.origin + "/");
+  await page.click("a.btn-primary");
+  await page.waitForSelector(".rail a", { state: "attached" });
+  await page.goto(stub.origin + "/#/resources");
+  await page.waitForSelector("table.data tbody tr");
+  const text = await page.evaluate(() => document.querySelector("main").textContent);
+  if (/192\.0\.2\.|Add new|Review|Lives on/.test(text)) fail(context, "the person's list shows administrator details");
+  if (await page.evaluate(() => document.querySelectorAll("table.data tbody th a").length) > 0) fail(context, "the person's list links names to pages that are not theirs");
+  await page.waitForSelector("button.pin-btn");
+  await shot(page, "resources-person", context, { pair: "1b-resources-user" });
+  await page.click("table.data tbody tr:has(.name:text-is('lk-ru-prod')) .btn-connect");
+  await page.waitForSelector(".menu");
+  await shot(page, "resources-person-menu", context, { focus: false, fullPage: false });
+  await page.keyboard.press("Escape");
+  stub.setNodes([]);
+  stub.setServices([]);
+  await page.reload();
+  await page.waitForSelector("text=No resources available to you");
+  await shot(page, "resources-person-empty", context);
+  for (const problem of problems) fail(context, problem);
   await browserContext.close();
   await stub.close();
 }
 
 async function main() {
   await mkdir(OUT, { recursive: true });
+  await mkdir(PAIRS, { recursive: true });
   const stub = await startStub({ permissions: ALL });
   const browser = await chromium.launch();
   try {
@@ -489,6 +675,7 @@ async function main() {
       for (const width of WIDTHS) {
         await runMatrix(browser, stub, width, theme);
         await runForbidden(browser, width, theme);
+        await runPerson(browser, width, theme);
       }
     }
   } finally {
@@ -497,6 +684,7 @@ async function main() {
   }
   console.log(`screens checked: ${report.length}, touch targets measured: ${touchChecked}`);
   console.log(`screenshots: ${OUT}`);
+  await writeFile(PAIRS + "../measurements-ours.json", JSON.stringify(measurements, null, 1));
   if (failures.length > 0) {
     console.error(`${failures.length} failure(s):`);
     for (const entry of failures) console.error(" - " + entry);

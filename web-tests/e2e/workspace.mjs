@@ -340,44 +340,50 @@ async function contract(page, context) {
 }
 
 async function pinFlow(page, context) {
-  await page.goto(`${ORIGIN}/#/nodes`);
-  await page.waitForSelector(".node-name");
+  await page.goto(`${ORIGIN}/#/resources?kind=server`);
+  await page.waitForSelector("table.data tbody tr");
   const pin = page.locator(`button.pin-btn[data-pin="${SECOND_NODE}"]`);
   if ((await pin.getAttribute("aria-pressed")) === "true") {
     await pin.click();
     await page.waitForSelector(`button.pin-btn[data-pin="${SECOND_NODE}"][aria-pressed="false"]`);
   }
+  const before = await page.locator("main table.data tbody th .name").allTextContents();
   await pin.click();
   await page.waitForSelector(`button.pin-btn[data-pin="${SECOND_NODE}"][aria-pressed="true"]`);
+  const label = await pin.getAttribute("aria-label");
+  if (label !== `Unpin ${SECOND_NODE} from the terminal quick open`) {
+    fail(context, `the pin toggle is named ${JSON.stringify(label)} after pinning`);
+  }
   await page.reload();
-  await page.waitForSelector(".node-name");
-  const names = await page.locator("main .node-name").allTextContents();
-  if (names[0] !== SECOND_NODE) {
-    fail(context, `after the reload the first node is ${JSON.stringify(names[0])}, expected the pinned ${SECOND_NODE}: ${JSON.stringify(names)}`);
+  await page.waitForSelector("table.data tbody tr");
+  const again = page.locator(`button.pin-btn[data-pin="${SECOND_NODE}"]`);
+  if ((await again.getAttribute("aria-pressed")) !== "true") {
+    fail(context, "the pin did not survive a reload");
   }
-  if ((await page.locator("h2:has-text('Pinned')").count()) === 0) {
-    fail(context, "the Nodes page has no Pinned section after the reload");
+  const names = await page.locator("main table.data tbody th .name").allTextContents();
+  if (JSON.stringify(names) !== JSON.stringify(before)) {
+    fail(context, `pinning changed the order of the list: ${JSON.stringify(before)} then ${JSON.stringify(names)}`);
   }
-  await shot(page, context, "nodes-pinned");
+  await shot(page, context, "resources-pinned");
   await page.locator(`button[aria-label="Connect to ${FIRST_NODE}"]`).click();
   const menu = page.locator("[role=menu]");
   await menu.waitFor();
   if ((await menu.locator(`[role=menuitem]:has-text("${LOGIN}")`).count()) === 0) {
     fail(context, `the Connect menu of ${FIRST_NODE} has no ${LOGIN} item`);
   }
-  await shot(page, context, "nodes-connect-menu");
+  await shot(page, context, "resources-connect-menu");
   await page.keyboard.press("Escape");
 }
 
 async function unpin(page) {
-  await page.goto(`${ORIGIN}/#/nodes`);
-  await page.waitForSelector(".node-name");
+  await page.goto(`${ORIGIN}/#/resources?kind=server`);
+  await page.waitForSelector("table.data tbody tr");
   await page.locator(`button.pin-btn[data-pin="${SECOND_NODE}"]`).click();
   await page.waitForSelector(`button.pin-btn[data-pin="${SECOND_NODE}"][aria-pressed="false"]`);
   await page.reload();
-  await page.waitForSelector(".node-name");
-  if ((await page.locator("h2:has-text('Pinned')").count()) !== 0) {
-    throw new Error("the Pinned section is still there after the unpin and a reload");
+  await page.waitForSelector("table.data tbody tr");
+  if ((await page.locator(`button.pin-btn[data-pin="${SECOND_NODE}"]`).getAttribute("aria-pressed")) !== "false") {
+    throw new Error("the pin is still set after the unpin and a reload");
   }
 }
 
@@ -511,21 +517,27 @@ async function recentFlow(session, context, expected) {
   const refreshed = page.waitForResponse((response) => response.url().includes("/v1/web/terminal/recent"));
   await page.goto(`${ORIGIN}/#/terminal`);
   await refreshed;
-  await page.goto(`${ORIGIN}/#/nodes`);
-  await page.waitForSelector(".node-name");
-  const recent = await page.locator("button.recent-btn .mono").allTextContents();
+  const reply = await apiGet(page, "/v1/web/terminal/recent");
+  const recent = Array.isArray(reply.body) ? reply.body.map((pair) => `${pair.login}@${pair.node}`) : [];
   for (const pair of expected) {
     if (!recent.includes(pair)) {
       fail(context, `the recent terminals ${JSON.stringify(recent)} lack ${pair}`);
     }
   }
-  await shot(page, context, "nodes-recent");
-  await page.locator(`button.recent-btn:has(.mono:text-is("${LOGIN}@${FIRST_NODE}"))`).click();
+  await page.goto(`${ORIGIN}/#/resources?kind=server`);
+  await page.waitForSelector("table.data tbody tr");
+  await page.locator(`button[aria-label="Connect to ${FIRST_NODE}"]`).click();
+  const lastUsed = await page.locator(`[role=menuitem]:has-text("${LOGIN}") .menu-meta`).count();
+  if (lastUsed === 0) {
+    fail(context, `the Connect menu of ${FIRST_NODE} does not mark ${LOGIN} as last used`);
+  }
+  await shot(page, context, "resources-last-used");
+  await page.locator(`[role=menuitem]:has-text("${LOGIN}")`).first().click();
   await page.waitForSelector(".term-pane:not([hidden]) .term-host canvas", { timeout: WAIT_MS });
   await waitConnected(page);
   const tabs = await tabState(page);
   if (!tabs.some((tab) => tab.label === `${LOGIN}@${FIRST_NODE}` && tab.selected)) {
-    fail(context, `a recent terminal did not open a selected tab: ${JSON.stringify(tabs)}`);
+    fail(context, `the Connect menu did not open a selected tab: ${JSON.stringify(tabs)}`);
   }
 }
 

@@ -1,5 +1,5 @@
 import { createApi } from "./api.js";
-import { el, replace } from "./dom.js";
+import { el, encodeSegment, replace } from "./dom.js";
 import { closeRouteDialogs, openDialog } from "./dialog.js";
 import { renderForbidden, renderNotFound, renderProblem } from "./errors.js";
 import { S } from "./strings.js";
@@ -11,20 +11,43 @@ import { createWorkspace } from "./terminal/workspace.js";
 import { button } from "./ui.js";
 import { auditView } from "./views/audit.js";
 import { approveView } from "./views/approve.js";
-import { nodeView } from "./views/nodes.js";
-import { nodesView } from "./views/nodes-list.js";
+import { serverView } from "./views/server.js";
+import { resourcesView } from "./views/resources.js";
+import { serviceView } from "./views/service.js";
 import { revocationsView } from "./views/revocations.js";
 import { renderSignIn, loginHref } from "./views/signin.js";
 import { sessionView, sessionsView } from "./views/sessions.js";
 import { terminalView } from "./views/terminal.js";
 
-const PENDING_MAX_AGE_MS = 60000;
-const NODES_PAGE = (query) => (query.get("tab") === "pending" ? "pending" : "nodes");
+const PENDING_MIN_MS = 10000;
+const PENDING_POLL_MS = 30000;
+const PENDING_PATH = "/v1/admin/pending";
+
+function nodesRedirect(_params, query) {
+  if (query.get("tab") === "pending") {
+    return { path: "/approve", query: {} };
+  }
+  return { path: "/resources", query: { kind: "server", q: query.get("q"), label: query.getAll("label"), state: query.get("state") === "removed" ? "removed" : "" } };
+}
+
+function nodeRedirect([id]) {
+  return { path: "/resources/server/" + encodeSegment(id), query: {} };
+}
+
+function readPending(body) {
+  if (!body || !Number.isInteger(body.enrolments) || !Number.isInteger(body.services) || body.enrolments < 0 || body.services < 0) {
+    return null;
+  }
+  return { enrolments: body.enrolments, services: body.services };
+}
 
 const ROUTES = [
-  { pattern: /^\/nodes$/, view: nodesView, permission: "nodes.approve", area: "nodes", page: NODES_PAGE, title: S.titles.nodes, reportsPending: true },
-  { pattern: /^\/nodes\/([^/]+)$/, view: nodeView, permission: "nodes.approve", area: "nodes", page: () => "nodes", title: S.titles.nodes },
-  { pattern: /^\/approve$/, view: approveView, permission: "nodes.approve", area: "nodes", page: () => "approve", title: S.titles.approve, reportsPending: true },
+  { pattern: /^\/resources$/, view: resourcesView, permission: null, area: "resources", page: () => "resources", title: S.titles.resources },
+  { pattern: /^\/resources\/server\/([^/]+)$/, view: serverView, permission: "nodes.approve", area: "resources", page: () => "resources", title: S.titles.resources },
+  { pattern: /^\/resources\/service\/([^/]+)$/, view: serviceView, permission: "nodes.approve", area: "resources", page: () => "resources", title: S.titles.resources },
+  { pattern: /^\/nodes$/, redirect: nodesRedirect, area: "resources", page: () => "resources", title: S.titles.resources },
+  { pattern: /^\/nodes\/([^/]+)$/, redirect: nodeRedirect, area: "resources", page: () => "resources", title: S.titles.resources },
+  { pattern: /^\/approve$/, view: approveView, permission: "nodes.approve", area: "resources", page: () => "approvals", title: S.titles.approve },
   { pattern: /^\/sessions$/, view: sessionsView, permission: "sessions.read", area: "sessions", page: () => "sessions", title: S.titles.sessions },
   { pattern: /^\/sessions\/([^/]+)$/, view: sessionView, permission: "sessions.read", area: "sessions", page: () => "sessions", title: S.titles.sessions },
   { pattern: /^\/revocations$/, view: revocationsView, permission: "sessions.read", area: "access", page: () => "revocations", title: S.titles.revocations },
@@ -70,7 +93,7 @@ function hashFor(path, query) {
 }
 
 export function start(root) {
-  const state = { session: null, wasSignedIn: false, token: 0, cleanups: [], expiredDialog: null, shell: null, active: true, counts: {}, current: { area: null, page: null }, pendingAt: 0 };
+  const state = { session: null, wasSignedIn: false, token: 0, cleanups: [], expiredDialog: null, shell: null, active: true, counts: {}, current: { area: null, page: null }, pending: null, pendingAt: 0, pendingStopped: false, pendingBlockedUntil: 0, pendingBusy: null, pendingTimer: null };
 
   const api = createApi({
     onUnauthorized: () => showExpired(),
@@ -160,8 +183,17 @@ export function start(root) {
       },
     });
     state.counts = {};
+    state.pending = null;
     state.pendingAt = 0;
+    state.pendingStopped = false;
+    state.pendingBlockedUntil = 0;
     state.current = { area: null, page: null };
+    stopPendingTimer();
+    state.pendingTimer = setInterval(() => {
+      if (!document.hidden) {
+        refreshPending();
+      }
+    }, PENDING_POLL_MS);
     refreshNav();
   }
 
@@ -172,23 +204,54 @@ export function start(root) {
     state.shell.handle.update(currentModel());
   }
 
-  async function loadPending() {
-    if (!hasPermission(state.session, "nodes.approve") || !state.shell) {
+  function stopPendingTimer() {
+    if (state.pendingTimer !== null) {
+      clearInterval(state.pendingTimer);
+      state.pendingTimer = null;
+    }
+  }
+
+  function publishPending() {
+    state.counts.pending = state.pending ? state.pending.enrolments + state.pending.services : 0;
+    refreshNav();
+  }
+
+  function refreshPending() {
+    if (state.pendingBusy !== null) {
+      return state.pendingBusy;
+    }
+    const now = Date.now();
+    if (!state.shell || state.pendingStopped || !hasPermission(state.session, "nodes.approve") || now - state.pendingAt < PENDING_MIN_MS || now < state.pendingBlockedUntil) {
+      return Promise.resolve(state.pending);
+    }
+    state.pendingAt = now;
+    state.pendingBusy = (async () => {
+      try {
+        const pending = readPending(await api.get(PENDING_PATH));
+        if (state.shell && pending !== null) {
+          state.pending = pending;
+          publishPending();
+        }
+      } catch (error) {
+        if (error.status === 401 || error.status === 403) {
+          state.pendingStopped = true;
+        } else if (error.status === 429) {
+          state.pendingBlockedUntil = Date.now() + (error.retryAfter || 60) * 1000;
+        }
+      } finally {
+        state.pendingBusy = null;
+      }
+      return state.pending;
+    })();
+    return state.pendingBusy;
+  }
+
+  function adjustPending({ enrolments = 0, services = 0 }) {
+    if (!state.shell || state.pending === null) {
       return;
     }
-    state.pendingAt = Date.now();
-    try {
-      const page = await api.get("/v1/admin/nodes", { limit: 1 });
-      if (state.shell && Number.isInteger(page.pending_enrolments)) {
-        state.counts.nodes = page.pending_enrolments;
-        refreshNav();
-      }
-    } catch (error) {
-      if (error.status === 401) {
-        return;
-      }
-      state.pendingAt = 0;
-    }
+    state.pending = { enrolments: Math.max(0, state.pending.enrolments + enrolments), services: Math.max(0, state.pending.services + services) };
+    publishPending();
   }
 
   async function signOutNow() {
@@ -201,6 +264,7 @@ export function start(root) {
       }
     }
     api.forget();
+    stopPendingTimer();
     runCleanups();
     state.session = null;
     state.wasSignedIn = false;
@@ -233,17 +297,15 @@ export function start(root) {
       if (state.token !== mine || !state.active) {
         return;
       }
-      if (connect.terminalEnabled() !== false) {
-        go("/terminal", null, { replace: true });
-        return;
-      }
-      state.current = { area: null, page: null };
-      refreshNav();
-      document.title = S.titles.notAllowed + " · " + S.product;
-      renderForbidden(view, { session: state.session, permission: null, path: null });
+      go(connect.terminalEnabled() !== false ? "/terminal" : "/resources", null, { replace: true });
       return;
     }
     const matched = matchRoute(path);
+    if (matched && matched.route.redirect) {
+      const target = matched.route.redirect(matched.params, query);
+      go(target.path, target.query, { replace: true });
+      return;
+    }
     view.replaceChildren();
     if (!matched) {
       state.current = { area: null, page: null };
@@ -279,23 +341,18 @@ export function start(root) {
       setTitle: (text) => {
         document.title = text + " · " + S.product;
       },
-      navCount: (id) => state.counts[id],
+      pending: () => state.pending,
+      refreshPending,
+      adjustPending,
       connect,
-      setNavCount: (id, count) => {
-        if (!state.shell) {
-          return;
-        }
-        state.counts[id] = count;
-        refreshNav();
-      },
       onCleanup: (cleanup) => state.cleanups.push(cleanup),
       announce: (text) => {
         state.shell.live.textContent = text;
       },
     };
     main.setAttribute("aria-busy", "true");
-    if (!route.reportsPending && Date.now() - state.pendingAt > PENDING_MAX_AGE_MS && !document.hidden) {
-      loadPending();
+    if (!document.hidden) {
+      refreshPending();
     }
     try {
       await route.view(ctx);
@@ -347,16 +404,28 @@ export function start(root) {
     await render();
   }
 
+  function onVisibility() {
+    if (!document.hidden) {
+      refreshPending();
+    }
+  }
+
   window.addEventListener("hashchange", onHashChange);
+  document.addEventListener("visibilitychange", onVisibility);
   root.addEventListener("click", onLinkClick);
   const booted = boot();
 
   return {
     ready: booted,
     stop() {
+      if (!state.active) {
+        return;
+      }
       state.active = false;
       window.removeEventListener("hashchange", onHashChange);
+      document.removeEventListener("visibilitychange", onVisibility);
       root.removeEventListener("click", onLinkClick);
+      stopPendingTimer();
       runCleanups();
       if (state.shell) {
         state.shell.workspace.destroy();
