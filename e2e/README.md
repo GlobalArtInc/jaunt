@@ -145,7 +145,8 @@ The scenario does not restart the agent after the approval: it polls through the
 ## Kubernetes
 
 `just e2e-kube` (`python3 e2e/run.py --kube debian:13`, also written `--only kube`) runs `enrol`, `logins` and then `scenarios/kube.py` (with `kube_kit.py`,
-`kube_exec.py`, `kube_pin.py`, `kube_flow.py`, `kube_streams.py` and `kube_edge.py`): real `kubectl` through the gate and the
+`kube_exec.py`, `kube_pin.py`, `kube_flow.py`, `kube_streams.py`, `kube_edge.py` and, for the console's pod terminal, `kube_web.py`, `kube_web_kit.py`, `kube_web_term.py`,
+`kube_web_refuse.py`, `kube_web_ops.py` and `kube_web_off.py`): real `kubectl` through the gate and the
 agent of a chart installed in a real k3s. It needs a rootful engine that also runs the e2e containers (see
 `E2E_PODMAN_CONNECTION` above), `helm` and `curl` in `PATH`, and 5 to 6 minutes after the images and the Linux binaries are cached (a cold build, the k3s image and the base images come on top). The scenario is
 not in `SCENARIOS`: `just e2e` does not run it, and CI runs it in its own job `e2e-kube`.
@@ -201,6 +202,72 @@ What the scenario checks, in order (every step asserts what the user sees and wh
     audit trail, the jauntd log, the whole log of the agent pod and the edge log, which must hold `kube.exec.end` (the agent log: `recording_stored`) to count as scanned;
     the same for the service account token read from the agent pod, the impersonation headers and the secret patterns. A sweep of
     ERROR lines in the jauntd log and the agent log follows. The pod is deleted only after this check.
+
+### The console's pod terminal
+
+`kube_web.py` and its helper files run right after the interactive `kubectl exec` (while the two quiet streams of dave are open), and `kube_web_off.py` runs
+last. They drive the console the way a browser does, through the edge on 443, against the real gate, the real agent in the pod and the real API server of k3s.
+The people sign in with `stand.web_login` (alice twice, so a ticket of another web session of the same user exists; bob, carol and dave once).
+
+The client is `stand/webws.py`, on the Python standard library only, copied into the `client` container by `stand/webdrive.py` and started once per signed-in
+session. It reads the cookie jar that `web_login` wrote, sends the CSRF header on `POST`, opens the terminal WebSocket over TLS with an `Origin` and the
+subprotocols `jaunt-terminal.v1, jaunt-ticket.<ticket>`, sends masked frames, answers pings, sends and receives the close handshake, and prints every message and
+every close as a JSON line the moment it arrives. The host side stamps each line with its own monotonic clock, which is how the revocation time is measured.
+The class `http.web_terminal` gives one address 30 requests at once and 30 a minute for everything under `/v1/web/kube`, and every browser of the stand shares the
+address of the TLS edge; when the console answers 429 with `Retry-After` the client waits that long and tries again (three times at most), and the hygiene step
+prints how often and how long, and fails above 20 waits or 40 s in all (runs on the Mac needed 5 to 11 waits and 9.5 to 21.5 s). A 429 without `Retry-After` (the `limit` of open terminals) is never retried.
+
+What the steps check, each with what the user sees and what the audit trail records:
+
+1. `GET /v1/web/kube/clusters`: alice and dave see the cluster with its labels, `connected: true`, their Kubernetes user and `recording` (`output` for alice,
+   `full` for dave, because only dave's role has `recordInput`), carol sees hers, bob sees `[]`, no session is a 401, and an audit step shows that the calls
+   connected nothing (no `cert.x509.issued` with `origin: web`, no `kube.session.start`) while the listing of namespaces right after did.
+2. `POST namespaces`: alice gets the sorted namespaces and `exec_supported: true`, with exactly one new `cert.x509.issued` with `origin: web`; carol, whose RBAC has
+   no `list namespaces`, gets `namespaces: null`. An unknown cluster and a cluster bob has no role for, and a Kubernetes user the policy does not give, are all
+   403 `denied` of the same shape and length, with a `terminal.kube.denied` event (`phase: list`) found by its `ref`, and with no certificate and no
+   session for them (the control is a successful listing of carol made in the same step, which does show one certificate and one session).
+3. `POST pods`: pods and containers with `running`; a pod with two containers; the answer holds only `name` and `containers` and none of the markers. The pod
+   `webenv` carries a unique marker in its `env` and another in its annotations; the setup step reads both with the cluster-admin `kubectl` (the positive
+   control) and the final step finds neither in any answer, message or terminal output the client saw, the audit trail, the jauntd log or the agent log.
+4. The terminal, for alice (`recordInput` off) and dave (`recordInput` on): ticket (43 characters, 30 s), WebSocket, `progress node`, `progress shell`, `ready`
+   with a `k-` session and `recording`; `echo <marker>-$((6*7))` comes back as `<marker>-42` (the arithmetic tells the echo of the terminal from the output);
+   `stty size` shows the size of the connect request and then the size after a resize; a line typed with echo off is read by the shell and is in no output;
+   `exit 3` gives `exit{status: 3}` and the close 1000. Then in the audit trail: `terminal.kube.opened` and `terminal.kube.closed` (reason `exit`, status 3, bytes)
+   of that session, the `cert.x509.issued` of the same serial, `kube.session.start` and `end`, the parent row with `origin = web`, the child `kx-` session
+   from `GET /v1/admin/sessions` with `parent_session_id` equal to `ready.session_id` and `origin = web`, its `kube.exec.start` and `end` (status 3, tty,
+   `recording_incomplete` absent), and the recording the agent made: it verifies with `jauntd recordings verify`, has the output and the two resizes
+   (`100x30`, `120x40`), and has input only for dave. A ticket presented a second time right after `ready`, well inside its 30 s, is 403 `denied` with the audit
+   reason `ticket_unknown`.
+5. Refusals: a foreign `Origin` and a missing one are 403 `forbidden` before any upgrade and write no denial (the control is the one denial that follows, from a
+   ticket nobody issued), and the same ticket then opens a terminal in the one-container pod `webenv` with no container name; a ticket of another web session is 403 `denied` with `ticket_foreign` and works for the session that minted it; in the
+   namespace where alice has no `pods/exec` the terminal ends with `cluster_denied` and 1008, a pod that does not exist with `not_found` and 1008, and the
+   audit trail has the reason, the pod and the `k-` session of each (cluster-admin `kubectl auth can-i` first confirms that alice may not exec in the one
+   namespace and may in the other, so the 403 is RBAC and not the agent's own refusal); a pod with two containers and none named ends with `exec_failed` and 1011, and the same
+   pod works with `b` named.
+6. Revocation: alice and dave have a terminal each and both answer; the admin API revokes alice; her terminal gets `error revoked` and the close 4001 (the
+   measured time is printed on the step line and is far inside the 10 s bound, the design figure is 5 s), dave's terminal answers afterwards, a ticket of alice is
+   401, the audit trail has `revoke.created` and `terminal.kube.closed` with reason `revoked` for alice only. The revocation is lifted and alice signs in again.
+7. Limits: dave opens three terminals, takes a ticket, opens the fourth; the fifth ticket is 429 `limit` with `open: 4, max: 4`, the ticket taken before is
+   accepted at connect and ends with `error limit` and 1008, both denials are in the audit trail with the reason `limit`, and closing one terminal frees a place (polled
+   for up to 30 s, because the place is released at the very end of the bridge, after the audit event).
+   The stand has no SSH web terminal step, so all four are Kubernetes terminals; the shared count with SSH terminals is covered by the unit tests only.
+8. Hygiene: every `k-` session and every child session is in the audit trail, the jauntd log and the agent log (each source is proven to hold them before it
+   counts as clean), the typed markers are in the casts, and then no typed marker, hidden line, ticket, cookie, CSRF token, env or annotation marker, secret
+   pattern, `Impersonate-*` header or `jaunt-ticket.` is in the audit trail, the jauntd log or the agent log, and no cookie or CSRF value is in any answer.
+9. The last step of the whole run: `web_terminal.kube: false` and a restart of `jauntd`; all five routes (clusters, namespaces, pods, ticket, terminal) answer 404 to a
+   signed-in user, after answering 200 (the terminal 403 for a ticket nobody issued) before; then the key is removed and `jauntd` restarts again.
+
+Measured under rootful podman on a Mac: the web part (steps 1 to 8) takes 75 to 90 seconds, the last step 8 to 12 seconds, and the terminal of alice closed 0.3 to 0.5 s after
+the revocation call started (the design bound is 5 s, the step fails above 10 s).
+
+The 404 answers are checked to be the documented `{"error":"not_found"}`, and the same web session still answers `GET /v1/web/session` with 200 while the feature is off, so
+the 404 is the feature switch and not a dead server. What the run cannot show is the contract without a session: a ticket request without a cookie answers 401 even
+when the feature is off (the session check comes first), and the plain `--web` stand has no cluster, so it cannot show the 404 of the listing routes either.
+
+The last step is last because of the restart. Under podman `jauntd` gets another address when its container restarts, and the agent pod keeps the old one in its
+`hostAliases` and in its NetworkPolicy, so the tunnel does not come back; after the second restart only what does not need the agent is checked exactly
+(clusters 200, ticket 200, terminal 403, namespaces and pods 200 or 503 and never 404), and the run may end without a working tunnel. Whether the address
+changes depends on the engine, and the checks accept both outcomes.
 
 ### Receiver pinning
 

@@ -6,7 +6,7 @@ from stand.kube import Kube, NAMESPACE as AGENT_NAMESPACE
 from stand.report import StepFailed
 from stand.layout import AGENTS_PORT, KUBE_CLUSTER, KUBE_HOST, KUBE_NODE, container
 
-from . import kube_edge, kube_exec, kube_flow, kube_kit as kit, kube_pin, kube_streams as streams
+from . import kube_edge, kube_exec, kube_flow, kube_kit as kit, kube_pin, kube_streams as streams, kube_web, kube_web_off
 
 SERVE_DEADLINE_SECS = 240
 LABELS = {"env": "stand"}
@@ -121,6 +121,7 @@ def scenarios(stand, report, kube, state):
     refusals(stand, report, kube, state)
     denies(stand, report, kube, state)
     kube_exec.run_interactive(stand, report, state)
+    kube_web.run(stand, report, kube, state)
     state["pin_marker"] = stand.marker()
     kube_pin.run(stand, report, kube, state)
     kube_pin.run_lane(stand, report, kube, state)
@@ -134,6 +135,7 @@ def scenarios(stand, report, kube, state):
     kube_edge.run_network_policy(stand, report, kube, state)
     kube_edge.run_hygiene(stand, report, kube, state)
     kube_edge.run_restart(stand, report, kube, state)
+    kube_web_off.run(stand, report, kube, state)
 
 
 def denies(stand, report, kube, state):
