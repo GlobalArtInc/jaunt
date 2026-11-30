@@ -53,7 +53,7 @@ impl Default for RequestLimits {
             enroll: Rate::clamped(60, 6),
             enroll_poll: Rate::clamped(120, 120),
             enrolment_lookup: Rate::clamped(30, 10),
-            web_terminal: Rate::clamped(30, 30),
+            web_terminal: Rate::clamped(60, 60),
             other: Rate::clamped(600, 300),
             tracked_addresses: DEFAULT_CAPACITY,
             max_connections: DEFAULT_MAX_CONNECTIONS,
@@ -498,7 +498,7 @@ mod tests {
                 limits.web_terminal.burst(),
                 limits.web_terminal.per_minute()
             ),
-            (30, 30)
+            (60, 60)
         );
         assert_eq!(limits.max_connections_per_address, 256);
     }

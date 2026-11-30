@@ -110,7 +110,7 @@ The keys below sit in the sections `limits.http`, `limits.ssh`, `limits.agents` 
 | `http.enroll` | burst 60, 6 per minute | `POST /v1/agent/enroll` |
 | `http.enroll_poll` | burst 120, 120 per minute | `POST /v1/agent/enroll/poll` |
 | `http.enrolment_lookup` | burst 30, 10 per minute | `POST /v1/admin/enrolments/lookup` (guessing approval codes) |
-| `http.web_terminal` | burst 30, 30 per minute | `/v1/web/terminal`, `/v1/web/kube/terminal` and their tickets, `GET /v1/web/kube/clusters`, `POST /v1/web/kube/namespaces` and `POST /v1/web/kube/pods`; one budget per address for all of them |
+| `http.web_terminal` | burst 60, 60 per minute | `/v1/web/terminal`, `/v1/web/kube/terminal` and their tickets, `GET /v1/web/kube/clusters`, `POST /v1/web/kube/namespaces` and `POST /v1/web/kube/pods`; one budget per address for all of them |
 | `http.other` | burst 600, 300 per minute | every other route |
 | `http.max_connections` | 4096 | open HTTP connections, 1 to 1048576 |
 | `http.max_connections_per_address` | 256 | open HTTP connections per address, 1 to 1048576 |

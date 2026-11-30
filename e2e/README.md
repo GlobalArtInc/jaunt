@@ -213,7 +213,7 @@ The client is `stand/webws.py`, on the Python standard library only, copied into
 session. It reads the cookie jar that `web_login` wrote, sends the CSRF header on `POST`, opens the terminal WebSocket over TLS with an `Origin` and the
 subprotocols `jaunt-terminal.v1, jaunt-ticket.<ticket>`, sends masked frames, answers pings, sends and receives the close handshake, and prints every message and
 every close as a JSON line the moment it arrives. The host side stamps each line with its own monotonic clock, which is how the revocation time is measured.
-The class `http.web_terminal` gives one address 30 requests at once and 30 a minute for everything under `/v1/web/kube`, and every browser of the stand shares the
+The class `http.web_terminal` gives one address 60 requests at once and 60 a minute for everything under `/v1/web/kube`, and every browser of the stand shares the
 address of the TLS edge; when the console answers 429 with `Retry-After` the client waits that long and tries again (three times at most), and the hygiene step
 prints how often and how long, and fails above 20 waits or 40 s in all (runs on the Mac needed 5 to 11 waits and 9.5 to 21.5 s). A 429 without `Retry-After` (the `limit` of open terminals) is never retried.
 
