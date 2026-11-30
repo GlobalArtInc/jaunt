@@ -1,7 +1,9 @@
 use std::fs::{self, Permissions};
+use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 
@@ -11,15 +13,83 @@ use crate::testing::name;
 
 const ALICE: &str = "alice:x:30000:30001:jaunt:/home/alice:/bin/bash";
 const BOB: &str = "bob:x:30002:30002:jaunt:/home/bob:/bin/sh";
+const PROBE_GUARD: &str = "if [ \"${JAUNT_TEST_PROBE:-}\" = 1 ]; then exit 0; fi";
+const PROBE_LIMIT: Duration = Duration::from_secs(10);
+const PROBE_STEP: Duration = Duration::from_millis(10);
+
+fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, format!("#!/bin/sh\n{PROBE_GUARD}\n{body}\n")).unwrap();
+    fs::set_permissions(&path, Permissions::from_mode(0o755)).unwrap();
+    wait_until_executable(&path);
+    path
+}
+
+fn wait_until_executable(path: &Path) {
+    let deadline = Instant::now() + PROBE_LIMIT;
+    loop {
+        let probe = Command::new(path)
+            .env("JAUNT_TEST_PROBE", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        match probe {
+            Ok(status) => {
+                assert!(
+                    status.success(),
+                    "probe of {} ended with {status}",
+                    path.display()
+                );
+                return;
+            }
+            Err(error)
+                if error.kind() == ErrorKind::ExecutableFileBusy && Instant::now() < deadline =>
+            {
+                std::thread::sleep(PROBE_STEP);
+            }
+            Err(error) => panic!(
+                "script {} is not executable after {PROBE_LIMIT:?}: {error}",
+                path.display()
+            ),
+        }
+    }
+}
+
+#[test]
+fn a_script_is_probed_only_after_every_writer_of_it_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_script(dir.path(), "held", "exit 3");
+    let (opened, opened_seen) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn({
+        let path = path.clone();
+        move || {
+            let writer = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            opened.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            drop(writer);
+        }
+    });
+    opened_seen.recv_timeout(Duration::from_secs(10)).unwrap();
+
+    let started = Instant::now();
+    wait_until_executable(&path);
+    let waited = started.elapsed();
+    holder.join().unwrap();
+
+    assert!(waited < Duration::from_secs(8), "{waited:?}");
+    #[cfg(target_os = "linux")]
+    assert!(waited >= Duration::from_millis(100), "{waited:?}");
+    let status = Command::new(&path).status().unwrap();
+    assert_eq!(status.code(), Some(3));
+}
 
 fn getent(dir: &TempDir, label: &str, body: &str) -> SystemUsers {
     getent_within(dir, label, body, Duration::from_secs(20))
 }
 
 fn getent_within(dir: &TempDir, label: &str, body: &str, timeout: Duration) -> SystemUsers {
-    let path = dir.path().join(label);
-    fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    fs::set_permissions(&path, Permissions::from_mode(0o755)).unwrap();
+    let path = write_script(dir.path(), label, body);
     SystemUsers::with_limits(path, timeout, Duration::from_secs(60))
 }
 
@@ -175,16 +245,11 @@ fn other_exit_codes_timeouts_and_a_missing_program_are_errors() {
 fn all_lookups_of_one_request_share_one_time_budget() {
     let dir = tempfile::tempdir().unwrap();
     let args = dir.path().join("args");
-    let path = dir.path().join("slow-getent");
-    fs::write(
-        &path,
-        format!(
-            "#!/bin/sh\necho \"$@\" > '{}'\nsleep 1\nexit 2\n",
-            args.display()
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&path, Permissions::from_mode(0o755)).unwrap();
+    let path = write_script(
+        dir.path(),
+        "slow-getent",
+        &format!("echo \"$@\" > '{}'\nsleep 1\nexit 2", args.display()),
+    );
     let users = SystemUsers::with_limits(path, Duration::from_secs(5), Duration::from_millis(1500));
 
     assert_eq!(users.passwd(&name("alice")).unwrap(), None);

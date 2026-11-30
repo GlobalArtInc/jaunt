@@ -1233,11 +1233,48 @@ fn answer(
     }
 }
 
+const PROBE_GUARD: &str = "if [ \"${JAUNT_TEST_PROBE:-}\" = 1 ]; then exit 0; fi";
+const PROBE_LIMIT: Duration = Duration::from_secs(10);
+const PROBE_STEP: Duration = Duration::from_millis(10);
+
 pub fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
     let script = dir.join(name);
-    fs::write(&script, format!("#!/bin/sh\n{body}")).unwrap();
+    fs::write(&script, format!("#!/bin/sh\n{PROBE_GUARD}\n{body}")).unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    wait_until_executable(&script);
     script
+}
+
+pub fn wait_until_executable(path: &Path) {
+    let deadline = std::time::Instant::now() + PROBE_LIMIT;
+    loop {
+        let probe = std::process::Command::new(path)
+            .env("JAUNT_TEST_PROBE", "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        match probe {
+            Ok(status) => {
+                assert!(
+                    status.success(),
+                    "probe of {} ended with {status}",
+                    path.display()
+                );
+                return;
+            }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && std::time::Instant::now() < deadline =>
+            {
+                thread::sleep(PROBE_STEP);
+            }
+            Err(error) => panic!(
+                "script {} is not executable after {PROBE_LIMIT:?}: {error}",
+                path.display()
+            ),
+        }
+    }
 }
 
 pub fn snapshot(dir: &Path) -> Vec<(String, u32, Vec<u8>)> {
@@ -1264,4 +1301,32 @@ pub fn names(dir: &Path) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+#[test]
+fn a_script_is_probed_only_after_every_writer_of_it_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_script(dir.path(), "held", "exit 3");
+    let (opened, opened_seen) = mpsc::channel();
+    let holder = thread::spawn({
+        let path = path.clone();
+        move || {
+            let writer = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            opened.send(()).unwrap();
+            thread::sleep(Duration::from_millis(200));
+            drop(writer);
+        }
+    });
+    opened_seen.recv_timeout(Duration::from_secs(10)).unwrap();
+
+    let started = std::time::Instant::now();
+    wait_until_executable(&path);
+    let waited = started.elapsed();
+    holder.join().unwrap();
+
+    assert!(waited < Duration::from_secs(8), "{waited:?}");
+    #[cfg(target_os = "linux")]
+    assert!(waited >= Duration::from_millis(100), "{waited:?}");
+    let status = std::process::Command::new(&path).status().unwrap();
+    assert_eq!(status.code(), Some(3));
 }

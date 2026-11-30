@@ -119,22 +119,18 @@ impl PasswdLookup for Getent {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
     use jaunt_host_users::Name;
 
     use super::{Getent, LookupError, Presence};
-    use crate::testkit::eventually;
+    use crate::testkit::{eventually, write_script};
 
     type Expected = fn(&Result<Presence, LookupError>) -> bool;
 
     fn script(dir: &Path, body: &str) -> PathBuf {
-        let path = dir.join("getent");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path
+        write_script(dir, "getent", body)
     }
 
     fn alice() -> Name {
