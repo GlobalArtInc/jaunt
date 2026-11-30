@@ -269,6 +269,7 @@ kbd {
   border: 1px solid var(--border); border-radius: var(--radius-pill);
   padding: 0 var(--space-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+.chips .chip { flex-wrap: wrap; border-radius: 12px; overflow: visible; text-overflow: clip; white-space: normal; overflow-wrap: anywhere; }
 .chip .k { color: var(--text-muted); margin-right: 0.3em; }
 a.chip { text-decoration: none; }
 a.chip:hover { border-color: var(--border-strong); }
@@ -849,7 +850,6 @@ table.data .sub-line { white-space: normal; }
 .kind-chip[aria-pressed="true"]::before { content: "\2713"; content: "\2713" / ""; color: var(--accent); font-weight: 700; }
 .kind-chip:hover { border-color: var(--border-strong); }
 .results .chip, .panel .chip, .kv .chip, .help .chip, .results .badge, .panel .badge, .kv .badge, .kind-line .badge { font-size: var(--fs-body); }
-.results .chip, .panel .chip, .kv .chip { white-space: normal; overflow-wrap: anywhere; }
 .kind-line { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-4); margin: calc(-1 * var(--space-3)) 0 var(--space-5); }
 .help { margin-bottom: var(--space-5); }
 .help > summary { padding: var(--space-3) var(--space-4); font-weight: 600; cursor: pointer; }
@@ -892,6 +892,18 @@ del.chg { text-decoration: line-through; background: var(--danger-weak); border:
   table.data.resources th.cell-primary > .cv { display: block; max-width: 20rem; }
   table.data.resources .cell-labels { min-width: 10rem; }
   table.data.resources td.row-actions > .cv { display: inline-flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: var(--space-2); }
+}
+@media (min-width: 761px) {
+  table.data.approvals a:not(.btn), table.data.approvals .name { white-space: normal; overflow-wrap: anywhere; }
+  table.data.approvals th.cell-primary { min-width: 9rem; }
+  table.data.approvals th.cell-primary > .cv { max-width: 20rem; }
+  table.data.approvals .cell-approve { min-width: 11rem; }
+  table.data.approvals td.cell-time, table.data.approvals th.cell-time { white-space: normal; }
+  table.data.approvals th.cell-act, table.data.approvals td.cell-act { position: sticky; right: 0; background: var(--bg); box-shadow: -1px 0 0 var(--border); }
+  table.data.approvals tbody tr:hover td.cell-act { background: var(--hover); }
+}
+@media (min-width: 761px) and (max-width: 1200px) {
+  table.data.approvals td .badge { white-space: normal; border-radius: 12px; }
 }
 @media (min-width: 1101px) {
   table.data.resources th.row-actions, table.data.resources td.row-actions { min-width: 11rem; }
@@ -1024,7 +1036,7 @@ table.data th.cell-primary > .cv { display: block; }
 .ttab.kube { max-width: 22rem; }
 .switcher > .icon-btn { flex: none; }
 .switcher-btn .count { white-space: nowrap; }
-.modal .chip, .kpick .chip { font-size: var(--fs-body); white-space: normal; overflow-wrap: anywhere; }
+.modal .chip, .kpick .chip { font-size: var(--fs-body); }
 .footer-slot { display: contents; }
 .open-panel { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-4); min-width: 0; }
 .switcher-mark { display: inline-flex; flex: none; color: var(--accent); }

@@ -53,6 +53,10 @@ function seedNodes() {
   ];
 }
 
+export const LONG_NAME = "long-label-service-name-" + "x".repeat(35) + "-012";
+const LONG_KEY = "k".repeat(63);
+const LONG_VALUE = "a-very-long-label-value-" + "0123456789".repeat(3) + "012345678";
+
 function seedServices() {
   const t = now();
   const record = (id, node_id, kind, name, revision, state, labels, extra = {}) => ({
@@ -94,6 +98,7 @@ function seedServices() {
     record("s-flow-approve", "n-1", "tcp", "flow-approve", 1, "pending", { team: "ops" }, { address_hint: "192.0.2.50:3000", created_at: t - 100 }),
     record("s-flow-reject", "n-1", "tcp", "flow-reject", 1, "pending", { team: "ops" }, { address_hint: "192.0.2.51:3000", created_at: t - 90 }),
     record("s-flow-remove", "n-1", "tcp", "flow-remove", 1, "approved", { team: "ops" }, { address_hint: "192.0.2.52:3000" }),
+    record("s-long", "n-2", "tcp", LONG_NAME, 1, "pending", { [LONG_KEY]: LONG_VALUE, env: "dbstand" }, { address_hint: "192.0.2.77:3000", created_at: t - 30 }),
     record("s-hostile", "n-8", "tcp", '<img src=x onerror="window.__pwned=1">', 1, "approved", { '"><script>1</script>': "‮txt.exe" }, { address_hint: "‮evil.example:1" }),
   ];
 }

@@ -111,7 +111,7 @@ test("approving a change posts to the waiting revision, says it is approved and 
   assert.deepEqual(posts("/s-4/approve")[0].body, {});
   assert.equal(posts("/s-4/approve")[0].headers["x-jaunt-csrf"], "csrf-token-one");
   assert.equal(window.location.hash, "#/resources/service/s-4");
-  assert.match(ui.main().textContent, /lk-ru-prod is approved\. Clients can reach it within a few seconds/);
+  assert.match(ui.main().textContent, /lk-ru-prod is approved\. It usually takes effect within a minute\./);
   assert.equal(ui.root.querySelector(".panel-accent"), null);
 });
 

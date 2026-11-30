@@ -264,7 +264,7 @@ export async function addServiceView(ctx, kind) {
   if (postgres) {
     steps[indexes.trust].set(...trustStep(ctx));
   }
-  steps[indexes.describe].set(el("div", { class: "form-grid two" }, ...formNodes(postgres, parts, text)), yaml.element, postgres ? null : el("p", { class: "muted note", text: text.yamlNote }));
+  steps[indexes.describe].set(el("div", { class: "form-grid two" }, ...formNodes(postgres, parts, text)), yaml.element, el("p", { class: "muted note", text: S.add.yamlPlace }), postgres ? null : el("p", { class: "muted note", text: text.yamlNote }));
   steps[indexes.apply].set(
     apply.element,
     sessionsNote,

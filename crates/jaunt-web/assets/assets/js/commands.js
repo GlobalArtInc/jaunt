@@ -298,7 +298,6 @@ export function postgresServiceYaml({ name, labels, address, serverName, caFile,
   }
   const tls = ["ca_file: " + yamlScalar(caFile), serverName === "" ? null : "server_name: " + yamlScalar(serverName)].filter((part) => part !== null);
   return [
-    "services:",
     "  - kind: postgres",
     "    name: " + yamlScalar(name),
     yamlLabels(labels),
@@ -315,7 +314,7 @@ export function tcpServiceYaml({ name, labels, address, idleSecs }) {
   if (!isDnsLabel(name) || labelProblem(labels) !== null || !isHostPort(address) || !Number.isInteger(idleSecs) || idleSecs < 1 || idleSecs > TCP_IDLE_MAX_SECS) {
     return null;
   }
-  return ["services:", "  - kind: tcp", "    name: " + yamlScalar(name), yamlLabels(labels), "    address: " + yamlScalar(address), "    tcp: { idle_timeout_secs: " + idleSecs + " }"]
+  return ["  - kind: tcp", "    name: " + yamlScalar(name), yamlLabels(labels), "    address: " + yamlScalar(address), "    tcp: { idle_timeout_secs: " + idleSecs + " }"]
     .filter((row) => row !== null)
     .join("\n");
 }

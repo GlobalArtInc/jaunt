@@ -223,7 +223,7 @@ function historyTable(service, revisions) {
   };
   return dataTable({
     caption: S.service.historyCaption(clean(service.name)),
-    columns: [{ label: S.service.colRevision }, { label: S.service.colState }, { label: S.service.colLabels }, { label: S.service.colChanged }, { label: S.service.colApprovedBy }, { label: S.service.colClosed }],
+    columns: [{ label: S.service.colRevision }, { label: S.service.colState }, { label: S.service.colLabels, className: "cell-labels" }, { label: S.service.colChanged }, { label: S.service.colApprovedBy }, { label: S.service.colClosed }],
     rows: revisions.map((rev, index) => [el("span", { class: rev.state === "approved" ? "rev-current" : null, text: String(rev.revision) }), stateBadge(rev), labelChips(rev.labels), changed(rev, index), approvedCell(rev), outcomeCell(rev)]),
   });
 }

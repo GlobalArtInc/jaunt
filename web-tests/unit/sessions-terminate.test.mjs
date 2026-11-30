@@ -93,7 +93,8 @@ test("the confirmation names the session and every consequence, the reason is op
   assert.deepEqual(Array.from(modal.querySelectorAll("dd")).map((item) => item.textContent).slice(0, 4), ["carol@example.com", "db-01", "postgres", "ssh"]);
   assert.match(modal.querySelectorAll("dd")[4].textContent, /UTC, 42 min ago$/);
   assert.deepEqual(Array.from(modal.querySelectorAll(".effects li")).map((item) => item.textContent), [
-    "Ends carol’s shell on db-01 and every program running in it, within 5 seconds.",
+    "Ends the connection and the shell of carol’s session on db-01 within 5 seconds.",
+    "A program that was started without a terminal can keep running on the node. An administrator must stop it there.",
     "carol sees: “An administrator ended this session.” Your name is not shown to them; it is in the audit log.",
     "People watching the session are disconnected.",
     "The recording is kept. carol can connect again: to stop that, revoke the user instead.",

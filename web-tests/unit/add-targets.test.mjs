@@ -202,10 +202,10 @@ test("the database page: CA download, the agent address for pg_hba, a validated 
   type(labelled(DB_FIELDS.ca).querySelector("input"), "/etc/jaunt/pg-ca.pem");
   addLabel("env", "prod");
   addLabel("team", "lk");
-  const yaml = () => snippets().find((text) => text.startsWith("services:"));
+  const yaml = () => snippets().find((text) => text.startsWith("  - kind:"));
   assert.equal(
     yaml(),
-    ["services:", "  - kind: postgres", "    name: lk-ru-prod", "    labels: { env: prod, team: lk }", '    address: "192.0.2.15:5432"', "    postgres:", '      tls: { ca_file: "/etc/jaunt/pg-ca.pem", server_name: lk-ru-prod-01 }', "      audit: { queries: text, max_query_bytes: 4096 }"].join("\n"),
+    ["  - kind: postgres", "    name: lk-ru-prod", "    labels: { env: prod, team: lk }", '    address: "192.0.2.15:5432"', "    postgres:", '      tls: { ca_file: "/etc/jaunt/pg-ca.pem", server_name: lk-ru-prod-01 }', "      audit: { queries: text, max_query_bytes: 4096 }"].join("\n"),
   );
   click(ui.root.querySelectorAll("input[type=radio]")[1]);
   assert.match(yaml(), /audit: \{ queries: digest, max_query_bytes: 4096 \}/);
@@ -234,12 +234,25 @@ test("the apply step says to reload the agent, that SSH sessions stay, how to ch
   assert.equal(codes[1], "journalctl -u jaunt-agent -o cat | grep agent.config");
   assert.match(applyText, /exits 0 even when the agent refuses the file/);
   assert.match(applyText, /agent\.config\.reloaded means the new set is in use\. agent\.config\.reload_failed names the reason/);
-  assert.match(applyText, /ExecReload.*section “Adding or changing a service on a node”/);
+  assert.match(applyText, /ExecReload.*the documentation, section “Adding or changing a service on a node”/);
+  assert.doesNotMatch(applyText, /docs\//);
   assert.match(applyText, /An empty file is refused/);
   assert.doesNotMatch(applyText, /restart|Restart/);
   assert.equal(step.querySelector("a"), null);
   assert.equal(S.add.apply.command, "sudo systemctl reload jaunt-agent");
   assert.ok(byText(step, "button", "I reloaded the agent, start watching"));
+});
+
+test("both service guides show one list item and say where it goes in a file that has services or none", async () => {
+  for (const kind of ["tcp", "database"]) {
+    ui = await mount(routes(), "#/add/" + kind);
+    await chooseAgent();
+    const place = Array.from(ui.root.querySelectorAll("p.note")).find((node) => node.textContent.startsWith("Add it as one more item under the existing"));
+    assert.equal(place.textContent, S.add.yamlPlace);
+    assert.match(place.textContent, /If the file has no “services:” key yet, put the line “services:” above it; a second “services:” key makes the agent refuse the file\./);
+    ui.stop();
+    ui = null;
+  }
 });
 
 test("the TCP page validates and writes the agent configuration", async () => {
@@ -250,8 +263,8 @@ test("the TCP page validates and writes the agent configuration", async () => {
   labelled("Close idle connections after").querySelector("select").value = "28800";
   labelled("Close idle connections after").querySelector("select").dispatchEvent(new window.Event("change", { bubbles: true }));
   addLabel("team", "ops");
-  const yaml = () => snippets().find((text) => text.startsWith("services:"));
-  assert.equal(yaml(), ["services:", "  - kind: tcp", "    name: grafana", "    labels: { team: ops }", '    address: "192.0.2.40:3000"', "    tcp: { idle_timeout_secs: 28800 }"].join("\n"));
+  const yaml = () => snippets().find((text) => text.startsWith("  - kind:"));
+  assert.equal(yaml(), ["  - kind: tcp", "    name: grafana", "    labels: { team: ops }", '    address: "192.0.2.40:3000"', "    tcp: { idle_timeout_secs: 28800 }"].join("\n"));
   type(labelled("Address the agent connects to").querySelector("input"), "192.0.2.40:70000");
   assert.equal(yaml(), undefined);
   assert.match(ui.main().textContent, /port from 1 to 65535/);
@@ -284,7 +297,7 @@ test("watching starts on the button, asks for the pending services of that node,
   const found = ui.root.querySelector(".wait.found");
   assert.match(found.textContent, /grafana was announced by db-01 and waits for you\./);
   assert.match(found.textContent, /Address 192\.0\.2\.40:3000, labels team: ops\./);
-  assert.match(found.textContent, /Approval takes effect within about a minute\./);
+  assert.match(found.textContent, /Approval usually takes effect within a minute\./);
   assert.equal(byText(found, "a", "Review and approve grafana").getAttribute("href"), "#/resources/service/s-graf");
   const before = calls().length;
   mock.timers.tick(30_000);

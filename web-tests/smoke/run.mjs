@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 
 import { chromium } from "playwright";
 
-import { startStub } from "./stub.mjs";
+import { LONG_NAME, startStub } from "./stub.mjs";
 
 const OUT = (process.env.SCREENSHOT_DIR || fileURLToPath(new URL("../screenshots-out/after/", import.meta.url))).replace(/\/?$/, "/");
 const ALL = ["nodes.approve", "sessions.read", "sessions.terminate", "recordings.read", "revocations.write", "audit.read", "policy.read"];
@@ -123,7 +123,20 @@ async function layoutChecks(page, context) {
         if (rect.height < 43.5) touch.push(target.tagName.toLowerCase() + "." + target.className + " " + rect.height.toFixed(1) + "px");
       }
     }
+    const chipProblems = [];
+    for (const chip of document.querySelectorAll(".chips .chip")) {
+      const rect = chip.getBoundingClientRect();
+      if (rect.width === 0 || rect.height === 0 || chip.closest("[hidden]") || chip.closest("[inert]") || chip.closest(".visually-hidden")) continue;
+      const label = chip.textContent.trim();
+      if (chip.scrollWidth > chip.clientWidth + 1 || chip.scrollHeight > chip.clientHeight + 1) chipProblems.push(`clipped chip "${label.slice(0, 30)}"`);
+      const range = document.createRange();
+      range.selectNodeContents(chip);
+      const tops = Array.from(range.getClientRects()).map((box) => box.top).sort((a, b) => a - b);
+      const lines = tops.filter((top, index) => index === 0 || top - tops[index - 1] > 6).length;
+      if (label.length <= 24 && lines > 1) chipProblems.push(`short chip "${label}" breaks into ${lines} lines`);
+    }
     return {
+      chipProblems: chipProblems.slice(0, 8),
       touch: touch.slice(0, 8),
       touchChecked: checked,
       overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
@@ -133,6 +146,7 @@ async function layoutChecks(page, context) {
     };
   });
   if (result.overflow > 0) fail(context, `document overflows horizontally by ${result.overflow}px`);
+  for (const entry of result.chipProblems) fail(context, entry);
   for (const entry of result.small) fail(context, "text below the minimum size: " + entry);
   for (const entry of result.lowContrast) fail(context, "rendered text contrast below 4.5: " + entry);
   touchChecked += result.touchChecked;
@@ -464,6 +478,10 @@ async function runMatrix(browser, stub, width, theme) {
     await page.waitForSelector("table.data tbody tr");
     await shot(page, "resources-hostile-" + (prefix === "xxxxxxxx" ? "long" : "markup"), context);
   }
+  await page.goto(stub.origin + "/#/resources?q=long-label");
+  await page.waitForSelector("table.data tbody tr");
+  if ((await page.locator("main table.data .chips .chip").count()) < 2) fail(context, "the long labels are not in the Resources list");
+  await shot(page, "resources-long-labels", context, { pair: "1e-resources-long-labels" });
   await page.goto(stub.origin + "/#/nodes?q=web&label=env%3Aprod");
   await page.waitForSelector("table.data tbody tr");
   if (!page.url().endsWith("#/resources?kind=server&q=web&label=env%3Aprod")) fail(context, "the old nodes address did not redirect: " + page.url());
@@ -807,6 +825,23 @@ async function approvalScreens(page, stub, context) {
   await page.goto(stub.origin + "/#/approvals");
   await page.waitForSelector("table.data tbody tr");
   await page.check("tr:has(th a:text-is('metabase')) input[type=checkbox]");
+  const reach = await page.evaluate((longName) => {
+    const wrapper = document.querySelector("main .table-wrap");
+    const table = wrapper.querySelector("table.data");
+    const row = Array.from(table.querySelectorAll("tbody tr")).find((candidate) => candidate.querySelector("th a.name") && candidate.querySelector("th a.name").textContent === longName);
+    if (!row) return null;
+    const review = row.querySelector("td.row-actions a");
+    const frame = wrapper.getBoundingClientRect();
+    const button = review.getBoundingClientRect();
+    const name = row.querySelector("th a.name");
+    return { tableOverflow: wrapper.scrollWidth - wrapper.clientWidth, cards: getComputedStyle(table).display === "block", inside: button.left >= frame.left - 1 && button.right <= frame.right + 1 && button.width > 0, title: name.getAttribute("title") };
+  }, LONG_NAME);
+  if (reach === null) fail(context, "the pending request with the 63-character name is not listed");
+  else {
+    if (reach.title !== LONG_NAME) fail(context, "the long service name has no full title: " + reach.title);
+    if (!reach.cards && reach.tableOverflow > 0) fail(context, `the approvals table is ${reach.tableOverflow}px wider than its wrapper`);
+    if (!reach.inside) fail(context, "the Review button of the long-named request is outside the table wrapper");
+  }
   await shot(page, "approvals", context, { pair: "4-approvals" });
   await page.click("button:has-text('Reject selected…')");
   await page.waitForSelector("[role=dialog]");

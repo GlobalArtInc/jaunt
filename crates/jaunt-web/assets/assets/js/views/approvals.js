@@ -129,12 +129,12 @@ export async function approvalsView(ctx) {
         "tr",
         {},
         el("td", { class: "cell-check", data: { label: text.colSelect } }, box),
-        el("th", { scope: "row", class: "cell-primary", data: { label: text.colService } }, el("span", { class: "cv" }, el("a", { class: "name", href: serviceHref(service.id), text: clean(service.name) })), kindMark(service.kind, { sub: true })),
-        el("td", { data: { label: text.colApprove } }, el("span", { class: "cv" }, ...approveWhat(service), labelsCell(service))),
+        el("th", { scope: "row", class: "cell-primary", data: { label: text.colService } }, el("span", { class: "cv" }, el("a", { class: "name", href: serviceHref(service.id), title: clean(service.name), text: clean(service.name) })), kindMark(service.kind, { sub: true })),
+        el("td", { class: "cell-approve", data: { label: text.colApprove } }, el("span", { class: "cv" }, ...approveWhat(service), labelsCell(service))),
         el("td", { data: { label: text.colRequest } }, requestCell(service)),
         el("td", { data: { label: text.colNode } }, nodeCell(service)),
         el("td", { class: "cell-time", data: { label: text.colRequested } }, el("span", { class: "cv", text: service.createdAt === null ? S.none : recentAgo(service.createdAt, Date.now()) })),
-        el("td", { class: "row-actions", data: { label: text.colActions } }, el("span", { class: "cv" }, reviewLink(service))),
+        el("td", { class: "row-actions cell-act", data: { label: text.colActions } }, el("span", { class: "cv" }, reviewLink(service))),
       );
     });
     return el(
@@ -142,7 +142,7 @@ export async function approvalsView(ctx) {
       { class: "table-wrap" },
       el(
         "table",
-        { class: "data" },
+        { class: "data approvals" },
         el("caption", { class: "visually-hidden", text: text.tableCaption }),
         el(
           "thead",
@@ -151,9 +151,9 @@ export async function approvalsView(ctx) {
             "tr",
             {},
             el("th", { scope: "col", class: "cell-check" }, el("span", { class: "visually-hidden", text: text.colSelect })),
-            ...[text.colService, text.colApprove, text.colRequest, text.colNode].map((label) => el("th", { scope: "col", text: label })),
+            ...[[text.colService, null], [text.colApprove, "cell-approve"], [text.colRequest, null], [text.colNode, null]].map(([label, name]) => el("th", { scope: "col", class: name, text: label })),
             el("th", { scope: "col", class: "cell-time", text: text.colRequested }),
-            el("th", { scope: "col", text: text.colActions }),
+            el("th", { scope: "col", class: "cell-act", text: text.colActions }),
           ),
         ),
         el("tbody", {}, ...rows),

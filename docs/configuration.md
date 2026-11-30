@@ -417,7 +417,7 @@ There is no key for pseudo-terminals, session length or command filtering. A rol
 |---|---|
 | `nodes.approve` | `GET /v1/admin/whoami`; `GET /v1/admin/nodes`, `GET`/`DELETE /v1/admin/nodes/{id}`; `POST /v1/admin/enrolments/lookup`, `/v1/admin/enrolments/{id}/approve` and `/reject`; `GET /v1/admin/services`, `GET /v1/admin/services/{id}` and `/revisions`, `POST /v1/admin/services/{id}/approve` and `/reject`, `DELETE /v1/admin/services/{id}`; `GET /v1/admin/service-rejections`, `DELETE /v1/admin/service-rejections/{id}`; `GET /v1/admin/pending`; `GET`/`POST /v1/admin/join-tokens`, `GET`/`DELETE /v1/admin/join-tokens/{id}`; `GET /v1/admin/ca/db-client.pem`; `GET /v1/admin/resources` (the administrator view of resources) and `GET /v1/admin/add-config`; the whole inventory in `GET /v1/web/resources` (without it the list shows only what the caller's roles reach) |
 | `sessions.read` | `GET /v1/admin/sessions`, `GET /v1/admin/sessions/{id}`, `GET /v1/admin/nodes/{id}/access` and `GET /v1/admin/services/{id}/access` (who may reach a node or a service, with the denies), `GET /v1/admin/revocations` |
-| `sessions.terminate` | `POST /v1/admin/sessions/{id}/terminate` (ends one session; the user can connect again) |
+| `sessions.terminate` | `POST /v1/admin/sessions/{id}/terminate` (ends the connection and the shell of one session within 5 seconds; a program started without a terminal can keep running on the node; the user can connect again) |
 | `recordings.read` | `GET /v1/admin/sessions/{id}/recording` and `/recording/manifest` |
 | `revocations.write` | `POST /v1/admin/revocations`, `DELETE /v1/admin/revocations/{id}` |
 | `audit.read` | `GET /v1/admin/audit`, `GET /v1/admin/ca` |

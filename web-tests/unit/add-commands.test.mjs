@@ -108,7 +108,7 @@ test("the agent configuration is valid YAML for every value: plain where safe, q
   const postgres = postgresServiceYaml({ name: "lk-ru-prod", labels: { team: "lk", env: "prod" }, address: "192.0.2.15:5432", serverName: "lk-ru-prod-01", caFile: "/etc/jaunt/pg-ca.pem", audit: "text" });
   assert.equal(
     postgres,
-    ["services:", "  - kind: postgres", "    name: lk-ru-prod", "    labels: { env: prod, team: lk }", '    address: "192.0.2.15:5432"', "    postgres:", '      tls: { ca_file: "/etc/jaunt/pg-ca.pem", server_name: lk-ru-prod-01 }', "      audit: { queries: text, max_query_bytes: 4096 }"].join("\n"),
+    ["  - kind: postgres", "    name: lk-ru-prod", "    labels: { env: prod, team: lk }", '    address: "192.0.2.15:5432"', "    postgres:", '      tls: { ca_file: "/etc/jaunt/pg-ca.pem", server_name: lk-ru-prod-01 }', "      audit: { queries: text, max_query_bytes: 4096 }"].join("\n"),
   );
   assert.ok(!postgresServiceYaml({ name: "db", labels: {}, address: "db:5432", serverName: "", caFile: "/ca.pem", audit: "digest" }).includes("server_name"));
   const tricky = tcpServiceYaml({ name: "123", labels: { y: "true", env: "1e3", on: "yes" }, address: "[::1]:3000", idleSecs: 3600 });

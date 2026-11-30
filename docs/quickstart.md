@@ -88,7 +88,7 @@ Note: `client_ip_header` and `client_ip_trusted_proxies` tell `jauntd` to read t
 
 Note: `public_url` must be `https`, must not end with a slash and must not contain a path. `jauntd` refuses to start otherwise.
 
-Write one policy file. It gives you, identified by e-mail, access to every node labelled `env=eval` as the login `NODE_LOGIN`, and all admin permissions in the console. Without a role nobody can do anything: access is denied by default.
+Write one policy file. It gives you, identified by e-mail, access to every node labelled `env=eval` as the login `NODE_LOGIN`, and six of the eight admin permissions in the console (`nodes.approve`, `sessions.read`, `recordings.read`, `revocations.write`, `audit.read`, `policy.read`). Without a role nobody can do anything: access is denied by default.
 
 ```sh quickstart-step control policy
 sudo tee /etc/jaunt/policy/roles.yaml >/dev/null <<EOF
@@ -138,7 +138,7 @@ curl --retry 15 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:8443/h
 
 The last command prints `ok`; while the daemon starts it may first print one `Failed to connect` line and retry. If it never answers, read `journalctl -u jauntd`: the first lines name the configuration key at fault.
 
-Open `https://<control host name>/` in a browser and sign in. You see the console. Your account has every admin permission, so the Resources, Sessions, Audit log and Revocations pages are there. This step needs your real identity provider and is not covered by the check script.
+Open `https://<control host name>/` in a browser and sign in. You see the console. Your account has the six admin permissions that the policy of this step lists, so the Resources, Sessions, Audit log and Revocations pages are there. The policy does not grant `sessions.terminate` (the Terminate button on Sessions) or `tokens.write` (automation tokens); to get them, add them to the `admin:` list in `/etc/jaunt/policy/roles.yaml`, and `jauntd` applies the change within `policy_poll_secs`. This step needs your real identity provider and is not covered by the check script.
 
 ## 4. Enrol the node
 

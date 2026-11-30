@@ -128,7 +128,7 @@ export async function joinTokensView(ctx) {
         columns: [
           { label: text.colToken },
           { label: text.colFor },
-          { label: text.colLabels },
+          { label: text.colLabels, className: "cell-labels" },
           { label: text.colPreApproves },
           { label: text.colUses },
           { label: text.colExpires, className: "cell-time" },

@@ -226,7 +226,8 @@ test("navigation hides what the session cannot use and routes to it are refused 
 
 test("the server remains the authority: a 403 from the API renders the not allowed page", async () => {
   ui = await mount({ ...signedIn(), "GET /v1/admin/audit": json(403, { error: "forbidden" }) }, "#/audit");
-  assert.match(ui.text(), /HTTP 403/);
+  assert.doesNotMatch(ui.text(), /HTTP/);
+  assert.match(ui.main().textContent, /Not allowed/);
   assert.match(ui.text(), /audit\.read/);
 });
 

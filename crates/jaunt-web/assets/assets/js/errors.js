@@ -51,7 +51,6 @@ export function renderForbidden(main, { session, permission, path }) {
     el(
       "div",
       { class: "errpage" },
-      el("p", { class: "code", text: "HTTP 403" }),
       el("h1", { text: S.forbidden.heading }),
       ...lines,
       facts(entries),

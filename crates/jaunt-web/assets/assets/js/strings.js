@@ -1,3 +1,5 @@
+const APPROVAL_DELAY = "usually takes effect within a minute";
+
 export const S = {
   product: "Jaunt",
   loading: "Loading…",
@@ -300,7 +302,7 @@ export const S = {
     rejectedBanner: (name) => name + " was rejected.",
     removedBannerBody: "The page shows what it was.",
     backToResources: "Back to Resources",
-    approved: (name) => name + " is approved. Clients can reach it within a few seconds.",
+    approved: (name) => name + " is approved. It " + APPROVAL_DELAY + ".",
     rejected: (name) => name + " was rejected.",
     removedDone: (name) => name + " was removed.",
     someoneDecided: (name) => name + " was already decided by someone else. The page shows what it is now.",
@@ -1171,7 +1173,8 @@ export const S = {
     terminateFacts: { user: "User", node: "Node", login: "Login", origin: "Origin", started: "Started" },
     terminateStarted: (when, ago) => when + ", " + ago,
     terminateEffects: (who, node) => [
-      "Ends " + who + "\u2019s shell on " + node + " and every program running in it, within 5 seconds.",
+      "Ends the connection and the shell of " + who + "\u2019s session on " + node + " within 5 seconds.",
+      "A program that was started without a terminal can keep running on the node. An administrator must stop it there.",
       who + " sees: \u201cAn administrator ended this session.\u201d Your name is not shown to them; it is in the audit log.",
       "People watching the session are disconnected.",
       "The recording is kept. " + who + " can connect again: to stop that, revoke the user instead.",
@@ -1511,7 +1514,7 @@ export const S = {
       introPrefix: (prefix) => "On the server, as root. Choose the name of this server; it must start with " + prefix + ".",
       nameLabel: "Name of this server",
       nameInvalid: (prefix) => "The name must start with " + prefix + " and use lower-case letters, digits and dashes, at most 63 characters.",
-      install: "Install the jaunt-agent package on the server first; docs/install.md, section Install the node agent, covers the apt repository and the archive.",
+      install: "Install the jaunt-agent package on the server first; the documentation, section Install the node agent, covers the apt repository and the archive.",
       fileHeading: "Put the token in a file on the server",
       fileTitle: "Run on the server, as root",
       fileNote: "Paste the token when the command waits, press Enter, then Ctrl-D.",
@@ -1682,6 +1685,7 @@ export const S = {
       caInvalid: "Use an absolute path with letters, digits and . _ - / + @ only.",
       agentRequired: "Choose the agent first.",
     },
+    yamlPlace: "Add it as one more item under the existing \u201cservices:\u201d key of the file, indented like the other items. If the file has no \u201cservices:\u201d key yet, put the line \u201cservices:\u201d above it; a second \u201cservices:\u201d key makes the agent refuse the file.",
     apply: {
       heading: "Reload the agent",
       snippetTitle: (node) => "On " + node,
@@ -1691,14 +1695,14 @@ export const S = {
       check: "The reload command exits 0 even when the agent refuses the file. Check the result:",
       checkCommand: "journalctl -u jaunt-agent -o cat | grep agent.config",
       checkResult: "agent.config.reloaded means the new set is in use. agent.config.reload_failed names the reason, and the old set stays.",
-      older: "An agent installed before reload support has a unit without ExecReload, and a reload signal stops it. On such a node, first do the one-time fix in docs/operations.md, section “Adding or changing a service on a node”; after that, reload works.",
+      older: "An agent installed before reload support has a unit without ExecReload, and a reload signal stops it. On such a node, first do the one-time fix described in the documentation, section “Adding or changing a service on a node”; after that, reload works.",
       watch: "I reloaded the agent, start watching",
       needs: "Finish the steps above first.",
       idle: "After you reload the agent, start watching here. This page then checks every few seconds.",
       changed: "The details changed, so watching stopped. Start watching again.",
       watching: "Watching…",
     },
-    approvalDelay: "Approval takes effect within about a minute.",
+    approvalDelay: "Approval " + APPROVAL_DELAY + ".",
     rejectedBefore: {
       title: (name) => "A rejection exists for " + name + " with this address and these labels on this server.",
       body: "The settings may differ from what you entered. Nobody is asked about it until it changes. Forget the rejection and Jaunt asks again.",
