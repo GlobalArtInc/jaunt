@@ -1,5 +1,6 @@
 import { encodeSegment } from "./dom.js";
 import { S } from "./strings.js";
+import { CLUSTERS_PATH, createKubeInfo } from "./terminal/kube-info.js";
 
 const TARGETS = "/v1/web/terminal/targets";
 const RECENT = "/v1/web/terminal/recent";
@@ -106,7 +107,7 @@ export function readTerminalConfig(body) {
   };
 }
 
-export function createConnectInfo(api) {
+export function createConnectInfo(api, { clock } = {}) {
   let pending = null;
   let targets = null;
   let byNode = new Map();
@@ -122,6 +123,8 @@ export function createConnectInfo(api) {
       listener();
     }
   }
+
+  const kube = createKubeInfo(api, { clock, onChange: notify });
 
   async function fetchOne(path) {
     try {
@@ -139,7 +142,8 @@ export function createConnectInfo(api) {
   }
 
   async function fetchAll() {
-    const [targetsReply, configReply, recentReply, limitsReply] = await Promise.all([fetchOne(TARGETS), fetchOne(CLIENT_CONFIG), fetchOne(RECENT), fetchOne(LIMITS)]);
+    const [targetsReply, configReply, recentReply, limitsReply, clustersReply] = await Promise.all([fetchOne(TARGETS), fetchOne(CLIENT_CONFIG), fetchOne(RECENT), fetchOne(LIMITS), fetchOne(CLUSTERS_PATH)]);
+    kube.setClusters(clustersReply);
     targets = readTargets(targetsReply.body);
     byNode = new Map((targets || []).map((target) => [target.node, target]));
     targetsStatus = targets === null ? (targetsReply.status === null ? 500 : targetsReply.status) : null;
@@ -163,7 +167,9 @@ export function createConnectInfo(api) {
       terminal = null;
       config = { maxPerUser: null, idleTimeoutSecs: null };
       targetsStatus = null;
+      kube.reset();
     },
+    kube,
     terminalEnabled: () => terminal,
     markTerminal(enabled) {
       terminal = enabled;

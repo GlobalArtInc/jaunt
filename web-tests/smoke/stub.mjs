@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import { extname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { createKubeBackend } from "./kube-stub.mjs";
 import { createTerminalBackend } from "./terminal-stub.mjs";
 
 const ASSETS = resolve(process.env.JAUNT_ASSETS || fileURLToPath(new URL("../../crates/jaunt-web/assets", import.meta.url)));
@@ -184,6 +185,7 @@ export async function startStub({ permissions }) {
     enrolments: new Map(),
     sessionsTokens: new Map(),
     lookupLimited: false,
+    adminCalls: [],
     targets: null,
     recent: [],
     recordings: new Map(),
@@ -195,7 +197,8 @@ export async function startStub({ permissions }) {
     log: [],
   };
   const origin = { value: "" };
-  const terminal = createTerminalBackend({ origin });
+  const kube = createKubeBackend();
+  const terminal = createTerminalBackend({ origin, kube });
 
   function auditEvents() {
     const events = [];
@@ -404,6 +407,9 @@ export async function startStub({ permissions }) {
       return;
     }
     let match;
+    if (path.startsWith("/v1/admin/")) {
+      state.adminCalls.push(method + " " + path);
+    }
     const current = sessionOf(request);
     if (!current) {
       send(response, 401, { error: "unauthorized" });
@@ -438,6 +444,10 @@ export async function startStub({ permissions }) {
       if (method === "PUT" && !entry.pinned && state.targets.filter((target) => target.pinned).length >= 50) return send(response, 409, { error: "too_many_pins" });
       entry.pinned = method === "PUT";
       return send(response, 204, undefined);
+    }
+    if (path.startsWith("/v1/web/kube/")) {
+      const reply = path === "/v1/web/kube/ticket" && method === "POST" ? (kube.control.enabled ? terminal.issueKube(current, await body(request)) : { status: 404, body: { error: "not_found" } }) : await kube.route(path, method, method === "POST" ? await body(request) : undefined);
+      return send(response, reply.status, reply.body, reply.headers);
     }
     if (path === "/v1/web/terminal/ticket" && method === "POST") {
       const reply = terminal.issue(current, await body(request), state.targets);
@@ -759,13 +769,14 @@ export async function startStub({ permissions }) {
       response.end();
     });
   });
-  server.on("upgrade", (request, socket) => terminal.upgrade(request, socket, sessionOf));
+  server.on("upgrade", (request, socket) => (request.url.startsWith("/v1/web/kube/") ? terminal.upgradeKube(request, socket, sessionOf) : terminal.upgrade(request, socket, sessionOf)));
   await new Promise((done) => server.listen(0, "127.0.0.1", done));
   origin.value = "http://127.0.0.1:" + server.address().port;
   return {
     origin: origin.value,
     state,
     terminal: terminal.control,
+    kube: kube.control,
     async enrol(name, labels) {
       const reply = await fetch(origin.value + "/v1/agent/enroll", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name, labels }) });
       return (await reply.json()).code;

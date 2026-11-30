@@ -7,6 +7,7 @@ import { closeOpenMenu } from "./menu.js";
 import { createConnectInfo } from "./connect.js";
 import { firstAllowedHref, hasPermission } from "./nav.js";
 import { createShell } from "./shell.js";
+import { terminalHooks } from "./terminal/hooks.js";
 import { createWorkspace } from "./terminal/workspace.js";
 import { button } from "./ui.js";
 import { auditView } from "./views/audit.js";
@@ -122,7 +123,7 @@ export function start(root) {
     },
   });
 
-  const connect = createConnectInfo(api);
+  const connect = createConnectInfo(api, { clock: () => terminalHooks.connection.clock });
   connect.onChange(() => refreshNav());
 
   function runCleanups() {

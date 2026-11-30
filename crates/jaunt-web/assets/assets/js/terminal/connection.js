@@ -1,9 +1,13 @@
 import { clampSize } from "./fit.js";
+import { isKubeTarget } from "./kube-names.js";
+import { normaliseTarget } from "./targets.js";
 
 export const SUBPROTOCOL = "jaunt-terminal.v1";
 export const TICKET_PREFIX = "jaunt-ticket.";
 export const TICKET_PATH = "/v1/web/terminal/ticket";
 export const SOCKET_PATH = "/v1/web/terminal";
+export const KUBE_TICKET_PATH = "/v1/web/kube/ticket";
+export const KUBE_SOCKET_PATH = "/v1/web/kube/terminal";
 export const PING_INTERVAL_MS = 20000;
 export const RECENT_INPUT_MS = 10000;
 export const DEAD_PEER_MS = 60000;
@@ -18,10 +22,11 @@ const MAX_SIGNAL_LENGTH = 32;
 const OPEN = 1;
 const TICKET_SHAPE = /^[A-Za-z0-9._~-]{16,128}$/;
 const SESSION_ID_SHAPE = /^[A-Za-z0-9._-]{1,128}$/;
+const KUBE_SESSION_ID_SHAPE = /^k-[0-9a-f]{32}$/;
+const MAX_EXIT_STATUS = 255;
 const SIGNAL_SHAPE = /^[A-Za-z0-9_+-]+$/;
-const ERROR_CODES = new Set(["denied", "unavailable", "limit", "revoked", "timeout", "stalled", "terminated", "account_refused", "account_failed", "no_account"]);
+const SHARED_ERROR_CODES = ["denied", "unavailable", "limit", "revoked", "timeout", "stalled", "terminated"];
 const REFERENCE_SHAPE = /^[DH]-[0-9A-F]{8}$/;
-const STAGES = new Set(["node", "account", "shell"]);
 const RECORDING_MODES = new Set(["full", "output", "off"]);
 const MAX_HOME_CHARS = 256;
 const MAX_NODE_MS = 3600000;
@@ -43,16 +48,59 @@ export function realHooks() {
   };
 }
 
-export function socketUrl(base, { node, login, cols, rows }) {
-  const url = new URL(SOCKET_PATH, base);
+const KINDS = {
+  ssh: {
+    ticketPath: TICKET_PATH,
+    socketPath: SOCKET_PATH,
+    sessionId: SESSION_ID_SHAPE,
+    valid: (target) => typeof target.node === "string" && target.node !== "" && typeof target.login === "string" && target.login !== "",
+    fields: (target) => [
+      ["node", target.node],
+      ["login", target.login],
+    ],
+    errorCodes: new Set([...SHARED_ERROR_CODES, "account_refused", "account_failed", "no_account"]),
+    stages: new Set(["node", "account", "shell"]),
+  },
+  kube: {
+    ticketPath: KUBE_TICKET_PATH,
+    socketPath: KUBE_SOCKET_PATH,
+    sessionId: KUBE_SESSION_ID_SHAPE,
+    valid: isKubeTarget,
+    fields: (target) => [
+      ["cluster", target.cluster],
+      ["namespace", target.namespace],
+      ["pod", target.pod],
+      ["container", target.container],
+      ["user", target.user],
+    ],
+    errorCodes: new Set([...SHARED_ERROR_CODES, "cluster_denied", "not_found", "exec_failed", "too_many_requests"]),
+    stages: new Set(["node", "shell"]),
+  },
+};
+
+function present(fields) {
+  return fields.filter(([, value]) => value !== null && value !== undefined);
+}
+
+export function ticketBody(target) {
+  return Object.fromEntries(present(KINDS[target.kind].fields(target)));
+}
+
+export function socketUrlFor(base, target, { cols, rows }) {
+  const url = new URL(KINDS[target.kind].socketPath, base);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
   url.search = "";
   url.hash = "";
-  url.searchParams.set("node", node);
-  url.searchParams.set("login", login);
+  for (const [name, value] of present(KINDS[target.kind].fields(target))) {
+    url.searchParams.set(name, value);
+  }
   url.searchParams.set("cols", String(cols));
   url.searchParams.set("rows", String(rows));
   return url.toString();
+}
+
+export function socketUrl(base, { node, login, cols, rows }) {
+  return socketUrlFor(base, { kind: "ssh", node, login }, { cols, rows });
 }
 
 export function ticketCause(error) {
@@ -145,12 +193,14 @@ function readHome(message) {
 }
 
 function readExit(message) {
-  const status = Number.isInteger(message.status) ? message.status : null;
+  const status = Number.isInteger(message.status) && message.status >= 0 && message.status <= MAX_EXIT_STATUS ? message.status : null;
   const signal = typeof message.signal === "string" && message.signal.length <= MAX_SIGNAL_LENGTH && SIGNAL_SHAPE.test(message.signal) ? message.signal : null;
   return { status, signal };
 }
 
-export function createConnection({ api, node, login, size, hooks = realHooks(), handlers }) {
+export function createConnection({ api, target: given, node, login, size, hooks = realHooks(), handlers }) {
+  const target = normaliseTarget(given || { node, login });
+  const kind = KINDS[target.kind];
   const { clock } = hooks;
   const encoder = new TextEncoder();
   let socket = null;
@@ -265,7 +315,7 @@ export function createConnection({ api, node, login, size, hooks = realHooks(), 
     }
     ready = true;
     readyAt = clock.now();
-    sessionId = typeof message.session_id === "string" && SESSION_ID_SHAPE.test(message.session_id) ? message.session_id : null;
+    sessionId = typeof message.session_id === "string" && kind.sessionId.test(message.session_id) ? message.session_id : null;
     lastInboundAt = readyAt;
     lastTickAt = readyAt;
     normalTicks = 0;
@@ -300,7 +350,7 @@ export function createConnection({ api, node, login, size, hooks = realHooks(), 
     if (message.t === "ready") {
       onReady(message);
     } else if (message.t === "progress") {
-      if (STAGES.has(message.stage) && !ready && !ended && handlers.onProgress) {
+      if (kind.stages.has(message.stage) && !ready && !ended && handlers.onProgress) {
         handlers.onProgress(message.stage);
       }
     } else if (message.t === "idle") {
@@ -311,7 +361,7 @@ export function createConnection({ api, node, login, size, hooks = realHooks(), 
     } else if (message.t === "exit") {
       exit = readExit(message);
     } else if (message.t === "error") {
-      if (typeof message.code === "string" && ERROR_CODES.has(message.code)) {
+      if (typeof message.code === "string" && kind.errorCodes.has(message.code)) {
         errorCode = message.code;
         reference = readReference(message.ref);
       }
@@ -356,7 +406,7 @@ export function createConnection({ api, node, login, size, hooks = realHooks(), 
     const wanted = clampSize(size() || { cols: 80, rows: 24 });
     sentSize = wanted;
     try {
-      socket = hooks.createSocket(socketUrl(hooks.base(), { node, login, cols: wanted.cols, rows: wanted.rows }), [SUBPROTOCOL, TICKET_PREFIX + ticket]);
+      socket = hooks.createSocket(socketUrlFor(hooks.base(), target, { cols: wanted.cols, rows: wanted.rows }), [SUBPROTOCOL, TICKET_PREFIX + ticket]);
       socket.binaryType = "arraybuffer";
     } catch {
       finish("connect_failed");
@@ -372,9 +422,13 @@ export function createConnection({ api, node, login, size, hooks = realHooks(), 
       return;
     }
     setPhase("starting");
+    if (!kind.valid(target)) {
+      finish("invalid");
+      return;
+    }
     let reply;
     try {
-      reply = await api.post(TICKET_PATH, { node, login });
+      reply = await api.post(kind.ticketPath, ticketBody(target));
     } catch (error) {
       const cause = ticketCause(error);
       const body = error && error.body ? error.body : null;

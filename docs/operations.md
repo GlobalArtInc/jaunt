@@ -999,6 +999,10 @@ The console lists what the user may reach before a shell is opened. The cluster 
 - When the browser goes away, `jauntd` stops or a listing fails, the connection to the cluster is dropped at once; after a successful listing it is closed with a TLS `close_notify`, within at most 1 second past the 15 seconds.
 - With the web terminal off, or without `services.domain`, every `/v1/web/kube/*` route answers 404, so the console hides the Kubernetes entry.
 
+#### Open a terminal in a pod from the console
+
+In the console, open the Connect menu of a Kubernetes cluster, on the Resources list or on the cluster page, and choose "Open a terminal in a pod…". The Terminal page (`#/terminal?cluster=NAME`) walks through the cluster, the Kubernetes user (only when the policy gives several), the namespace, the pod and the container, then opens the shell as a tab next to the SSH terminals. New terminal in the Terminal workspace has the same picker behind its Server / Kubernetes pod switch. What it needs: the web terminal on with `web_terminal.kube` (otherwise the entry is hidden), a Kubernetes API server 1.30 or newer, a policy role that gives the cluster, and Kubernetes RBAC for `create` on `pods/exec` (see [Kubernetes](#kubernetes) above). The picker shows whether the session is recorded, as the cluster's `recording` says. Every list it makes signs in to the cluster for you and counts in the limit of 10 X.509 certificates a minute that the command line shares, so the page keeps the namespaces for a minute and the pods for 20 seconds, never refreshes by itself and shows a countdown when the server says to wait. A Kubernetes terminal has no Reconnect: after it ends, "Choose again" lists the pods again.
+
 ## Service approval
 
 An agent announces its Kubernetes, database and TCP services (`POST /v1/agent/services`) when its tunnel connects and after each reload of its configuration. A new service waits for an administrator with `nodes.approve`. The approval covers the whole revision: the kind, the name and the labels, and the address and the settings of its kind, every one of them:

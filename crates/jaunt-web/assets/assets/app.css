@@ -970,6 +970,68 @@ table.data th.cell-primary > .cv { display: block; }
   table.data td.cell-check::before { content: none; }
 }
 
+.kpick { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-4); min-width: 0; }
+.kpick .guide { margin: 0; }
+.kpick .guide-step { padding: var(--space-4) var(--space-5); margin-bottom: var(--space-3); }
+.kpick .guide-step:last-child { margin-bottom: 0; }
+.kpick .guide-step.later { background: var(--surface); }
+.kpick .guide-step.later .guide-body > h2 { color: var(--text-muted); margin-bottom: 0; }
+.kpick .guide-body > h2 { margin-bottom: var(--space-2); }
+.kpick .guide-body > p { margin: 0 0 var(--space-3); }
+.kpick .guide-summary .mono { font-weight: 600; overflow-wrap: anywhere; min-width: 0; }
+.kpick .guide-summary .btn { margin-left: auto; }
+.kpick .search-field { margin: var(--space-2) 0 var(--space-3); }
+
+.pick-list { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--space-2); grid-template-columns: minmax(0, 1fr); min-width: 0; }
+.pick-list.cols { grid-template-columns: repeat(auto-fill, minmax(min(100%, 12rem), 1fr)); }
+.pick-list > li { min-width: 0; }
+.pick-btn {
+  display: flex; align-items: center; gap: var(--space-3); width: 100%; min-height: var(--touch); padding: var(--space-2) var(--space-4);
+  font: inherit; text-align: left; color: var(--text); background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-md); cursor: pointer; min-width: 0;
+}
+.pick-btn:hover { border-color: var(--border-strong); }
+.pick-btn .mono { font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
+.pick-more { margin: var(--space-3) 0 0; }
+
+.quick-row .cont-line { flex-basis: 100%; min-width: 0; overflow-wrap: anywhere; }
+.quick-row.is-chosen { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); background: var(--bg); }
+.pick-login.is-off { border-style: dashed; background: var(--surface-2); cursor: not-allowed; color: var(--text-muted); }
+.pick-login .why { margin-left: auto; font-size: var(--fs-sm); color: var(--text-muted); }
+.run { white-space: nowrap; }
+.run-on { color: var(--ok); }
+.run-off { color: var(--text-muted); }
+
+.manual { margin-top: var(--space-3); }
+.manual .field input { font-family: var(--font-mono); }
+
+.rec-plate {
+  display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3);
+  padding: var(--space-3) var(--space-4); border: 1px solid var(--border-strong); border-radius: var(--radius-md); background: var(--surface);
+}
+.rec-plate p { margin: 0; flex: 1 1 16rem; min-width: 0; }
+.rec-plate .badge { font-size: var(--fs-body); }
+.target-line { margin: 0; overflow-wrap: anywhere; }
+.target-line .mono { font-weight: 600; }
+
+.skel-list { list-style: none; margin: var(--space-3) 0 0; padding: 0; display: grid; gap: var(--space-2); grid-template-columns: repeat(auto-fill, minmax(min(100%, 12rem), 1fr)); }
+.skel-list li { height: var(--touch); border-radius: var(--radius-md); background: var(--surface-2); border: 1px solid var(--border); }
+.kpick .status-row { padding: var(--space-3) 0 0; }
+
+.ttab-btn .lbl.kube, .switcher-btn .lbl.kube { display: inline-flex; min-width: 0; font-family: var(--font-mono); font-size: var(--fs-mono); }
+.lbl.kube .pre { flex: 0 10000 auto; min-width: 1ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-muted); font-weight: 400; }
+.lbl.kube .tail { flex: 0 1 auto; min-width: 3ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ttab-btn .kind-ic, .switcher-btn .kind-ic { width: 16px; height: 16px; color: var(--accent); flex: none; }
+.ttab.kube { max-width: 22rem; }
+.switcher > .icon-btn { flex: none; }
+.switcher-btn .count { white-space: nowrap; }
+.modal .chip, .kpick .chip { font-size: var(--fs-body); white-space: normal; overflow-wrap: anywhere; }
+.footer-slot { display: contents; }
+.open-panel { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-4); min-width: 0; }
+.switcher-mark { display: inline-flex; flex: none; color: var(--accent); }
+.switcher-mark .icon { width: 16px; height: 16px; }
+.kind-switch .seg { max-width: 100%; }
+.refresh-line { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin: var(--space-2) 0 0; }
+
 @media (pointer: coarse), (max-width: 520px) {
   .btn, .btn-sm { min-height: var(--touch); }
   .icon-btn, .sid .icon-btn, .ttab .icon-btn { width: var(--touch); height: var(--touch); }

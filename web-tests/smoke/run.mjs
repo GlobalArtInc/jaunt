@@ -367,7 +367,7 @@ async function runMatrix(browser, stub, width, theme) {
   const page = await browserContext.newPage();
   const problems = [];
   page.on("console", (message) => {
-    const optional = /\/v1\/(web\/terminal\/(targets|recent|limits)|client-config)$/.test(message.location().url || "") && /status of 404/.test(message.text());
+    const optional = /\/v1\/(web\/terminal\/(targets|recent|limits)|web\/kube\/clusters|client-config)$/.test(message.location().url || "") && /status of 404/.test(message.text());
     const refused = /\/v1\/web\/resources/.test(message.location().url || "") && /status of 500/.test(message.text());
     const tokenLimit = /\/v1\/admin\/join-tokens$/.test(message.location().url || "") && /status of 409/.test(message.text());
     if (message.type() === "error" && !optional && !refused && !tokenLimit && !/status of (401|429)/.test(message.text())) problems.push("console: " + message.text());
@@ -408,6 +408,32 @@ async function runMatrix(browser, stub, width, theme) {
   await page.waitForSelector(".menu");
   await shot(page, "resources-connect-kubernetes", context, { focus: false, fullPage: false });
   await page.keyboard.press("Escape");
+  stub.kube.enabled = true;
+  stub.kube.clusters.push({ cluster: "staging", labels: { env: "staging" }, connected: false, users: ["view"], recording: "off" });
+  await page.reload();
+  await page.waitForSelector("table.data tbody tr");
+  await page.waitForTimeout(150);
+  await page.click("table.data tbody tr:has(a.name:text-is('prod-eu')) .btn-connect");
+  await page.waitForSelector(".menu");
+  const kubeLabels = await page.locator(".menu [role=menuitem] .menu-label").allTextContents();
+  if (kubeLabels[0] !== "Open a terminal in a pod…") failures.push(context + ": the first entry of the cluster menu is " + JSON.stringify(kubeLabels));
+  await shot(page, "resources-connect-kubernetes-terminal", context, { focus: false, fullPage: false });
+  await page.keyboard.press("Escape");
+  await page.click("table.data tbody tr:has(a.name:text-is('staging')) .btn-connect");
+  await page.waitForSelector(".menu");
+  if ((await page.locator('.menu [role=menuitem][aria-disabled="true"]').count()) !== 1) failures.push(context + ": the offline cluster does not show the entry disabled");
+  await shot(page, "resources-connect-kubernetes-offline", context, { focus: false, fullPage: false });
+  await page.keyboard.press("Escape");
+  await page.click("table.data tbody tr:has(a.name:text-is('prod-eu')) .btn-connect");
+  await page.click(".menu [role=menuitem] >> nth=0");
+  await page.waitForSelector(".kpick .guide-step.current");
+  if ((await page.evaluate(() => location.hash)) !== "#/terminal?cluster=prod-eu") failures.push(context + ": the entry went to " + (await page.evaluate(() => location.hash)));
+  await shot(page, "kube-picker-from-entry", context, { focus: false });
+  stub.kube.enabled = false;
+  stub.kube.clusters.pop();
+  await page.goto(stub.origin + "/#/resources");
+  await page.reload();
+  await page.waitForSelector("table.data tbody tr");
   await page.click("table.data tbody tr:has(a.name:text-is('internal-wiki')) .btn-connect");
   await page.waitForSelector(".menu");
   await shot(page, "resources-connect-tcp", context, { focus: false, fullPage: false });
@@ -848,7 +874,7 @@ async function runPerson(browser, width, theme) {
   const page = await browserContext.newPage();
   const problems = [];
   page.on("console", (message) => {
-    const optional = /\/v1\/(web\/terminal\/(targets|recent|limits)|client-config)$/.test(message.location().url || "") && /status of 404/.test(message.text());
+    const optional = /\/v1\/(web\/terminal\/(targets|recent|limits)|web\/kube\/clusters|client-config)$/.test(message.location().url || "") && /status of 404/.test(message.text());
     if (message.type() === "error" && !optional && !/status of 401/.test(message.text())) problems.push("console: " + message.text());
   });
   page.on("pageerror", (error) => problems.push("pageerror: " + error.message));

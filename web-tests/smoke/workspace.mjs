@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 
 import { PANE, closeAllTabs, fail, failures, instrument, layout, quickOpen, until, waitConnected } from "./kit.mjs";
+import { kubeEnds, kubePicker, kubeScreens } from "./kube.mjs";
 import { startStub } from "./stub.mjs";
 
 const OUT = (process.env.SCREENSHOT_DIR || fileURLToPath(new URL("../screenshots-out/t2b/", import.meta.url))).replace(/\/?$/, "/");
@@ -379,6 +380,9 @@ async function runContext(browser, stub, width, theme) {
   await tabsScreens(page, stub, context, width, theme, narrow);
   await stateScreens(page, stub, context, width, theme, narrow);
   await sessionsScreens(page, stub, context, width, theme, narrow);
+  await kubeScreens(page, stub, context, width, theme, narrow, snap);
+  await kubeEnds(page, stub, context, width, theme, narrow, snap);
+  await kubePicker(page, stub, context, width, theme, narrow, snap);
   const violations = await page.evaluate(() => window.__csp);
   if (violations.length > 0) fail(context, "CSP violations: " + violations.join("; "));
   if (stub.terminal.violations.length > 0) fail(context, "the stub saw messages outside the contract: " + stub.terminal.violations.join("; "));
@@ -410,7 +414,7 @@ async function main() {
     for (const entry of failures) console.error(" - " + entry);
     process.exitCode = 1;
   } else {
-    console.log("workspace: Resources page Connect menu, quick open, tabs, switching keys, close rules, header, steps, states, idle, Sessions origin and terminate passed");
+    console.log("workspace: Resources page Connect menu, quick open, tabs, switching keys, close rules, header, steps, states, idle, Sessions origin and terminate, and the Kubernetes pod terminal (picker steps and states, tabs, ends, hostile names) passed");
   }
 }
 

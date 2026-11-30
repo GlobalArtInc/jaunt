@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 
 import { PANE, clickTool, closeAllTabs, fail, failures, instrument, layout, quickOpen, until, waitConnected } from "./kit.mjs";
+import { arrangeKube, openKubeTerminal } from "./kube.mjs";
 import { startStub } from "./stub.mjs";
 
 const OUT = fileURLToPath(new URL("../screenshots-out/", import.meta.url));
@@ -572,6 +573,105 @@ async function runAccount(browser, stub, width, theme) {
   await browserContext.close();
 }
 
+async function runKube(browser, stub, width, theme) {
+  const context = `kube-${theme}-${width}`;
+  const narrow = width <= 520;
+  arrangeKube(stub);
+  stub.setTargets(FLEET);
+  const browserContext = await browser.newContext({ viewport: { width, height: width < 600 ? 800 : 900 }, colorScheme: theme, deviceScaleFactor: 1, reducedMotion: "reduce" });
+  const { page, problems, requests } = await instrument(browserContext, stub.origin);
+  const sockets = [];
+  page.on("websocket", (socket) => sockets.push(socket.url()));
+  stub.terminal.sessions.length = 0;
+  await page.goto(stub.origin + "/");
+  await page.click("a.btn-primary");
+  await page.waitForSelector(".rail a", { state: "attached" });
+  await page.goto(stub.origin + "/#/terminal");
+  await page.waitForSelector(".panel.quick");
+  await trackTerminals(page);
+  const session = await openKubeTerminal(page, stub, context, narrow, {});
+  await page.waitForSelector(`${PANE} .term-host canvas`);
+  await waitConnected(page);
+  await waitForText(page, "app@ledger-0", context);
+  await shot(page, "session", context);
+  await layout(page, context, "session", narrow);
+  if (sockets.length !== 1 || !sockets[0].includes("/v1/web/kube/terminal?cluster=prod-eu&namespace=payments&pod=ledger-0&container=ledger&user=alice%40example.com&cols=")) fail(context, "the socket address is " + JSON.stringify(sockets));
+  if (sockets[0].includes("ticket")) fail(context, "the ticket is in the address");
+  const titleBefore = await page.title();
+  const clipboardBefore = await page.evaluate(() => window.__clipboard);
+  const requestsBefore = requests.length;
+  const scriptsBefore = await page.evaluate(() => document.querySelectorAll("script").length);
+  const hostileFrom = session.input.length;
+  await page.click(`${PANE} .term-host`);
+  await page.keyboard.type("hostile");
+  await page.keyboard.press("Enter");
+  await waitForText(page, "end of hostile output", context, 20000);
+  await page.waitForTimeout(500);
+  await shot(page, "hostile", context);
+  await layout(page, context, "hostile", narrow);
+  const hostile = await page.evaluate(() => ({
+    pwned: window.__pwned,
+    clipboard: window.__clipboard,
+    opened: window.__opened,
+    scripts: document.querySelectorAll("script").length,
+    foreign: document.querySelectorAll("main img, main iframe, main object, main embed, main svg[onload]").length,
+    longest: Math.max(0, ...window.__long, window.__drift),
+    hash: location.hash,
+  }));
+  if ((await page.title()) !== titleBefore) fail(context, "hostile output changed the page title");
+  if (hostile.clipboard !== clipboardBefore) fail(context, "hostile output touched the clipboard");
+  if (hostile.opened !== 0) fail(context, "hostile output opened a window");
+  if (hostile.pwned !== undefined) fail(context, "hostile output ran script");
+  if (hostile.foreign !== 0) fail(context, "hostile output created elements");
+  if (hostile.scripts !== scriptsBefore) fail(context, "hostile output added a script");
+  if (hostile.longest >= 500) fail(context, `hostile output kept the main thread busy for ${Math.round(hostile.longest)} ms`);
+  const foreign = requests.slice(requestsBefore).filter((url) => !url.startsWith(stub.origin));
+  if (foreign.length > 0) fail(context, "hostile output caused requests: " + foreign.join(", "));
+  const fromHostile = session.input.slice(hostileFrom).map((bytes) => String.fromCharCode(...bytes)).join("");
+  if (fromHostile.replace("hostile\r", "") !== "") fail(context, "hostile output made the page send " + JSON.stringify(fromHostile));
+  const beforeQueries = session.input.length;
+  await page.keyboard.type("queries");
+  await page.keyboard.press("Enter");
+  await waitForText(page, "end of queries", context);
+  await page.waitForTimeout(500);
+  const replies = session.input.slice(beforeQueries).map((bytes) => String.fromCharCode(...bytes)).join("").replace("queries\r", "");
+  if (!ALLOWED_REPLY.test(replies)) fail(context, "unexpected reply to terminal queries: " + JSON.stringify(replies));
+  notes.push(`${context}: hostile stream on a Kubernetes terminal, longest main-thread task ${Math.round(hostile.longest)} ms, replies to queries ${JSON.stringify(replies)}`);
+  await endViaExit(page, context, "kube exit");
+  const violations = await page.evaluate(() => window.__csp);
+  if (violations.length > 0) fail(context, "CSP violations: " + violations.join("; "));
+  if (stub.kube.violations.length > 0 || stub.terminal.violations.length > 0) fail(context, "requests outside the contract: " + stub.kube.violations.concat(stub.terminal.violations).join("; "));
+  for (const problem of problems) fail(context, problem);
+  await browserContext.close();
+}
+
+async function runKubeOff(browser, width) {
+  const context = `kube-off-${width}`;
+  const stub = await startStub({ permissions: [] });
+  stub.setTargets(FLEET);
+  const browserContext = await browser.newContext({ viewport: { width, height: 800 }, deviceScaleFactor: 1, reducedMotion: "reduce" });
+  const { page, problems, requests } = await instrument(browserContext, stub.origin);
+  await page.goto(stub.origin + "/");
+  await page.click("a.btn-primary");
+  await page.waitForSelector(".rail a", { state: "attached" });
+  await page.goto(stub.origin + "/#/terminal?cluster=prod-eu");
+  await page.waitForSelector("text=Terminals in pods are turned off");
+  await shot(page, "kube-off", context);
+  await layout(page, context, "kube-off", width <= 520);
+  stub.kube.enabled = true;
+  await page.goto(stub.origin + "/#/terminal?cluster=unknown-one");
+  await page.reload();
+  await page.waitForSelector("text=You cannot open terminals in this cluster");
+  await shot(page, "kube-not-allowed", context);
+  await layout(page, context, "kube-not-allowed", width <= 520);
+  const admin = requests.filter((url) => /\/v1\/admin\//.test(url));
+  if (admin.length > 0) fail(context, "admin requests from a person: " + admin.join(", "));
+  if (stub.state.adminCalls.length > 0) fail(context, "the server saw admin calls from a person at #/terminal?cluster=: " + stub.state.adminCalls.join(", "));
+  for (const problem of problems) fail(context, problem);
+  await browserContext.close();
+  await stub.close();
+}
+
 async function runDisabled(browser, width) {
   const context = `disabled-${width}`;
   const stub = await startStub({ permissions: ["nodes.approve"] });
@@ -617,10 +717,12 @@ async function main() {
         await runContext(browser, stub, width, theme);
         await runLongNames(browser, stub, width, theme);
         await runAccount(browser, stub, width, theme);
+        await runKube(browser, stub, width, theme);
       }
     }
     for (const width of WIDTHS) {
       await runDisabled(browser, width);
+      await runKubeOff(browser, width);
       await runEmpty(browser, width);
     }
   } finally {
@@ -634,7 +736,7 @@ async function main() {
     for (const entry of failures) console.error(" - " + entry);
     process.exitCode = 1;
   } else {
-    console.log("web terminal: picker, session, resize, key bar, hostile output, queries, close handling and CSP checks passed");
+    console.log("web terminal: picker, session, resize, key bar, hostile output, queries, close handling, the Kubernetes pod terminal (hostile output, queries, the feature off, a cluster the person cannot use) and CSP checks passed");
   }
 }
 

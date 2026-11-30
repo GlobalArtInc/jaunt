@@ -5,7 +5,7 @@ import { icon } from "../icons.js";
 import { menuButton } from "../menu.js";
 import { S } from "../strings.js";
 import { button } from "../ui.js";
-import { createQuickOpen } from "./quick-open.js";
+import { createOpenPanel } from "./open-panel.js";
 import { createSession } from "./screen.js";
 import { createTabs } from "./tabs.js";
 
@@ -18,6 +18,26 @@ function isNarrow() {
 function glyphNode(session) {
   const [className, char] = session.snapshot().glyph;
   return el("span", { class: "st " + className, "aria-hidden": "true", text: char });
+}
+
+function kindMark(session) {
+  if (session.kind !== "kube") {
+    return null;
+  }
+  const mark = icon("kubernetes");
+  mark.classList.add("kind-ic");
+  return mark;
+}
+
+function paintLabel(node, session, plain) {
+  if (session.tab === null) {
+    node.className = plain;
+    node.textContent = session.label;
+    return node;
+  }
+  node.className = "lbl kube";
+  replace(node, el("span", { class: "pre", text: session.tab.pre }), el("span", { class: "tail", text: session.tab.tail }));
+  return node;
 }
 
 export function createWorkspace({ host, api, connect, announce, markTerminalOff, onChange, setTitle, now = () => Date.now() }) {
@@ -41,12 +61,13 @@ export function createWorkspace({ host, api, connect, announce, markTerminalOff,
   });
   const tabbar = el("div", { class: "tabbar" }, tablist, newButton, limitHint, el("div", { class: "tabbar-end" }, countText, allMenu.element));
   const switcherGlyph = el("span", { class: "st", "aria-hidden": "true" });
+  const switcherMark = el("span", { class: "switcher-mark", "aria-hidden": "true", hidden: true });
   const switcherLabel = el("span", { class: "mono" });
   const switcherWords = el("span", { class: "visually-hidden" });
   const switcherCount = el("span", { class: "count" });
   const switcherMenu = menuButton({
     className: "btn switcher-btn",
-    content: [switcherGlyph, switcherLabel, switcherWords, switcherCount, icon("chevronDown", { size: "sm" })],
+    content: [switcherGlyph, switcherMark, switcherLabel, switcherWords, switcherCount, icon("chevronDown", { size: "sm" })],
     items: () => menuEntries(),
   });
   const switcherNew = el("button", { type: "button", class: "icon-btn", "aria-label": text.newTerminal, on: { click: () => openNew({}) } }, icon("plus"));
@@ -62,13 +83,15 @@ export function createWorkspace({ host, api, connect, announce, markTerminalOff,
     onChange: () => changed(),
     terminalCount: () => tabs.count(),
     markTerminalOff: () => markTerminalOff(),
+    markKubeOff: () => connect.kube.markOff(),
+    noteKubeRate: (seconds) => connect.kube.noteRate(seconds),
     requestNew: (preselect) => openNew(preselect || {}),
     showTerminals: () => showTerminals(),
     requestClose: () => undefined,
   };
 
   function envFor(id) {
-    return { ...sessionEnv, requestClose: () => requestClose(id) };
+    return { ...sessionEnv, requestClose: () => requestClose(id), requestNew: (preselect) => openNew({ ...(preselect || {}), replaceId: id }) };
   }
 
   function isLive(item) {
@@ -88,7 +111,7 @@ export function createWorkspace({ host, api, connect, announce, markTerminalOff,
       entries.push({
         role: "menuitemradio",
         checked: item.id === tabs.activeId(),
-        content: [glyphNode(item.session), " ", el("span", { class: "mono", text: item.session.label })],
+        content: [glyphNode(item.session), " ", kindMark(item.session), el("span", { class: "mono", text: item.session.label })],
         hint: snap.state === "endedInfo" || snap.state === "endedBad" ? snap.words : snap.words + ", " + elapsed,
         onSelect: () => activate(item.id, { focus: true }),
       });
@@ -132,15 +155,16 @@ export function createWorkspace({ host, api, connect, announce, markTerminalOff,
         const snap = item.session.snapshot();
         const select = el(
           "button",
-          { type: "button", role: "tab", class: "ttab-btn", id: "tab-" + item.id, "aria-selected": String(active), "aria-controls": "pane-" + item.id, tabindex: active ? "0" : "-1", data: { tab: item.id } },
+          { type: "button", role: "tab", class: "ttab-btn", id: "tab-" + item.id, "aria-selected": String(active), "aria-controls": "pane-" + item.id, tabindex: active ? "0" : "-1", title: item.session.label, data: { tab: item.id } },
           glyphNode(item.session),
-          el("span", { class: "lbl", text: item.session.label }),
-          el("span", { class: "visually-hidden", text: ", " + snap.words }),
+          kindMark(item.session),
+          paintLabel(el("span", {}), item.session, "lbl"),
+          el("span", { class: "visually-hidden", text: (item.session.kind === "kube" ? text.kubeWord : "") + ", " + snap.words }),
         );
         select.addEventListener("click", () => activate(item.id, { focus: false }));
         const close = el("button", { type: "button", class: "icon-btn", "aria-label": text.closeLabel(item.session.label), data: { close: item.id } }, icon("close", { size: "sm" }));
         close.addEventListener("click", () => requestClose(item.id));
-        return el("div", { class: "ttab" + (active ? " is-active" : ""), role: "presentation" }, select, close);
+        return el("div", { class: "ttab" + (item.session.kind === "kube" ? " kube" : "") + (active ? " is-active" : ""), role: "presentation" }, select, close);
       }),
     );
     const current = tabs.active();
@@ -164,8 +188,11 @@ export function createWorkspace({ host, api, connect, announce, markTerminalOff,
       const [className, char] = snap.glyph;
       switcherGlyph.className = "st " + className;
       switcherGlyph.textContent = char;
-      switcherLabel.textContent = current.session.label;
-      switcherWords.textContent = ", " + snap.words + text.switcherSuffix;
+      switcherMenu.button.title = current.session.label;
+      replace(switcherMark, kindMark(current.session));
+      switcherMark.hidden = current.session.kind !== "kube";
+      paintLabel(switcherLabel, current.session, "mono");
+      switcherWords.textContent = (current.session.kind === "kube" ? text.kubeWord : "") + ", " + snap.words + text.switcherSuffix;
       switcherCount.textContent = text.switcherCount(items.findIndex((item) => item.id === current.id) + 1, items.length);
     }
     for (const item of items) {
@@ -239,12 +266,12 @@ export function createWorkspace({ host, api, connect, announce, markTerminalOff,
     }
   }
 
-  function open({ node, login }) {
+  function open(target) {
     if (tabs.atLimit()) {
       return { ok: false, reason: "limit" };
     }
     const id = uniqueId("term");
-    const session = createSession(envFor(id), { node, login });
+    const session = createSession(envFor(id), target);
     session.pane.id = "pane-" + id;
     session.pane.setAttribute("aria-labelledby", "tab-" + id);
     panes.appendChild(session.pane);
@@ -284,7 +311,7 @@ export function createWorkspace({ host, api, connect, announce, markTerminalOff,
     const copy = S.terminal.close;
     openConfirm({
       title: copy.title(item.session.label),
-      intro: [copy.before, el("strong", { text: clean(item.session.node) }), copy.after],
+      intro: [copy.before, el("strong", { text: item.session.where }), copy.after],
       effects: [copy.effectEnds, snap.recording === "off" ? copy.effectNotRecorded : copy.effectRecorded],
       danger: true,
       closeButton: false,
@@ -308,20 +335,33 @@ export function createWorkspace({ host, api, connect, announce, markTerminalOff,
     }
     const config = connect.terminalConfig();
     tabs.setMax(config.maxPerUser);
-    const quick = createQuickOpen({
+    const replaced = preselect.replaceId ? tabs.get(preselect.replaceId) : null;
+    const replaceId = replaced !== null && !isLive(replaced) ? preselect.replaceId : null;
+    const replacing = () => {
+      if (replaceId !== null && tabs.get(replaceId)) {
+        closeNow(replaceId);
+      }
+    };
+    const quick = createOpenPanel({
       connect,
       now,
-      count: tabs.count(),
+      count: tabs.count() - (replaceId === null ? 0 : 1),
       max: tabs.max(),
       preselect,
       inline: false,
       onOpen: (node, login) => {
         dialog.close();
+        replacing();
         open({ node, login });
+      },
+      onOpenKube: (target) => {
+        dialog.close();
+        replacing();
+        open({ kind: "kube", ...target });
       },
       onCancel: () => dialog.close(),
     });
-    dialog = openDialog({ title: S.terminal.quick.title, body: [quick.body], footer: quick.footer, className: "quick", closeIcon: true, closeLabel: S.terminal.quick.closeLabel });
+    dialog = openDialog({ title: S.terminal.quick.title, body: [quick.body], footer: quick.footer, className: "quick", closeIcon: true, closeLabel: S.terminal.quick.closeLabel, onClose: () => quick.dispose() });
     quick.focus();
     connect.refresh().then(() => {
       if (dialog !== null && dialog.isOpen() && !destroyed) {

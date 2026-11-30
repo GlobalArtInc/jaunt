@@ -59,7 +59,8 @@ export async function instrument(browserContext, origin) {
   const requests = [];
   page.on("console", (message) => {
     const optional = /\/v1\/(client-config)$/.test(message.location().url || "") && /status of 404/.test(message.text());
-    const refused = /status of (401|403|429)/.test(message.text()) || /WebSocket connection/.test(message.text());
+    const kubeAnswer = /status of (404|503)/.test(message.text()) && /\/v1\/web\/kube\//.test(message.location().url || "");
+    const refused = /status of (401|403|429)/.test(message.text()) || /WebSocket connection/.test(message.text()) || kubeAnswer;
     if ((message.type() === "error" || message.type() === "warning") && !optional && !refused) {
       problems.push("console " + message.type() + ": " + message.text().slice(0, 200));
     }
@@ -70,7 +71,10 @@ export async function instrument(browserContext, origin) {
     await dialog.dismiss();
   });
   page.on("request", (request) => requests.push(request.url()));
-  page.on("requestfailed", (request) => problems.push("request failed: " + request.url()));
+  page.on("requestfailed", (request) => {
+    const failure = request.failure();
+    if (!(failure && /ERR_ABORTED/.test(failure.errorText))) problems.push("request failed: " + request.url());
+  });
   return { page, problems, requests };
 }
 
@@ -112,7 +116,7 @@ export async function layout(page, context, label, narrow) {
     }
     const targets = [];
     if (isNarrow) {
-      for (const element of document.querySelectorAll(".term-pane:not([hidden]) .term-tools button, .term-pane:not([hidden]) .keybar button, .term-pane:not([hidden]) .statusbar button, .term-pane:not([hidden]) .term-banner button, .term-pane:not([hidden]) .term-banner a, .switcher button, .quick-row button, .pick-login")) {
+      for (const element of document.querySelectorAll(".term-pane:not([hidden]) .term-tools button, .term-pane:not([hidden]) .keybar button, .term-pane:not([hidden]) .statusbar button, .term-pane:not([hidden]) .term-banner button, .term-pane:not([hidden]) .term-banner a, .switcher button, .quick-row button, .pick-login, .kpick button, .kpick .pick-btn, .kind-switch label, .quick footer .btn, .quick footer button")) {
         const box = element.getBoundingClientRect();
         if (box.width > 0 && box.height > 0 && box.height < 43.5) targets.push((element.textContent || element.getAttribute("aria-label") || element.className).trim().slice(0, 20) + " " + Math.round(box.height));
       }

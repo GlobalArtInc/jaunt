@@ -7,6 +7,18 @@ const ESC = "\u001b";
 const MAX_FRAME = 65536;
 const REFERENCE = /^[DH]-[0-9A-F]{8}$/;
 const STAGES = new Set(["node", "account", "shell"]);
+const KUBE_STAGES = new Set(["node", "shell"]);
+const KUBE_FIELDS = ["cluster", "namespace", "pod", "container", "user"];
+const LABEL = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/;
+const PRINCIPAL = /^[A-Za-z0-9._@:+=][A-Za-z0-9._@:+=-]*$/;
+
+export const kubeNames = {
+  cluster: (value) => typeof value === "string" && /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(value),
+  namespace: (value) => typeof value === "string" && value.length <= 63 && LABEL.test(value),
+  pod: (value) => typeof value === "string" && value.length >= 1 && value.length <= 253 && value.split(".").every((part) => LABEL.test(part)),
+  container: (value) => typeof value === "string" && value.length >= 1 && value.length <= 63 && LABEL.test(value),
+  user: (value) => typeof value === "string" && value.length <= 253 && PRINCIPAL.test(value),
+};
 const RECORDING = new Set(["full", "output", "off"]);
 const MIN_ACTIVE_GAP_MS = 10000;
 
@@ -90,10 +102,10 @@ export function queryStream() {
   );
 }
 
-export function createTerminalBackend({ origin }) {
+export function createTerminalBackend({ origin, kube }) {
   const tickets = new Map();
   const sessions = [];
-  const control = { sessions, tickets, denyNext: null, handshakeFailures: [], plan: null, violations: [], nodeMs: null, recording: "full", maxPerUser: 4, openOverride: null };
+  const control = { sessions, tickets, denyNext: null, handshakeFailures: [], plan: null, violations: [], nodeMs: null, recording: "full", kubeRecording: "full", maxPerUser: 4, openOverride: null };
 
   function openCount() {
     return control.openOverride !== null ? control.openOverride : sessions.filter((record) => record.alive).length;
@@ -133,6 +145,94 @@ export function createTerminalBackend({ origin }) {
     const ticket = randomBytes(32).toString("base64url");
     tickets.set(ticket, { node, login, session: current, used: false });
     return { status: 200, body: { ticket, expires_in: 30 } };
+  }
+
+  function issueKube(current, input) {
+    if (control.denyNext) {
+      const reply = control.denyNext;
+      control.denyNext = null;
+      return reply;
+    }
+    const given = input && typeof input === "object" && !Array.isArray(input) ? input : null;
+    if (given === null || Object.keys(given).some((key) => !KUBE_FIELDS.includes(key))) {
+      violate("kube ticket body has fields outside the contract: " + JSON.stringify(input).slice(0, 120));
+      return { status: 400, body: { error: "invalid_request" } };
+    }
+    for (const name of KUBE_FIELDS) {
+      const value = given[name];
+      const optional = name === "container" || name === "user";
+      if (value === undefined || (optional && value === null)) {
+        if (!optional) {
+          return { status: 400, body: { error: "invalid_request" } };
+        }
+        continue;
+      }
+      if (!kubeNames[name](value)) {
+        violate("kube ticket carries an invalid " + name + ": " + JSON.stringify(value).slice(0, 80));
+        return { status: 400, body: { error: "invalid_request" } };
+      }
+    }
+    const entry = kube.clusters().find((item) => item.cluster === given.cluster);
+    const user = given.user === undefined || given.user === null ? null : given.user;
+    if (!entry || !entry.connected || (user !== null && !entry.users.includes(user)) || (user === null && entry.users.length > 1)) {
+      return { status: 403, body: { error: "denied", ref: "D-" + randomBytes(4).toString("hex").toUpperCase() } };
+    }
+    if (openCount() >= control.maxPerUser) {
+      return { status: 429, body: { error: "limit", open: openCount(), max: control.maxPerUser, ref: "D-" + randomBytes(4).toString("hex").toUpperCase() } };
+    }
+    const ticket = randomBytes(32).toString("base64url");
+    tickets.set(ticket, { kube: { cluster: given.cluster, namespace: given.namespace, pod: given.pod, container: given.container || null, user }, session: current, used: false });
+    return { status: 200, body: { ticket, expires_in: 30 } };
+  }
+
+  function upgradeKube(request, socket, sessionOf) {
+    const url = new URL(request.url, origin.value);
+    if (url.pathname !== "/v1/web/kube/terminal") {
+      refuse(socket, "path");
+      return;
+    }
+    if (request.headers.origin !== origin.value) {
+      refuse(socket, "origin");
+      return;
+    }
+    const current = sessionOf(request);
+    if (!current) {
+      refuse(socket, "session");
+      return;
+    }
+    const allowed = [...KUBE_FIELDS, "cols", "rows"];
+    for (const key of new Set(url.searchParams.keys())) {
+      if (!allowed.includes(key) || url.searchParams.getAll(key).length !== 1) {
+        refuse(socket, "query " + key);
+        return;
+      }
+    }
+    for (const name of ["cluster", "namespace", "pod", "cols", "rows"]) {
+      if (url.searchParams.getAll(name).length !== 1) {
+        refuse(socket, "query " + name);
+        return;
+      }
+    }
+    const cols = Number(url.searchParams.get("cols"));
+    const rows = Number(url.searchParams.get("rows"));
+    if (!(cols >= 1 && cols <= 500 && rows >= 1 && rows <= 200)) {
+      refuse(socket, "size");
+      return;
+    }
+    const offered = String(request.headers["sec-websocket-protocol"] || "").split(",").map((item) => item.trim());
+    const ticketName = offered.find((item) => item.startsWith(TICKET_PREFIX));
+    const ticket = ticketName ? tickets.get(ticketName.slice(TICKET_PREFIX.length)) : null;
+    const wanted = { cluster: url.searchParams.get("cluster"), namespace: url.searchParams.get("namespace"), pod: url.searchParams.get("pod"), container: url.searchParams.get("container"), user: url.searchParams.get("user") };
+    const same = ticket && ticket.kube && KUBE_FIELDS.every((name) => (ticket.kube[name] === null ? wanted[name] === null : ticket.kube[name] === wanted[name]));
+    if (!offered.includes(SUBPROTOCOL) || !ticket || ticket.used || ticket.session !== current || !same) {
+      refuse(socket, "ticket");
+      return;
+    }
+    ticket.used = true;
+    const key = request.headers["sec-websocket-key"];
+    const accept = createHash("sha1").update(key + GUID).digest("base64");
+    socket.write(["HTTP/1.1 101 Switching Protocols", "Upgrade: websocket", "Connection: Upgrade", "Sec-WebSocket-Accept: " + accept, "Sec-WebSocket-Protocol: " + SUBPROTOCOL, "", ""].join("\r\n"));
+    startSession(socket, { node: ticket.kube.cluster, login: "app", cols, rows, kube: ticket.kube });
   }
 
   function refuse(socket, why) {
@@ -193,7 +293,7 @@ export function createTerminalBackend({ origin }) {
         socket.write(encodeFrame(2, buffer.subarray(offset, offset + MAX_FRAME)));
       }
     };
-    const prompt = () => sendBinary(`${ESC}[1;32m${query.login}@${query.node}${ESC}[0m:~$ `);
+    const prompt = () => sendBinary(query.kube ? `${ESC}[1;32mapp@${query.kube.pod.slice(0, 40)}${ESC}[0m:/app$ ` : `${ESC}[1;32m${query.login}@${query.node}${ESC}[0m:~$ `);
     const close = (code, reason = "") => {
       const payload = Buffer.alloc(2 + Buffer.byteLength(reason));
       payload.writeUInt16BE(code, 0);
@@ -207,15 +307,17 @@ export function createTerminalBackend({ origin }) {
     const plan = control.plan;
     control.plan = null;
     const greet = (fields) => {
-      if (!RECORDING.has(control.recording)) {
-        violate("recording " + JSON.stringify(control.recording) + " is not in the contract");
+      const mode = query.kube ? control.kubeRecording : control.recording;
+      if (mode !== undefined && mode !== null && !RECORDING.has(mode)) {
+        violate("recording " + JSON.stringify(mode) + " is not in the contract");
       }
-      sendText({ t: "ready", session_id: "stub-session-" + sessions.length, recording: control.recording, ...fields });
-      sendBinary(`Connected to ${query.node} as ${query.login}\r\n`);
+      const identity = query.kube ? { session_id: "k-" + randomBytes(16).toString("hex"), account_created: false } : { session_id: "stub-session-" + sessions.length };
+      sendText({ t: "ready", ...identity, ...(mode === undefined || mode === null ? {} : { recording: mode }), ...fields });
+      sendBinary(query.kube ? `Connected to ${query.kube.cluster} / ${query.kube.namespace}\r\n` : `Connected to ${query.node} as ${query.login}\r\n`);
       prompt();
     };
     const progress = (stage) => {
-      if (!STAGES.has(stage)) {
+      if (!(query.kube ? KUBE_STAGES : STAGES).has(stage)) {
         violate("progress stage " + JSON.stringify(stage) + " is not in the contract");
       }
       sendText({ t: "progress", stage });
@@ -299,8 +401,9 @@ export function createTerminalBackend({ origin }) {
         sendBinary(`${ESC}[?2004h`);
       } else if (line === "queries") {
         sendBinary(queryStream());
-      } else if (line === "exit") {
-        sendText({ t: "exit", status: 0, signal: null });
+      } else if (line === "exit" || /^exit (\d+|null)$/.test(line)) {
+        const given = line === "exit" ? 0 : line.slice(5) === "null" ? null : Number(line.slice(5));
+        sendText({ t: "exit", status: given, signal: null });
         close(1000, "exit");
         return;
       } else if (line !== "") {
@@ -398,5 +501,5 @@ export function createTerminalBackend({ origin }) {
     });
   }
 
-  return { issue, upgrade, control };
+  return { issue, issueKube, upgrade, upgradeKube, control };
 }

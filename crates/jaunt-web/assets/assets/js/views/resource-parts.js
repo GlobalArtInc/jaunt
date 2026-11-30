@@ -304,10 +304,31 @@ function commandEntry(ctx, row, { label, mono, command, hint, icon: iconName = "
   return { text: label, mono, icon: iconName, hint: hint || command, onSelect: () => copyCommand(ctx, command) };
 }
 
+export function openKubeTerminal(ctx, cluster) {
+  ctx.navigate("/terminal", { cluster });
+}
+
+function kubeTerminalEntries(ctx, row) {
+  const text = S.resources.connectMenu;
+  const entry = isSafeServiceName(row.name) ? ctx.connect.kube.cluster(row.name) : null;
+  if (ctx.connect.kube.enabled() !== true || entry === null) {
+    return [];
+  }
+  const online = row.state === "connected" && entry.connected;
+  const entries = [{ type: "heading", text: text.webHeading }];
+  if (!online) {
+    entries.push({ type: "note", text: text.webOffline(clean(row.name)) });
+  }
+  entries.push({ text: text.webOpen, icon: "terminal", disabled: !online, hint: online ? text.webHint : null, onSelect: () => openKubeTerminal(ctx, row.name) });
+  entries.push({ type: "separator" });
+  return entries;
+}
+
 function kubernetesEntries(ctx, row, withDetails) {
   const text = S.resources.connectMenu;
   const groups = row.connect.groups;
   return [
+    ...kubeTerminalEntries(ctx, row),
     { type: "heading", text: text.kubeHeading },
     commandEntry(ctx, row, { label: text.kubeCopy, command: "jaunt kube login " + row.name }),
     { type: "note", text: groups.length > 0 ? text.kubeGroups(groups.map(clean).join(", ")) : text.kubeNoGroups },

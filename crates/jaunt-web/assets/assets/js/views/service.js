@@ -355,6 +355,12 @@ export async function serviceView(ctx) {
 
   const actionError = el("div", {});
   const connectRow = connectResult && connectResult.value;
+  if (connectRow && connectRow.kind === "kubernetes" && canConnect(connectRow)) {
+    await ctx.connect.load();
+    if (!ctx.isCurrent()) {
+      return;
+    }
+  }
   const rejectionLink = !review && !change && connectRow && connectRow.state === "change_rejected" && connectRow.rejectionId !== null && isIdentifier(service.node.id) ? rejectionHref(connectRow.rejectionId, service.node.id) : null;
   const approvedInSync = approvedService !== null ? approvedService.inSync : null;
 

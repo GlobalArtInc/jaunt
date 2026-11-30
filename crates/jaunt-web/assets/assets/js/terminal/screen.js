@@ -7,12 +7,14 @@ import { S } from "../strings.js";
 import { badge, banner, button } from "../ui.js";
 import { isUnsafeTerminalError } from "./cells.js";
 import { createConnection } from "./connection.js";
+import { startCountdown } from "./countdown.js";
 import { fitSize } from "./fit.js";
 import { FONT_SIZES } from "./fonts.js";
 import { terminalHooks } from "./hooks.js";
 import { KEY_BAR, createModifiers, keySequence, sanitizePaste } from "./keys.js";
 import { latencyBand, latencyBars, latencyTotal } from "./latency.js";
 import { openingSteps } from "./steps.js";
+import { describeTarget, normaliseTarget } from "./targets.js";
 
 const FONT_KEY = "jaunt-terminal-font";
 const RESIZE_DEBOUNCE_MS = 150;
@@ -29,7 +31,16 @@ const ACTIONS = {
   account_failed: ["retry"],
 };
 const DEFAULT_ACTIONS = ["retry", "close"];
-const SHORT_ID_CHARS = 8;
+const KUBE_ACTIONS = {
+  limit: ["show", "close"],
+  revoked: ["close"],
+  disabled: ["close"],
+  unsafe: ["close"],
+};
+const KUBE_DEFAULT_ACTIONS = ["again", "close"];
+const KUBE_PLAIN_AGAIN = new Set(["cluster_denied", "exec_failed", "denied", "invalid", "protocol", "library"]);
+const RATE_CAUSES = new Set(["busy", "too_many_requests"]);
+const SHORT_ID_CHARS = { ssh: 8, kube: 12 };
 const IDLE_LOW_SECONDS = 30;
 const MAX_IDLE_WARNING_SECONDS = 3600;
 const GLYPHS = {
@@ -73,10 +84,32 @@ function combo(keys) {
   return parts;
 }
 
-export function createSession(env, { node, login }) {
-  const names = { node: clean(node), login: clean(login) };
-  const label = names.login + "@" + names.node;
+function statusFields(info, text, kubeText) {
+  const names = info.names;
+  if (info.kind === "kube") {
+    return [
+      [kubeText.cluster, names.cluster, true],
+      [kubeText.namespace, names.namespace, true],
+      [kubeText.pod, names.pod, false],
+      names.container === null ? null : [kubeText.container, names.container, false],
+      names.user === null ? null : [kubeText.as, names.user, true],
+    ].filter(Boolean);
+  }
+  return [
+    [text.node, names.node, true],
+    [text.login, names.login, true],
+  ];
+}
+
+export function createSession(env, given) {
+  const target = normaliseTarget(given);
+  const info = describeTarget(target);
+  const kube = info.kind === "kube";
+  const names = info.names;
+  const label = info.label;
   const text = S.terminal.session;
+  const kubeText = S.terminal.kube.session;
+  const causes = kube ? { ...text.causes, ...S.terminal.kube.causes } : text.causes;
   const modifiers = createModifiers();
   let fontIndex = readFontIndex();
   let terminal = null;
@@ -102,6 +135,7 @@ export function createSession(env, { node, login }) {
   let sessionId = null;
   let idle = null;
   let idleBanner = null;
+  let rateCountdown = null;
 
   const clock = () => terminalHooks.connection.clock;
 
@@ -122,8 +156,9 @@ export function createSession(env, { node, login }) {
   const statusBar = el(
     "div",
     { class: "statusbar sess-head", role: "group", "aria-label": text.statusLabel, tabindex: "-1" },
-    el("span", { class: "item w-only" }, el("span", { class: "k", text: text.node }), el("span", { class: "mono", text: names.node })),
-    el("span", { class: "item w-only" }, el("span", { class: "k", text: text.login }), el("span", { class: "mono", text: names.login })),
+    ...statusFields(info, text, kubeText).map(([name, value, wide]) =>
+      el("span", { class: wide ? "item w-only" : "item" }, el("span", { class: "k", text: name }), el("span", { class: "mono", text: value })),
+    ),
     el("span", { class: "item" }, el("span", { class: "k", text: text.state }), stateSlot),
     el("span", { class: "item" }, el("span", { class: "k", text: text.elapsed }), timeText),
     idItem,
@@ -174,7 +209,7 @@ export function createSession(env, { node, login }) {
   const stepsSlot = el("div", { class: "term-steps" });
   const bannerSlot = el("div", { class: "term-banner" });
   const idleLive = el("p", { class: "visually-hidden", role: "status" });
-  const host = el("div", { class: "term-host", role: "region", "aria-label": text.screen(names.login, names.node) });
+  const host = el("div", { class: "term-host", role: "region", "aria-label": kube ? kubeText.screen(names.pod, names.container) : text.screen(names.login, names.node) });
   const frame = el("div", { class: "term-frame" }, host);
   const keyBar = el("div", { class: "keybar", role: "group", "aria-label": text.keyBarLabel, hidden: !keysShown });
   const keyButtons = new Map();
@@ -269,7 +304,7 @@ export function createSession(env, { node, login }) {
         "ol",
         { class: "step-list", "aria-label": text.steps.label },
         steps.map((step, index) => {
-          const caption = step.id === "node" ? text.steps.node(names.node) : text.steps[step.id];
+          const caption = step.id === "node" ? text.steps.node(info.context) : step.id === "shell" && kube ? kubeText.steps.shell(names.container) : text.steps[step.id];
           return el(
             "li",
             { class: step.done ? "done" : null, "aria-current": step.current ? "step" : null },
@@ -317,7 +352,7 @@ export function createSession(env, { node, login }) {
       idItem.hidden = true;
       return;
     }
-    idText.textContent = sessionId.slice(0, SHORT_ID_CHARS);
+    idText.textContent = sessionId.slice(0, SHORT_ID_CHARS[info.kind]);
     idItem.hidden = false;
   }
 
@@ -637,47 +672,99 @@ export function createSession(env, { node, login }) {
     }
   }
 
-  function showEnded(info) {
-    const entry = text.causes[info.cause] || text.causes.lost;
-    const extraInfo = { limit: info.limit, idleMinutes: env.config().idleTimeoutSecs === null ? null : Math.max(1, Math.round(env.config().idleTimeoutSecs / 60)) };
-    const title = typeof entry[0] === "function" ? entry[0](names.login, names.node) : entry[0];
-    let body = typeof entry[1] === "function" ? entry[1](names.login, names.node, extraInfo) : entry[1];
-    if (info.cause === "exit") {
-      const exit = info.exit || { status: null, signal: null };
+  function stopRateCountdown() {
+    if (rateCountdown !== null) {
+      rateCountdown.stop();
+      rateCountdown = null;
+    }
+  }
+
+  function causeArguments(extraInfo) {
+    return kube ? [names.user === null ? "" : names.user, names.cluster, { ...extraInfo, target: names }] : [names.login, names.node, extraInfo];
+  }
+
+  function actionButton(id, cause, endedInfo) {
+    if (id === "retry") {
+      return button(endedInfo.wasReady && cause !== "lost" ? text.reconnect : S.retry, { kind: "primary", small: true, onClick: () => reconnect() });
+    }
+    if (id === "close") {
+      return button(text.closeTerminal, { small: true, onClick: () => env.requestClose() });
+    }
+    if (id === "another") {
+      return button(text.chooseOther, { small: true, onClick: () => env.requestNew({}) });
+    }
+    if (id === "login") {
+      return button(text.chooseOtherLogin, { small: true, onClick: () => env.requestNew({ node: target.node }) });
+    }
+    if (id === "show") {
+      return button(text.showTerminals, { small: true, onClick: () => env.showTerminals() });
+    }
+    return button(kubeText.chooseAgain, {
+      kind: KUBE_PLAIN_AGAIN.has(cause) ? undefined : "primary",
+      small: true,
+      onClick: () => env.requestNew({ kind: "kube", cluster: target.cluster, user: target.user, namespace: target.namespace, fresh: true }),
+    });
+  }
+
+  function showEnded(ended) {
+    const entry = causes[ended.cause] || causes.lost;
+    const extraInfo = { limit: ended.limit, idleMinutes: env.config().idleTimeoutSecs === null ? null : Math.max(1, Math.round(env.config().idleTimeoutSecs / 60)) };
+    const args = causeArguments(extraInfo);
+    const title = typeof entry[0] === "function" ? entry[0](...args) : entry[0];
+    let body = typeof entry[1] === "function" ? entry[1](...args) : entry[1];
+    if (ended.cause === "exit") {
+      const exit = ended.exit || { status: null, signal: null };
       body = exit.signal !== null ? text.exitSignal(exit.signal) : exit.status !== null ? text.exitCode(exit.status) : entry[1];
     }
-    if (info.cause === "busy" && info.retryAfter) {
-      body = body + " " + text.retryIn(info.retryAfter);
+    const rate = kube && RATE_CAUSES.has(ended.cause) && Boolean(ended.retryAfter);
+    if (ended.cause === "busy" && ended.retryAfter && !rate) {
+      body = body + " " + text.retryIn(ended.retryAfter);
     }
     const kind = CAUSE_KINDS[entry[2]] || "info";
-    const actions = [];
-    for (const id of ACTIONS[info.cause] || DEFAULT_ACTIONS) {
-      if (id === "retry") {
-        actions.push(button(info.wasReady && info.cause !== "lost" ? text.reconnect : S.retry, { kind: "primary", small: true, onClick: () => reconnect() }));
-      } else if (id === "close") {
-        actions.push(button(text.closeTerminal, { small: true, onClick: () => env.requestClose() }));
-      } else if (id === "another") {
-        actions.push(button(text.chooseOther, { small: true, onClick: () => env.requestNew({}) }));
-      } else if (id === "login") {
-        actions.push(button(text.chooseOtherLogin, { small: true, onClick: () => env.requestNew({ node }) }));
-      } else if (id === "show") {
-        actions.push(button(text.showTerminals, { small: true, onClick: () => env.showTerminals() }));
-      }
-    }
+    const ids = kube ? KUBE_ACTIONS[ended.cause] || KUBE_DEFAULT_ACTIONS : ACTIONS[ended.cause] || DEFAULT_ACTIONS;
+    const actions = ids.map((id) => actionButton(id, ended.cause, ended));
     const extra = [];
-    if ((ACTIONS[info.cause] || DEFAULT_ACTIONS).includes("retry") && info.wasReady) {
+    if (ids.includes("retry") && ended.wasReady) {
       extra.push(el("p", { class: "muted small", text: text.reconnectNote }));
     }
+    if (ids.includes("again") && ended.wasReady) {
+      extra.push(el("p", { class: "muted small", text: kubeText.againNote }));
+    }
     const shown = banner(kind, title, body, ...actions);
-    if (typeof info.reference === "string") {
-      shown.querySelector(".banner-body > p").after(referenceLine(info.reference));
+    if (typeof ended.reference === "string") {
+      shown.querySelector(".banner-body > p").after(referenceLine(ended.reference));
+    }
+    stopRateCountdown();
+    if (kube && RATE_CAUSES.has(ended.cause)) {
+      env.noteKubeRate(ended.retryAfter);
+    }
+    if (rate) {
+      const again = actions[ids.indexOf("again")];
+      const left = el("span", { "aria-live": "off" });
+      shown.querySelector(".banner-body > p").append(" ", left);
+      again.disabled = true;
+      rateCountdown = startCountdown({
+        clock: clock(),
+        seconds: ended.retryAfter,
+        onTick: (seconds) => {
+          left.textContent = text.retryIn(seconds);
+        },
+        onDone: () => {
+          left.textContent = kubeText.tryNow;
+          again.disabled = false;
+          rateCountdown = null;
+          if (!disposed) {
+            say(kubeText.tryNow);
+          }
+        },
+      });
     }
     clearIdleState();
     latency = null;
     recording = null;
     paintLatency();
     paintRecording();
-    if (!info.wasReady && (stage === "ticket" || info.cause === "no_account")) {
+    if (!ended.wasReady && (stage === "ticket" || ended.cause === "no_account" || kube)) {
       stage = null;
       replace(stepsSlot);
     }
@@ -687,33 +774,33 @@ export function createSession(env, { node, login }) {
     }
     replace(bannerSlot, shown, ...extra);
     let badgeKind = kind === "info" ? "off" : kind;
-    let words = !info.wasReady ? text.states.notOpened : info.cause === "unavailable" || info.cause === "lost" ? text.states.lost : text.states.ended;
-    if (!info.wasReady) {
+    let words = !ended.wasReady ? text.states.notOpened : ended.cause === "unavailable" || ended.cause === "lost" ? text.states.lost : text.states.ended;
+    if (!ended.wasReady) {
       badgeKind = "danger";
-    } else if (info.cause === "revoked") {
+    } else if (ended.cause === "revoked") {
       badgeKind = "danger";
       words = text.states.cut;
-    } else if (info.cause === "terminated") {
+    } else if (ended.cause === "terminated") {
       badgeKind = "danger";
       words = text.states.endedByAdmin;
     }
     paintState(badgeKind, words);
     disconnect.hidden = true;
-    tools.hidden = !info.wasReady;
-    split.hidden = !info.wasReady;
-    if (info.sessionId) {
-      sessionId = info.sessionId;
+    tools.hidden = !ended.wasReady;
+    split.hidden = !ended.wasReady;
+    if (ended.sessionId) {
+      sessionId = ended.sessionId;
       paintId();
     }
     endedTitle = title;
-    wasReady = info.wasReady;
+    wasReady = ended.wasReady;
     const reason = lowerFirst(title.replace(/\.$/, ""));
-    setTab(badgeKind === "off" ? "endedInfo" : "endedBad", S.terminal.tabs.ended(reason, info.wasReady));
+    setTab(badgeKind === "off" ? "endedInfo" : "endedBad", S.terminal.tabs.ended(reason, ended.wasReady));
     if (!active) {
       env.announce(S.terminal.tabs.endedAnnounce(label, reason));
     }
     frame.classList.add("ended");
-    const focusTarget = bannerSlot.querySelector(".btn-primary") || bannerSlot.querySelector(".btn");
+    const focusTarget = bannerSlot.querySelector(".btn-primary:not(:disabled)") || bannerSlot.querySelector(".btn:not(:disabled)");
     if (focusTarget && active) {
       focusTarget.focus({ preventScroll: true });
     }
@@ -782,16 +869,20 @@ export function createSession(env, { node, login }) {
         paintLatency();
       }),
       onBlocked: live((reason) => say(reason === "too_large" ? text.pasteTooLarge : text.inputBlocked)),
-      onEnd: live((info) => {
+      onEnd: live((ended) => {
         stopTicker();
         paintTime();
         if (terminal !== null) {
           terminal.options.disableStdin = true;
         }
-        if (info.cause === "disabled") {
-          env.markTerminalOff();
+        if (ended.cause === "disabled") {
+          if (kube) {
+            env.markKubeOff();
+          } else {
+            env.markTerminalOff();
+          }
         }
-        showEnded(info);
+        showEnded(ended);
       }),
     };
   }
@@ -799,6 +890,7 @@ export function createSession(env, { node, login }) {
   async function begin() {
     generation += 1;
     const mine = generation;
+    stopRateCountdown();
     replace(bannerSlot);
     clearIdleState();
     say("");
@@ -837,8 +929,7 @@ export function createSession(env, { node, login }) {
     fit();
     connection = createConnection({
       api: env.api,
-      node,
-      login,
+      target,
       size: () => (terminal === null ? null : { cols: terminal.cols, rows: terminal.rows }),
       hooks: terminalHooks.connection,
       handlers: connectionHandlers(mine),
@@ -901,7 +992,7 @@ export function createSession(env, { node, login }) {
     }
     focusTerminal();
     openConfirm({
-      title: text.confirmTitle(names.node),
+      title: text.confirmTitle(info.where),
       intro: text.confirmBody,
       danger: true,
       confirmLabel: text.confirmYes,
@@ -936,6 +1027,7 @@ export function createSession(env, { node, login }) {
     generation += 1;
     closeNow();
     stopTicker();
+    stopRateCountdown();
     if (resizeTimer !== null) {
       clock().clearTimeout(resizeTimer);
       resizeTimer = null;
@@ -957,8 +1049,12 @@ export function createSession(env, { node, login }) {
 
   return {
     label,
-    node,
-    login,
+    kind: info.kind,
+    target,
+    where: info.where,
+    tab: info.tab,
+    node: target.node,
+    login: target.login,
     pane,
     start: () => begin(),
     show,
