@@ -240,7 +240,7 @@ mod tests {
             (http.enroll, 60, 6),
             (http.enroll_poll, 120, 120),
             (http.enrolment_lookup, 30, 10),
-            (http.web_terminal, 30, 30),
+            (http.web_terminal, 60, 60),
             (http.other, 600, 300),
             (defaults.ssh.rate, 600, 600),
             (defaults.agents.rate, 128, 1200),
